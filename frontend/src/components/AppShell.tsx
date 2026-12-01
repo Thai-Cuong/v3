@@ -22,10 +22,10 @@ import {
 } from 'lucide-react'
 import { useAuth } from '@/shared/authContext'
 import { cn } from '@/shared/format'
-import type { NavRoute } from '@/shared/types'
+import { normalizeQuota, type NavRoute } from '@/shared/types'
 import { ConfirmDialog, ToastViewport, VideoPreviewModal } from '@/components/ui'
+import { AuthViews } from '@/components/AuthViews'
 import {
-  AuthGateView,
   ChangePasswordModal,
   DesktopManagerModal,
   GlobalCommandPalette,
@@ -172,7 +172,7 @@ export function AppShell() {
   if (!user) {
     return (
       <>
-        <AuthGateView />
+        <AuthViews />
         <ToastViewport />
       </>
     )
@@ -180,8 +180,9 @@ export function AppShell() {
 
   const displayName = (user.name || '').trim() || user.email
   const initialChar = displayName.slice(0, 1).toUpperCase()
-  const totalApiUsed = quota?.total_api_units_used ?? 0
-  const totalApiLimit = quota?.daily_api_units_limit ?? quota?.effective_plan.daily_api_units_limit ?? 30
+  const normQuota = normalizeQuota(quota)
+  const totalApiUsed = normQuota.totalApiUnitsUsed
+  const totalApiLimit = normQuota.dailyApiUnitsLimit
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-ink">
@@ -220,16 +221,17 @@ export function AppShell() {
 
           <button
             type="button"
+            data-testid="topbar-quota-button"
             onClick={openQuotaModal}
             className={cn(
               'hidden h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-[12.5px] font-medium transition-colors md:inline-flex',
-              quota?.plan_expired
+              normQuota.planExpired
                 ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100/70'
                 : 'border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink'
             )}
           >
             <ShieldCheck className="h-3.5 w-3.5 text-brand" />
-            <span>{quota?.effective_plan.display_name || 'Dùng thử'}</span>
+            <span>{normQuota.displayName}</span>
             <span className="font-mono text-[11.5px] text-ink-muted tabular-nums">
               {totalApiUsed}/{totalApiLimit}
             </span>
