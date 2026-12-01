@@ -401,6 +401,8 @@ def _sanitize_provision_response(raw_resp: dict[str, Any]) -> dict[str, Any]:
             return {"ok": False, "error": "profile_not_3layer_76b"}
         resp["is_3layer_76b"] = True
         resp["search_ready"] = True
+        if not resp.get("device_model") and resp.get("model"):
+            resp["device_model"] = resp["model"]
     return resp
 
 
@@ -721,8 +723,13 @@ async def handle_client(
                 close_after = True
             except TimeoutError:
                 resp = {"ok": False, "error": "signer_timeout"}
-            except Exception:
-                # Never return local paths or native-loader internals over the RPC boundary.
+            except Exception as exc:
+                # Log diagnostics to stderr while never exposing local paths or internals over TCP.
+                print(
+                    f"[svs-signer-pool] ERROR: unhandled RPC exception ({type(exc).__name__}): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 resp = {"ok": False, "error": "internal_error"}
 
             writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))

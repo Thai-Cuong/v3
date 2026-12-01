@@ -25,6 +25,7 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import json
@@ -33,6 +34,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -163,6 +165,18 @@ def test_dev_infra_env_and_compose_contracts() -> None:
     assert "--maxmemory-policy allkeys-lru" in rc_cmd
 
 
+def _resolve_test_pg_db() -> str:
+    explicit = (os.getenv("SVS_TEST_PG_DB") or "").strip()
+    if explicit:
+        return explicit
+    db_url = (os.getenv("DATABASE_URL") or "").strip()
+    if db_url:
+        parsed = urllib.parse.urlparse(db_url)
+        if parsed.path and parsed.path.lstrip("/"):
+            return parsed.path.lstrip("/")
+    return "svs_v3_qa_r1"
+
+
 def test_real_pg16_roles_and_dual_redis_r1_runtime() -> None:
     sql_text = (REPO_ROOT / "infra" / "postgres" / "init_roles.sql").read_text(encoding="utf-8")
     assert "svs_migrator" in sql_text
@@ -170,15 +184,21 @@ def test_real_pg16_roles_and_dual_redis_r1_runtime() -> None:
     assert "NOSUPERUSER" in sql_text and "NOBYPASSRLS" in sql_text
     assert "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC" in sql_text
 
+    pg_host = os.getenv("SVS_TEST_PG_HOST", "127.0.0.1")
     pg_port = int(os.getenv("SVS_TEST_PG_PORT", "5432"))
+    pg_db = _resolve_test_pg_db()
+    rq_url = os.getenv("REDIS_QUEUE_URL", "redis://127.0.0.1:6379/4")
+    rc_url = os.getenv("REDIS_CACHE_URL", "redis://127.0.0.1:6380/4")
+    key_prefix = os.getenv("REDIS_KEY_PREFIX", "r1:")
+    probe_key = f"{key_prefix}p1_t2:probe"
 
     async def verify_live_pg_and_redis() -> None:
         conn = await asyncpg.connect(
-            host="127.0.0.1",
+            host=pg_host,
             port=pg_port,
             user="svs_app",
             password=os.getenv("SVS_TEST_APP_PG_PASS", "svs_app_local_dev"),
-            database="svs_v3_qa_r1",
+            database=pg_db,
         )
         try:
             row = await conn.fetchrow(
@@ -200,19 +220,19 @@ def test_real_pg16_roles_and_dual_redis_r1_runtime() -> None:
         finally:
             await conn.close()
 
-        rq = aioredis.from_url("redis://127.0.0.1:6379/4", decode_responses=True)
-        rc = aioredis.from_url("redis://127.0.0.1:6380/4", decode_responses=True)
+        rq = aioredis.from_url(rq_url, decode_responses=True)
+        rc = aioredis.from_url(rc_url, decode_responses=True)
         try:
-            await rq.set("r1:p1_t2:probe", "queue_only", ex=30)
-            assert await rq.get("r1:p1_t2:probe") == "queue_only"
+            await rq.set(probe_key, "queue_only", ex=30)
+            assert await rq.get(probe_key) == "queue_only"
             # Separate Redis instance on :6380 must NOT see key written to :6379
-            assert await rc.get("r1:p1_t2:probe") is None
+            assert await rc.get(probe_key) is None
 
             q_pol = await rq.config_get("maxmemory-policy")
             c_pol = await rc.config_get("maxmemory-policy")
             assert q_pol.get("maxmemory-policy") == "noeviction"
             assert c_pol.get("maxmemory-policy") == "allkeys-lru"
-            await rq.delete("r1:p1_t2:probe")
+            await rq.delete(probe_key)
         finally:
             await rq.aclose()
             await rc.aclose()
@@ -489,6 +509,184 @@ def test_live_pool_server_subprocess_tcp_protocol_and_teardown(tmp_path: Path) -
             break
         time.sleep(0.1)
     assert not _is_port_open(port), f"Ephemeral port {port} still bound after teardown"
+
+
+def test_qiling_runtime_ast_self_contained_zero_legacy_imports() -> None:
+    """AST & runtime audit proving signer-pool never imports v2/tests/, shopee_video_qiling_pipeline, or requests."""
+    forbidden_prefixes = (
+        "requests",
+        "shopee_video_qiling_pipeline",
+        "test_exp9",
+        "test_step3",
+    )
+    py_files = [
+        p
+        for p in POOL_DIR.rglob("*.py")
+        if "tests" not in p.relative_to(POOL_DIR).parts
+    ]
+    assert len(py_files) >= 4
+
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden_prefixes), (
+                        f"Forbidden import '{alias.name}' in {py_file}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(forbidden_prefixes), (
+                    f"Forbidden from-import '{node.module}' in {py_file}"
+                )
+
+    from qiling_runtime import load_s22_native_6500_signer_bundle
+
+    bundle = load_s22_native_6500_signer_bundle(
+        signer_src_dir=ps.SIGNER_SRC_DIR,
+        assets_dir=dg.ASSETS_DIR,
+    )
+    assert len(bundle) == 4
+    for mod_name in list(sys.modules):
+        assert not mod_name.startswith(forbidden_prefixes), (
+            f"Forbidden module '{mod_name}' entered sys.modules during Qiling bundle load"
+        )
+
+
+def test_live_pool_server_real_qiling_provision_76b_and_warm_sign(tmp_path: Path) -> None:
+    """End-to-end real Qiling worker check on ephemeral port: Xiaomi 14 76B provision + cold & warm (<600ms) sign."""
+    profiles_dir = tmp_path / "profiles_real_r1"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+
+    port = _find_free_tcp_port()
+    rpc_secret = "r1_real_qiling_ephemeral_secret"
+    env = os.environ.copy()
+    env.update(
+        {
+            "SVS_SIGNER_HOST": "127.0.0.1",
+            "SVS_SIGNER_PORT": str(port),
+            "SIGNER_POOL_SECRET": rpc_secret,
+            "SVS_PROFILES_DIR": str(profiles_dir),
+            "SVS_SIGNER_WORKERS": "1",
+            "SVS_PROVISION_WORKERS": "1",
+            "SVS_MAX_SIGNS_PER_WORKER": "100",
+        }
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-u", str(POOL_DIR / "pool_server.py")],
+        cwd=str(POOL_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                pytest.fail(f"pool_server.py exited early ({proc.returncode}): out={out!r} err={err!r}")
+            if _is_port_open(port):
+                break
+            time.sleep(0.15)
+        else:
+            pytest.fail(f"pool_server.py did not listen on 127.0.0.1:{port} within 15s")
+
+        async def run_real_qiling_flow() -> None:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                async def send_rpc(req_obj: dict[str, Any], timeout: float = 100.0) -> dict[str, Any]:
+                    writer.write((json.dumps(req_obj) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                    assert line, "Unexpected EOF from pool_server.py"
+                    return json.loads(line.decode("utf-8"))
+
+                # 1. Real Qiling 3-Layer 76B provision on non-Samsung template (Xiaomi 14 / 23127PN0CG)
+                r_prov = await send_rpc(
+                    {
+                        "action": "provision_profile",
+                        "secret": rpc_secret,
+                        "input": {
+                            "profile_name": "r1_live_xiaomi14_01",
+                            "seed_id": 2026,
+                            "hw_key": "xiaomi_14_23127PN0CG",
+                            "spc_f": "",
+                        },
+                    },
+                    timeout=100.0,
+                )
+                assert r_prov.get("ok") is True, f"Real provision_profile failed: {r_prov}"
+                assert r_prov.get("b1_len") == 76
+                assert r_prov.get("is_3layer_76b") is True
+                assert r_prov.get("search_ready") is True
+                assert r_prov.get("device_model") == "23127PN0CG"
+                for host_key in ("profile_dir", "assets_dir", "rootfs_path"):
+                    assert host_key not in r_prov
+
+                prof_dir = profiles_dir / "r1_live_xiaomi14_01"
+                assert (prof_dir / "device_token.txt").is_file()
+                assert (prof_dir / "enc_dat.bin").is_file()
+                assert (prof_dir / "properties.json").is_file()
+                assert (prof_dir / "tags_310.json").is_file()
+
+                # 2. Verify list_profiles sees the newly provisioned 76B profile
+                r_list = await send_rpc({"action": "list_profiles", "secret": rpc_secret}, timeout=10.0)
+                assert r_list.get("ok") is True
+                listed = {p["profile_name"]: p for p in r_list["profiles"]}
+                assert "r1_live_xiaomi14_01" in listed
+                assert listed["r1_live_xiaomi14_01"]["b1_len"] == 76
+                assert listed["r1_live_xiaomi14_01"]["is_3layer_76b"] is True
+
+                # 3. Cold + Warm real Qiling sign_request on Mobile API Gateway URL
+                body_b64 = base64.b64encode(b'{"caption":"r1_qiling_check"}').decode("ascii")
+                sign_payload = {
+                    "action": "sign_request",
+                    "secret": rpc_secret,
+                    "input": {
+                        "profile_name": "r1_live_xiaomi14_01",
+                        "url": "https://sv.shopee.vn/api/v2/biz/post/create",
+                        "body_b64": body_b64,
+                    },
+                }
+                r_cold = await send_rpc(sign_payload, timeout=35.0)
+                assert r_cold.get("ok") is True, f"Cold sign_request failed: {r_cold}"
+                hdr_cold = r_cold.get("headers", {})
+                assert len(hdr_cold.get("x-sap-ri", "")) == 52
+                assert len(hdr_cold.get("af-ac-enc-dat", "")) >= 16
+
+                r_warm = await send_rpc(sign_payload, timeout=15.0)
+                assert r_warm.get("ok") is True, f"Warm sign_request failed: {r_warm}"
+                hdr_warm = r_warm.get("headers", {})
+                assert len(hdr_warm.get("x-sap-ri", "")) == 52
+                assert hdr_warm["x-sap-ri"] != hdr_cold["x-sap-ri"]
+                assert r_warm["elapsed_ms"] < r_cold["elapsed_ms"]
+                assert r_warm["elapsed_ms"] < 600.0, f"Warm sign_request exceeded 600ms: {r_warm['elapsed_ms']}ms"
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        asyncio.run(run_real_qiling_flow())
+    finally:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                text=True,
+            )
+        else:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    for _ in range(25):
+        if not _is_port_open(port):
+            break
+        time.sleep(0.1)
+    assert not _is_port_open(port), f"Ephemeral port {port} still bound after real Qiling teardown"
 
 
 def test_desktop_go_contracts_and_binary_build(tmp_path: Path) -> None:

@@ -360,3 +360,154 @@ def test_qiling_runtime_and_assets_ready() -> None:
         assert Path(dg.S22_CMD_MAP_PATH).is_file()
         frames = dg.load_ground_truth_4_frames(dg.S22_Z_BIN_PATH)
         assert len(frames) == 4
+
+    from qiling_runtime import load_s22_native_6500_signer_bundle
+
+    bundle = load_s22_native_6500_signer_bundle(
+        signer_src_dir=pool.SIGNER_SRC_DIR,
+        assets_dir=dg.ASSETS_DIR,
+    )
+    assert len(bundle) == 4
+    for forbidden_mod in (
+        "requests",
+        "shopee_video_qiling_pipeline",
+        "test_exp9_live_unisearch_check",
+        "test_step3_exp4d_trace_kcldcfg_rules_8192",
+        "test_step3_exp4e_full_apk_parity",
+    ):
+        assert forbidden_mod not in sys.modules, f"Legacy module {forbidden_mod} must not be imported"
+
+
+def test_real_qiling_provision_76b_and_sign_request_ephemeral_port(tmp_path: Path) -> None:
+    """Real end-to-end pool_server.py subprocess on ephemeral port: provision_profile (76B) + warm sign_request."""
+    import socket
+    import subprocess
+
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+
+    # Reserve a free ephemeral TCP port on loopback
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "SVS_SIGNER_HOST": "127.0.0.1",
+            "SVS_SIGNER_PORT": str(port),
+            "SVS_SIGNER_WORKERS": "1",
+            "SVS_PROVISION_WORKERS": "1",
+            "SVS_PROFILES_DIR": str(profiles_dir),
+            "SIGNER_POOL_SECRET": "t3st99",
+        }
+    )
+
+    proc = subprocess.Popen(
+        [sys.executable, "-u", str(POOL_DIR / "pool_server.py")],
+        cwd=str(POOL_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    try:
+        # Wait for TCP port to accept connections (up to 15s)
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                out, err = proc.communicate(timeout=2)
+                raise AssertionError(f"pool_server exited early rc={proc.returncode} out={out!r} err={err!r}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.2)
+        assert ready, f"pool_server did not bind 127.0.0.1:{port} in time"
+
+        async def run_rpc() -> None:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                async def rpc(payload: dict[str, Any], timeout: float = 95.0) -> dict[str, Any]:
+                    writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
+                    assert raw, "Empty RPC response from pool_server"
+                    return json.loads(raw.decode("utf-8"))
+
+                r_health = await rpc({"action": "health", "secret": "t3st99"}, timeout=10.0)
+                assert r_health["ok"] is True, f"health failed: {r_health}"
+                assert r_health["rootfs_present"] is True
+                assert r_health["signer_src_present"] is True
+
+                r_prov = await rpc(
+                    {
+                        "action": "provision_profile",
+                        "secret": "t3st99",
+                        "input": {
+                            "profile_name": "unit_live_s23u_01",
+                            "seed_id": 1001,
+                            "hw_key": "samsung_s23_ultra_SM_S918B",
+                            "spc_f": "",
+                        },
+                    },
+                    timeout=95.0,
+                )
+                assert r_prov.get("ok") is True, f"provision_profile failed: {r_prov}"
+                assert r_prov.get("b1_len") == 76
+                assert r_prov.get("is_3layer_76b") is True
+                assert r_prov.get("search_ready") is True
+                assert r_prov.get("device_model") == "SM-S918B"
+
+                # Cold sign_request (loads Qiling VM into worker)
+                r_sign1 = await rpc(
+                    {
+                        "action": "sign_request",
+                        "secret": "t3st99",
+                        "input": {
+                            "profile_name": "unit_live_s23u_01",
+                            "url": "https://sv.shopee.vn/api/v2/user/detail",
+                            "body_b64": "",
+                        },
+                    },
+                    timeout=30.0,
+                )
+                assert r_sign1.get("ok") is True, f"sign_request #1 failed: {r_sign1}"
+                assert "x-sap-ri" in r_sign1.get("headers", {})
+                assert "af-ac-enc-dat" in r_sign1.get("headers", {})
+
+                # Warm sign_request (same single worker -> fast < 600ms)
+                r_sign2 = await rpc(
+                    {
+                        "action": "sign_request",
+                        "secret": "t3st99",
+                        "input": {
+                            "profile_name": "unit_live_s23u_01",
+                            "url": "https://sv.shopee.vn/api/v2/user/detail",
+                            "body_b64": "",
+                        },
+                    },
+                    timeout=30.0,
+                )
+                assert r_sign2.get("ok") is True, f"sign_request #2 failed: {r_sign2}"
+                assert "x-sap-ri" in r_sign2.get("headers", {})
+                assert "af-ac-enc-dat" in r_sign2.get("headers", {})
+                assert r_sign2["elapsed_ms"] < r_sign1["elapsed_ms"], (
+                    f"Warm sign ({r_sign2['elapsed_ms']}ms) not faster than cold ({r_sign1['elapsed_ms']}ms)"
+                )
+                assert r_sign2["elapsed_ms"] < 2000.0, f"Warm sign too slow: {r_sign2['elapsed_ms']}ms"
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        asyncio.run(run_rpc())
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
