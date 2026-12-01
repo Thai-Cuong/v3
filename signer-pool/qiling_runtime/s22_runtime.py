@@ -15,7 +15,6 @@ import re
 import struct
 import sys
 import time
-import types
 import uuid
 import zlib
 from pathlib import Path
@@ -368,18 +367,21 @@ def load_s22_native_6500_signer_bundle(
 
     if resolved_src:
         src_path = Path(resolved_src)
-        for cand in (src_path / "tests", src_path / "tests" / "_archive", src_path, src_path.parent):
-            if cand.is_dir() and str(cand) not in sys.path:
-                sys.path.insert(0, str(cand))
+        if src_path.is_dir() and str(src_path) not in sys.path:
+            sys.path.insert(0, str(src_path))
 
-    if "test_step2_inner_tlv_decrypt" not in sys.modules:
-        stub = types.ModuleType("test_step2_inner_tlv_decrypt")
-        stub.decrypt_enc_dat_file = lambda *a, **kw: ({}, b"")  # type: ignore[attr-defined]
-        sys.modules["test_step2_inner_tlv_decrypt"] = stub
+    from tune_qiling_parameters_v2 import (  # type: ignore
+        TunedShopeeSignerV2,
+        _build_profile_meta,
+    )
 
-    from test_exp9_live_unisearch_check import Exp9UnifiedLiveSigner  # type: ignore
-    from test_step3_exp4d_trace_kcldcfg_rules_8192 import build_s22_system_properties  # type: ignore
-    from test_step3_exp4e_full_apk_parity import build_s22_complete_sysprops  # type: ignore
+    from .exp9_runtime import (
+        build_exp9_unified_signer_class,
+        build_s22_complete_sysprops,
+        build_s22_system_properties,
+    )
+
+    Exp9UnifiedLiveSigner = build_exp9_unified_signer_class(TunedShopeeSignerV2, _build_profile_meta)
 
     def build_base_19_sysprops(raw_props: dict) -> dict:
         sp = build_s22_system_properties(raw_props)
