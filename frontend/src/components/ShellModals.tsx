@@ -1,16 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
+  AlertCircle,
   AlertTriangle,
   KeyRound,
   Laptop,
-  Lock,
   Search,
   ShieldCheck,
 } from 'lucide-react'
+import { ApiError } from '@/api/client'
+import { useChangePasswordMutation } from '@/api/queries/auth'
 import { useAuth } from '@/shared/authContext'
 import { cn, fmtDateOnly, fmtInt } from '@/shared/format'
-import type { NavRoute } from '@/shared/types'
-import { Button, Dialog, StatusText } from '@/components/ui'
+import { normalizeQuota, type NavRoute } from '@/shared/types'
+import { Button, Dialog, FormField, Input, StatusText } from '@/components/ui'
 
 interface QuickNavItem {
   id: NavRoute
@@ -153,8 +155,8 @@ export function DesktopManagerModal() {
         </div>
 
         <p className="text-[12.5px] leading-relaxed text-ink-secondary">
-          Tính năng tạo mã ghép nối 8 ký tự và danh sách thiết bị thời gian thực sẽ hoạt động ngay khi kết nối
-          dịch vụ máy chủ phiên bản V3.
+          Tính năng tạo mã ghép nối 8 ký tự và danh sách thiết bị thời gian thực sẽ hoạt động đầy đủ ở Pha 2
+          khi kết nối WebSocket Tunnel Desktop.
         </p>
       </div>
     </Dialog>
@@ -163,12 +165,11 @@ export function DesktopManagerModal() {
 
 export function QuotaPlanModal() {
   const { quotaModalOpen, closeQuotaModal, quota } = useAuth()
-  const plan = quota?.effective_plan
-  const tiktokUsed = quota?.tiktok_requests_used ?? 0
-  const shopeeUsed = quota?.shopee_requests_used ?? 0
-  const totalUsed = quota?.total_api_units_used ?? tiktokUsed + shopeeUsed
-  const limit = quota?.daily_api_units_limit ?? plan?.daily_api_units_limit ?? 30
-  const pct = limit > 0 ? Math.min(100, Math.round((totalUsed / limit) * 100)) : 0
+  const q = normalizeQuota(quota)
+  const limit = q.dailyApiUnitsLimit > 0 ? q.dailyApiUnitsLimit : 30
+  const totalPct = Math.min(100, Math.round((q.totalApiUnitsUsed / limit) * 100))
+  const tiktokPct = Math.min(100, Math.round((q.tiktokRequestsUsed / limit) * 100))
+  const shopeePct = Math.min(100, Math.round((q.shopeeRequestsUsed / limit) * 100))
 
   return (
     <Dialog
@@ -185,9 +186,12 @@ export function QuotaPlanModal() {
         </Button>
       }
     >
-      <div className="flex flex-col gap-4">
-        {quota?.plan_expired && (
-          <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-[12.5px] text-amber-900">
+      <div data-testid="quota-modal" className="flex flex-col gap-4">
+        {q.planExpired && (
+          <div
+            data-testid="quota-plan-expired-banner"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-[12.5px] text-amber-900"
+          >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
             <span>
               Gói VIP đã hết hạn. Tài khoản hiện áp dụng hạn mức gói Dùng thử (1 acc · 2 bài/ngày/acc · 30 lượt
@@ -200,40 +204,77 @@ export function QuotaPlanModal() {
           <div className="flex items-center gap-2.5">
             <ShieldCheck className="h-5 w-5 text-brand" />
             <div>
-              <div className="text-[14px] font-semibold text-ink">
-                Gói hiện tại: {plan?.display_name || 'Dùng thử'}
+              <div className="text-[14px] font-semibold text-ink" data-testid="quota-plan-name">
+                Gói hiện tại: {q.displayName}
               </div>
               <div className="text-[12px] text-ink-muted">
-                Hạn sử dụng: {fmtDateOnly(quota?.plan_expires_at)}
+                Hạn sử dụng: {fmtDateOnly(q.planExpiresAt)}
               </div>
             </div>
           </div>
-          <StatusText tone={quota?.plan_expired ? 'warning' : 'success'}>
-            {quota?.plan_expired ? 'Hết hạn VIP' : 'Đang hoạt động'}
+          <StatusText tone={q.planExpired ? 'warning' : 'success'}>
+            {q.planExpired ? 'Hết hạn VIP' : 'Đang hoạt động'}
           </StatusText>
         </div>
 
+        {/* Combined + 2 separate TikTok & Shopee progress bars */}
         <div className="rounded-xl border border-line bg-surface p-4">
           <div className="flex items-center justify-between text-[12.5px]">
             <span className="font-medium text-ink">Tổng lượt gọi TikTok + Shopee hôm nay</span>
-            <span className="font-mono font-semibold text-ink tabular-nums">
-              {fmtInt(totalUsed)} / {fmtInt(limit)}
+            <span
+              data-testid="quota-total-value"
+              className="font-mono font-semibold text-ink tabular-nums"
+            >
+              {fmtInt(q.totalApiUnitsUsed)} / {fmtInt(limit)}
             </span>
           </div>
-          <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface-muted">
-            <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${pct}%` }} />
+          <div
+            data-testid="quota-total-bar"
+            className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface-muted"
+          >
+            <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${totalPct}%` }} />
           </div>
-          <div className="mt-3 grid grid-cols-2 gap-3 text-[12px] text-ink-secondary">
-            <div className="rounded-lg bg-surface-subtle px-3 py-2">
-              <div className="text-ink-muted">Lượt gọi TikTok hôm nay</div>
-              <div className="mt-0.5 font-mono text-[14px] font-semibold text-ink tabular-nums">
-                {fmtInt(tiktokUsed)}
+
+          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="rounded-lg bg-surface-subtle px-3 py-2.5">
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-ink-muted">Lượt gọi TikTok hôm nay</span>
+                <span
+                  data-testid="quota-tiktok-value"
+                  className="font-mono font-semibold text-ink tabular-nums"
+                >
+                  {fmtInt(q.tiktokRequestsUsed)}
+                </span>
+              </div>
+              <div
+                data-testid="quota-tiktok-bar"
+                className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200"
+              >
+                <div
+                  className="h-full rounded-full bg-slate-800 transition-all"
+                  style={{ width: `${tiktokPct}%` }}
+                />
               </div>
             </div>
-            <div className="rounded-lg bg-surface-subtle px-3 py-2">
-              <div className="text-ink-muted">Lượt gọi Shopee hôm nay</div>
-              <div className="mt-0.5 font-mono text-[14px] font-semibold text-ink tabular-nums">
-                {fmtInt(shopeeUsed)}
+
+            <div className="rounded-lg bg-surface-subtle px-3 py-2.5">
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-ink-muted">Lượt gọi Shopee hôm nay</span>
+                <span
+                  data-testid="quota-shopee-value"
+                  className="font-mono font-semibold text-ink tabular-nums"
+                >
+                  {fmtInt(q.shopeeRequestsUsed)}
+                </span>
+              </div>
+              <div
+                data-testid="quota-shopee-bar"
+                className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200"
+              >
+                <div
+                  className="h-full rounded-full bg-brand transition-all"
+                  style={{ width: `${shopeePct}%` }}
+                />
               </div>
             </div>
           </div>
@@ -242,26 +283,26 @@ export function QuotaPlanModal() {
         <div className="grid grid-cols-2 gap-2.5 text-[12.5px] sm:grid-cols-4">
           <div className="rounded-lg border border-line px-3 py-2">
             <div className="text-[11.5px] text-ink-muted">Acc Shopee</div>
-            <div className="font-mono font-semibold text-ink tabular-nums">
-              {fmtInt(plan?.max_shopee_accounts ?? 1)}
+            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-accounts">
+              {fmtInt(q.shopeeAccountsUsed)} / {fmtInt(q.maxShopeeAccounts)}
             </div>
           </div>
           <div className="rounded-lg border border-line px-3 py-2">
             <div className="text-[11.5px] text-ink-muted">Bài/ngày/acc</div>
-            <div className="font-mono font-semibold text-ink tabular-nums">
-              {fmtInt(plan?.daily_publish_per_account ?? 2)}
+            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-publish">
+              {fmtInt(q.dailyPublishPerAccount)}
             </div>
           </div>
           <div className="rounded-lg border border-line px-3 py-2">
             <div className="text-[11.5px] text-ink-muted">Kênh TikTok</div>
-            <div className="font-mono font-semibold text-ink tabular-nums">
-              {fmtInt(plan?.max_tiktok_channels ?? 3)}
+            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-channels">
+              {fmtInt(q.tiktokChannelsUsed)} / {fmtInt(q.maxTiktokChannels)}
             </div>
           </div>
           <div className="rounded-lg border border-line px-3 py-2">
             <div className="text-[11.5px] text-ink-muted">PC kết nối</div>
-            <div className="font-mono font-semibold text-ink tabular-nums">
-              {fmtInt(plan?.max_desktop_devices ?? 1)}
+            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-devices">
+              {fmtInt(q.desktopDevicesUsed)} / {fmtInt(q.maxDesktopDevices)}
             </div>
           </div>
         </div>
@@ -271,58 +312,124 @@ export function QuotaPlanModal() {
 }
 
 export function ChangePasswordModal() {
-  const { changePasswordModalOpen, closeChangePasswordModal } = useAuth()
+  const { changePasswordModalOpen, closeChangePasswordModal, pushToast } = useAuth()
+  const changeMutation = useChangePasswordMutation()
+  const [currentPassword, setCurrentPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
+  const [errorMsg, setErrorMsg] = useState('')
+
+  const handleClose = () => {
+    setCurrentPassword('')
+    setNewPassword('')
+    setConfirmPassword('')
+    setErrorMsg('')
+    closeChangePasswordModal()
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setErrorMsg('')
+    if (newPassword.length < 8) {
+      setErrorMsg('Mật khẩu mới phải có ít nhất 8 ký tự.')
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setErrorMsg('Xác nhận mật khẩu mới không khớp.')
+      return
+    }
+    try {
+      const res = await changeMutation.mutateAsync({
+        current_password: currentPassword,
+        new_password: newPassword,
+      })
+      pushToast('success', res.message || 'Đổi mật khẩu thành công.')
+      handleClose()
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setErrorMsg(err.message)
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Không thể đổi mật khẩu.')
+      }
+    }
+  }
 
   return (
     <Dialog
       open={changePasswordModalOpen}
       onOpenChange={(open) => {
-        if (!open) closeChangePasswordModal()
+        if (!open) handleClose()
       }}
       title="Đổi mật khẩu"
       description="Đổi mật khẩu sẽ tự động đăng xuất toàn bộ các phiên đăng nhập trên thiết bị khác."
       size="sm"
-      footer={
-        <Button variant="secondary" onClick={closeChangePasswordModal}>
-          Đóng
-        </Button>
-      }
     >
-      <div className="flex items-start gap-3 rounded-xl border border-line bg-surface-subtle/60 p-4 text-[12.5px] text-ink-secondary">
-        <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
-        <span>
-          Biểu mẫu đổi mật khẩu sẽ được kích hoạt đầy đủ khi nối hợp đồng OpenAPI xác thực ở bước tiếp theo.
-        </span>
-      </div>
+      <form
+        onSubmit={handleSubmit}
+        data-testid="change-password-modal"
+        className="flex flex-col gap-3.5"
+      >
+        {errorMsg && (
+          <div
+            role="alert"
+            data-testid="change-password-error"
+            className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50/80 px-3 py-2.5 text-[12.5px] text-red-800"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        <FormField label="Mật khẩu hiện tại" required>
+          <Input
+            type="password"
+            required
+            autoComplete="current-password"
+            data-testid="change-password-current"
+            value={currentPassword}
+            onChange={(e) => setCurrentPassword(e.target.value)}
+          />
+        </FormField>
+
+        <FormField label="Mật khẩu mới" required hint="Tối thiểu 8 ký tự và khác mật khẩu cũ">
+          <Input
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            data-testid="change-password-new"
+            value={newPassword}
+            onChange={(e) => setNewPassword(e.target.value)}
+          />
+        </FormField>
+
+        <FormField label="Xác nhận mật khẩu mới" required>
+          <Input
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            data-testid="change-password-confirm"
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+          />
+        </FormField>
+
+        <div className="mt-2 flex items-center justify-end gap-2">
+          <Button type="button" variant="secondary" onClick={handleClose}>
+            Hủy
+          </Button>
+          <Button
+            type="submit"
+            variant="primary"
+            loading={changeMutation.isPending}
+            data-testid="change-password-submit"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            <span>Cập nhật mật khẩu</span>
+          </Button>
+        </div>
+      </form>
     </Dialog>
-  )
-}
-
-export function AuthGateView() {
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-canvas px-4 py-10">
-      <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-7 shadow-sm">
-        <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-brand text-[15px] font-bold text-white">
-            SV
-          </span>
-          <div>
-            <h1 className="text-[18px] font-bold tracking-[-0.02em] text-ink">Shopee Video Studio</h1>
-            <p className="text-[12px] text-ink-muted">Nền tảng SaaS tự động hóa Shopee Video Affiliate</p>
-          </div>
-        </div>
-
-        <div className="mt-6 flex items-start gap-3 rounded-xl border border-line bg-surface-subtle/60 p-4 text-[12.5px] text-ink-secondary">
-          <Lock className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
-          <div>
-            <div className="font-semibold text-ink">Yêu cầu đăng nhập tài khoản</div>
-            <p className="mt-1 leading-relaxed text-ink-muted">
-              Cổng đăng nhập, đăng ký email và xác nhận mã OTP 6 số đang ở chế độ khung sẵn sàng tích hợp
-              OpenAPI V3.
-            </p>
-          </div>
-        </div>
-      </div>
-    </div>
   )
 }

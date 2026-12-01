@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
-import { apiRequest, refreshSession, setAccessToken, setOnSessionExpired } from '@/api/client'
-import { queryClient } from '@/api/queryClient'
+import { useQueryClient } from '@tanstack/react-query'
+import { apiRequest, getAccessToken, refreshSession, setAccessToken, setOnSessionExpired } from '@/api/client'
+import { AUTH_ME_QUERY_KEY, useMeQuery, type MeResponse } from '@/api/queries/auth'
 import { buildLocalMediaUrl, DEFAULT_LOCAL_PREVIEW_BASE } from '@/shared/localPreview'
 import { pathForRoute, routeFromLocation, type RouteQueryParams } from '@/shared/router'
 import type {
@@ -62,9 +63,11 @@ export function AuthProvider({
   initialRoute,
   skipBootstrap = false,
 }: AuthProviderProps) {
-  const [booting, setBooting] = useState(!skipBootstrap && !initialUser)
-  const [user, setUser] = useState<AuthUser | null>(initialUser)
-  const [quota, setQuota] = useState<QuotaStatus | null>(initialQuota)
+  const qc = useQueryClient()
+  const [refreshChecked, setRefreshChecked] = useState(skipBootstrap || Boolean(initialUser))
+  const [meEnabled, setMeEnabled] = useState(false)
+  const [manualUser, setManualUser] = useState<AuthUser | null>(initialUser)
+  const [manualQuota, setManualQuota] = useState<QuotaStatus | null>(initialQuota)
   const [route, setRoute] = useState<NavRoute>(() =>
     initialRoute ?? routeFromLocation(window.location.pathname, window.location.hash)
   )
@@ -77,20 +80,23 @@ export function AuthProvider({
   const [quotaModalOpen, setQuotaModalOpen] = useState(false)
   const [changePasswordModalOpen, setChangePasswordModalOpen] = useState(false)
 
+  const meQuery = useMeQuery(meEnabled)
+
+  const user: AuthUser | null = meQuery.data?.user ?? manualUser
+  const quota: QuotaStatus | null = meQuery.data?.quota ?? manualQuota
+  const booting = !refreshChecked || (meEnabled && meQuery.isPending && !user)
+
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
   }, [])
 
-  const pushToast = useCallback(
-    (kind: ToastItem['kind'], message: string) => {
-      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
-      setToasts((prev) => [...prev.slice(-4), { id, kind, message }])
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id))
-      }, 4500)
-    },
-    []
-  )
+  const pushToast = useCallback((kind: ToastItem['kind'], message: string) => {
+    const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+    setToasts((prev) => [...prev.slice(-4), { id, kind, message }])
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id))
+    }, 4500)
+  }, [])
 
   const navigate = useCallback((next: NavRoute, query?: RouteQueryParams) => {
     setRoute(next)
@@ -110,36 +116,33 @@ export function AuthProvider({
 
   useEffect(() => {
     setOnSessionExpired(() => {
-      setUser(null)
-      setQuota(null)
+      setManualUser(null)
+      setManualQuota(null)
+      setMeEnabled(false)
       setDesktopDevices([])
-      queryClient.clear()
+      qc.clear()
     })
     return () => setOnSessionExpired(null)
-  }, [])
+  }, [qc])
 
   useEffect(() => {
     if (skipBootstrap || initialUser) return
     let active = true
     const bootstrap = async () => {
       try {
-        const token = await refreshSession()
+        const existing = getAccessToken()
+        const token = existing || (await refreshSession())
         if (!active) return
-        if (!token) {
-          setBooting(false)
-          return
+        if (token) {
+          setMeEnabled(true)
+          setBackendOnline(true)
         }
-        const me = await apiRequest<{ user: AuthUser; quota?: QuotaStatus }>('/auth/me')
-        if (!active) return
-        setUser(me.user)
-        setQuota(me.quota ?? null)
-        setBackendOnline(true)
       } catch {
         if (!active) return
-        setUser(null)
-        setQuota(null)
+        setManualUser(null)
+        setManualQuota(null)
       } finally {
-        if (active) setBooting(false)
+        if (active) setRefreshChecked(true)
       }
     }
     void bootstrap()
@@ -148,16 +151,29 @@ export function AuthProvider({
     }
   }, [skipBootstrap, initialUser])
 
-  const setSession = useCallback((nextUser: AuthUser | null, nextQuota?: QuotaStatus | null, token?: string) => {
-    if (token !== undefined) {
-      setAccessToken(token)
-    }
-    setUser(nextUser)
-    if (nextQuota !== undefined) {
-      setQuota(nextQuota)
-    }
-    setBooting(false)
-  }, [])
+  const setSession = useCallback(
+    (nextUser: AuthUser | null, nextQuota?: QuotaStatus | null, token?: string) => {
+      if (token !== undefined) {
+        setAccessToken(token)
+      }
+      setManualUser(nextUser)
+      if (nextQuota !== undefined) {
+        setManualQuota(nextQuota)
+      }
+      if (nextUser && nextQuota) {
+        qc.setQueryData<MeResponse>(AUTH_ME_QUERY_KEY, {
+          user: nextUser as MeResponse['user'],
+          quota: nextQuota as MeResponse['quota'],
+        })
+        setMeEnabled(true)
+      } else if (!nextUser) {
+        setMeEnabled(false)
+        qc.removeQueries({ queryKey: AUTH_ME_QUERY_KEY })
+      }
+      setRefreshChecked(true)
+    },
+    [qc]
+  )
 
   const logout = useCallback(async () => {
     try {
@@ -166,12 +182,13 @@ export function AuthProvider({
       // Clear local session even if server logout fails
     } finally {
       setAccessToken('')
-      setUser(null)
-      setQuota(null)
+      setManualUser(null)
+      setManualQuota(null)
+      setMeEnabled(false)
       setDesktopDevices([])
-      queryClient.clear()
+      qc.clear()
     }
-  }, [])
+  }, [qc])
 
   const activeDevice = useMemo(() => desktopDevices.find((d) => d.online) ?? null, [desktopDevices])
   const desktopOnline = activeDevice !== null
