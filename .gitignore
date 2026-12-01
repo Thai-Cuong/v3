@@ -1,6 +1,7 @@
 # Evidence vault & local runtime (NEVER commit to Git)
 .qa_evidence/
 .venv/
+.devdata/
 .env
 .env.local
 .env.*.local
