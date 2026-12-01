@@ -16,7 +16,7 @@ down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-GLOBAL_TABLES: tuple[str, ...] = (
+GLOBAL_TABLES = (
     "plans",
     "users",
     "email_tokens",
@@ -25,7 +25,7 @@ GLOBAL_TABLES: tuple[str, ...] = (
     "prewarmed_profiles",
 )
 
-TENANT_TABLES: tuple[str, ...] = (
+TENANT_TABLES = (
     "user_sessions",
     "usage_daily",
     "usage_daily_accounts",
