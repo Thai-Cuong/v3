@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -44,12 +45,42 @@ func ParseDeepLink(raw string) (code string, serverURL string, ok bool) {
 	return code, serverURL, true
 }
 
+func parseAPIError(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var asStr string
+	if err := json.Unmarshal(trimmed, &asStr); err == nil {
+		return strings.TrimSpace(asStr)
+	}
+	var asObj struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(trimmed, &asObj); err == nil {
+		msg := strings.TrimSpace(asObj.Message)
+		code := strings.TrimSpace(asObj.Code)
+		if code != "" && msg != "" {
+			return fmt.Sprintf("[%s] %s", code, msg)
+		}
+		if msg != "" {
+			return msg
+		}
+		return code
+	}
+	return string(trimmed)
+}
+
 func ExchangeCode(st *config.Store, code string) error {
 	hostname, _ := os.Hostname()
+	trimmedCode := strings.TrimSpace(code)
 	payload := map[string]string{
-		"code":        strings.TrimSpace(code),
+		"pair_code":   trimmedCode,
+		"code":        trimmedCode,
 		"machine_id":  st.MachineID,
 		"hostname":    hostname,
+		"os_label":    runtime.GOOS + "/" + runtime.GOARCH,
 		"app_version": config.AppVersion,
 	}
 	body, err := json.Marshal(payload)
@@ -65,14 +96,15 @@ func ExchangeCode(st *config.Store, code string) error {
 	defer resp.Body.Close()
 
 	var out struct {
-		DeviceToken string `json:"device_token"`
-		UserID      string `json:"user_id"`
-		WebURL      string `json:"web_url"`
-		Error       string `json:"error"`
+		DeviceToken string          `json:"device_token"`
+		UserID      string          `json:"user_id"`
+		WebURL      string          `json:"web_url"`
+		Error       json.RawMessage `json:"error"`
 	}
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out)
 	if resp.StatusCode != http.StatusOK || out.DeviceToken == "" {
-		return fmt.Errorf("pair failed (HTTP %d): %s", resp.StatusCode, out.Error)
+		errMsg := parseAPIError(out.Error)
+		return fmt.Errorf("pair failed (HTTP %d): %s", resp.StatusCode, errMsg)
 	}
 
 	st.DeviceToken = out.DeviceToken

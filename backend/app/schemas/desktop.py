@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class DesktopDownloadInfoResponse(BaseModel):
@@ -18,12 +18,19 @@ class DesktopDownloadInfoResponse(BaseModel):
 
 class PairCodeResponse(BaseModel):
     pair_code: str
+    code: str
     expires_in_sec: int
     deep_link: str
 
 
 class PairExchangeRequest(BaseModel):
-    pair_code: str = Field(min_length=4, max_length=32)
+    model_config = ConfigDict(populate_by_name=True)
+
+    pair_code: str = Field(
+        min_length=4,
+        max_length=32,
+        validation_alias=AliasChoices("pair_code", "code"),
+    )
     machine_id: str = Field(min_length=1, max_length=128)
     hostname: str = Field(default="", max_length=128)
     os_label: str = Field(default="", max_length=128)
@@ -46,6 +53,7 @@ class DesktopDeviceItem(BaseModel):
     online: bool
     preview_addr: str
     preview_token: str
+    connected_at: datetime | None = None
     last_seen_at: datetime | None = None
     created_at: datetime
 

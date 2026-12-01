@@ -90,6 +90,7 @@ async def create_pair_code(
 
     return PairCodeResponse(
         pair_code=code,
+        code=code,
         expires_in_sec=_PAIR_CODE_TTL_SEC,
         deep_link=f"shopeevideo://pair?code={code}",
     )
@@ -233,6 +234,7 @@ async def list_desktop_devices(
     for dev in rows:
         is_online = tunnel_hub.is_online(current_user.id, dev.machine_id)
         live_addr, live_token = tunnel_hub.get_ephemeral_preview(current_user.id, dev.machine_id)
+        live_connected_at = tunnel_hub.get_connected_at(current_user.id, dev.machine_id)
         items.append(
             DesktopDeviceItem(
                 machine_id=dev.machine_id,
@@ -242,6 +244,7 @@ async def list_desktop_devices(
                 online=is_online,
                 preview_addr=live_addr if is_online and live_addr else dev.preview_addr,
                 preview_token=live_token if is_online else "",
+                connected_at=live_connected_at if is_online and live_connected_at else dev.last_seen_at,
                 last_seen_at=dev.last_seen_at,
                 created_at=dev.created_at,
             )

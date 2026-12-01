@@ -193,6 +193,12 @@ class TunnelHub:
             return ("", "")
         return (conn.preview_addr, conn.preview_token)
 
+    def get_connected_at(self, user_id: str | uuid.UUID, machine_id: str) -> datetime | None:
+        conn = self._connections.get((str(user_id), machine_id))
+        if conn is None:
+            return None
+        return conn.connected_at
+
     def _select_connection(
         self,
         uid: str,

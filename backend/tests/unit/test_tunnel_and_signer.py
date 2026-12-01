@@ -35,6 +35,7 @@ from app.core.errors import AppError, RequestIdMiddleware, register_exception_ha
 from app.core.redis_client import get_redis_queue
 from app.core.security import sha256_hex
 from app.models.auth import User
+from app.models.desktop import DesktopDevice
 from app.models.shopee import PrewarmedProfile
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokVideo
@@ -840,3 +841,152 @@ async def test_tc24_internal_rpc_secret_guard_dispatch_and_tiered_timeouts(
             target_machine_id="pc-worker-target",
         )
     assert err_exc.value.status_code == 401
+
+
+# =============================================================================
+# Regression Tests for R1 Findings (BUG-INFRA-01 .. BUG-INFRA-04)
+# =============================================================================
+
+
+async def test_bug_infra_01_signer_client_timeout_no_retry_and_exact_code() -> None:
+    attempts = 0
+
+    async def slow_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal attempts
+        try:
+            line = await reader.readline()
+            if line:
+                attempts += 1
+                await asyncio.sleep(2.0)
+        finally:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+
+    server = await asyncio.start_server(slow_handler, "127.0.0.1", 0)
+    host, port = str(server.sockets[0].getsockname()[0]), int(server.sockets[0].getsockname()[1])
+    try:
+        client = SignerClient(host=host, port=port, secret="sec", read_timeout=0.15)
+        try:
+            with pytest.raises(SignerClientError) as exc_info:
+                await client.sign_request(
+                    profile_name="pw_s23u_timeout",
+                    url="https://sv.shopee.vn/api/v2/user/detail",
+                )
+            assert exc_info.value.code == "signer_timeout"
+            assert attempts == 1
+        finally:
+            await client.close()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_bug_infra_02_03_04_alias_code_realtime_keys_401_and_suspend_db_offline(
+    db_session: AsyncSession,
+    create_verified_user: Any,
+) -> None:
+    p2_app = _build_p2_test_app()
+    tunnel_hub: TunnelHub = p2_app.state.tunnel_hub
+
+    user, access_token, _ = await create_verified_user(email="regress-r1@test.local", plan_code="vip1")
+    auth_headers = {"Authorization": f"Bearer {access_token}"}
+
+    async with _run_ephemeral_uvicorn(p2_app) as (host, port):
+        base_http = f"http://{host}:{port}"
+        base_ws = f"ws://{host}:{port}"
+
+        async with AsyncClient(base_url=base_http) as client:
+            # BUG-INFRA-02: pair-code returns both pair_code & code; exchange accepts `code` alias
+            pair_resp = (await client.post("/api/v3/desktop/pair-code", headers=auth_headers)).json()
+            assert pair_resp["code"] == pair_resp["pair_code"]
+
+            ex_resp = await client.post(
+                "/api/v3/desktop/pair/exchange",
+                json={
+                    "code": pair_resp["code"],
+                    "machine_id": "pc-susp-1",
+                    "hostname": "PC-SUSP-1",
+                    "app_version": "3.0.0",
+                },
+            )
+            assert ex_resp.status_code == 200
+            device_token = ex_resp.json()["device_token"]
+
+            # BUG-INFRA-04: invalid token on /ws/desktop must return HTTP 401 (not 403)
+            with pytest.raises(websockets.exceptions.InvalidStatus) as bad_tok_exc:
+                async with websockets.connect(
+                    f"{base_ws}/ws/desktop",
+                    additional_headers={"Authorization": "Bearer invalid-revoked-token"},
+                ):
+                    pass
+            assert bad_tok_exc.value.response.status_code == 401
+
+            # Connect /ws/web and verify BUG-INFRA-03 keys (type, event, payload, data, timestamp, ts)
+            ws_ticket = (await client.post("/api/v3/auth/ws-ticket", headers=auth_headers)).json()["ticket"]
+            web_events: list[dict[str, Any]] = []
+
+            async def _read_web(ws_conn: Any) -> None:
+                try:
+                    async for raw in ws_conn:
+                        web_events.append(json.loads(raw))
+                except Exception:
+                    pass
+
+            async with websockets.connect(f"{base_ws}/ws/web?ticket={ws_ticket}") as web_ws:
+                web_task = asyncio.create_task(_read_web(web_ws))
+
+                async with websockets.connect(
+                    f"{base_ws}/ws/desktop",
+                    additional_headers={
+                        "Authorization": f"Bearer {device_token}",
+                        "X-Preview-Token": "ephem_tok_susp",
+                        "X-Preview-Addr": "http://127.0.0.1:17890",
+                    },
+                ) as desk_ws:
+                    for _ in range(40):
+                        if tunnel_hub.is_online(str(user.id), "pc-susp-1") and web_events:
+                            break
+                        await asyncio.sleep(0.05)
+
+                    # BUG-INFRA-02: GET /devices includes connected_at
+                    devs = (await client.get("/api/v3/desktop/devices", headers=auth_headers)).json()["items"]
+                    assert devs[0]["connected_at"] is not None
+
+                    # BUG-INFRA-03: verify dual keys on /ws/web frame
+                    ev0 = web_events[0]
+                    assert ev0["type"] == "desktop.status"
+                    assert ev0["event"] == "desktop.status"
+                    assert isinstance(ev0["payload"], dict)
+                    assert ev0["payload"] == ev0["data"]
+                    assert isinstance(ev0["timestamp"], str) and ev0["timestamp"] == ev0["ts"]
+
+                    # BUG-INFRA-04: Admin suspend calls tunnel_hub.disconnect_user -> DB must flip is_online=False
+                    closed = await tunnel_hub.disconnect_user(str(user.id))
+                    assert closed == 1
+                    with suppress(Exception):
+                        await asyncio.wait_for(desk_ws.recv(), timeout=2.0)
+
+                for _ in range(40):
+                    db_session.expire_all()
+                    async with with_tenant_tx(db_session, user.id):
+                        dev_row = (
+                            await db_session.execute(
+                                select(DesktopDevice).where(DesktopDevice.machine_id == "pc-susp-1")
+                            )
+                        ).scalar_one()
+                        if dev_row.is_online is False:
+                            break
+                    await asyncio.sleep(0.05)
+
+                web_task.cancel()
+
+            db_session.expire_all()
+            async with with_tenant_tx(db_session, user.id):
+                dev_row = (
+                    await db_session.execute(
+                        select(DesktopDevice).where(DesktopDevice.machine_id == "pc-susp-1")
+                    )
+                ).scalar_one()
+                assert dev_row.is_online is False
+

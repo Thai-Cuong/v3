@@ -42,10 +42,15 @@ class RealtimeHub:
         if not sockets:
             return 0
 
+        now_iso = datetime.now(UTC).isoformat()
+        payload_dict = data if data is not None else {}
         frame = {
+            "type": event,
             "event": event,
-            "data": data if data is not None else {},
-            "ts": datetime.now(UTC).isoformat(),
+            "payload": payload_dict,
+            "data": payload_dict,
+            "timestamp": now_iso,
+            "ts": now_iso,
         }
         delivered = 0
         dead: list[Any] = []

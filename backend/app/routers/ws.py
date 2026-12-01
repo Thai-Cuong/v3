@@ -9,6 +9,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from sqlalchemy import update
 
 from app.core.config import get_settings
@@ -52,6 +53,26 @@ def _extract_bearer_token(header_val: str | None) -> str:
     return parts[1].strip()
 
 
+async def _deny_ws_handshake(
+    websocket: WebSocket,
+    *,
+    status_code: int,
+    code: str,
+    message: str,
+    close_code: int,
+) -> None:
+    extensions = websocket.scope.get("extensions") or {}
+    if isinstance(extensions, dict) and "websocket.http.response" in extensions:
+        await websocket.send_denial_response(
+            JSONResponse(
+                status_code=status_code,
+                content={"error": {"code": code, "message": message}},
+            )
+        )
+        return
+    await websocket.close(code=close_code, reason=message)
+
+
 @router.websocket("/ws/web")
 async def ws_web_endpoint(websocket: WebSocket) -> None:
     ticket = (websocket.query_params.get("ticket") or "").strip()
@@ -88,7 +109,7 @@ async def ws_web_endpoint(websocket: WebSocket) -> None:
         while True:
             text_data = await websocket.receive_text()
             if text_data.strip().lower() == "ping":
-                await websocket.send_json({"event": "pong"})
+                await websocket.send_json({"type": "pong", "event": "pong"})
     except WebSocketDisconnect:
         pass
     except Exception:
@@ -126,7 +147,13 @@ async def _background_sync_assets(
 async def ws_desktop_endpoint(websocket: WebSocket) -> None:
     device_token = _extract_bearer_token(websocket.headers.get("authorization"))
     if not device_token:
-        await websocket.close(code=4001, reason="Missing device token")
+        await _deny_ws_handshake(
+            websocket,
+            status_code=401,
+            code="UNAUTHORIZED",
+            message="Missing device token",
+            close_code=4001,
+        )
         return
 
     preview_token = (websocket.headers.get("x-preview-token") or "").strip()
@@ -138,7 +165,13 @@ async def ws_desktop_endpoint(websocket: WebSocket) -> None:
         auth_info = await call_authenticate_desktop_device(session, token_hash)
 
     if auth_info is None:
-        await websocket.close(code=4001, reason="Invalid device token or suspended account")
+        await _deny_ws_handshake(
+            websocket,
+            status_code=401,
+            code="UNAUTHORIZED",
+            message="Invalid device token or suspended account",
+            close_code=4001,
+        )
         return
 
     user_id: uuid.UUID = auth_info["user_id"]
@@ -212,8 +245,8 @@ async def ws_desktop_endpoint(websocket: WebSocket) -> None:
             with suppress(asyncio.CancelledError, Exception):
                 await sync_task
 
-        was_current = tunnel_hub.unregister(user_id, machine_id, websocket=websocket)
-        if was_current:
+        tunnel_hub.unregister(user_id, machine_id, websocket=websocket)
+        if not tunnel_hub.is_online(user_id, machine_id):
             try:
                 async with factory() as session, with_tenant_tx(session, user_id):
                     await session.execute(

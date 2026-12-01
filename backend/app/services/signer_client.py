@@ -127,6 +127,12 @@ class SignerClient:
                     if not isinstance(parsed, dict):
                         raise SignerClientError("Signer pool returned non-object JSON response")
                     return parsed
+                except TimeoutError as exc:
+                    await self._close_unlocked()
+                    raise SignerClientError(
+                        f"Signer pool RPC timed out after {rpc_timeout:.1f}s",
+                        code="signer_timeout",
+                    ) from exc
                 except (ConnectionError, BrokenPipeError, OSError) as exc:
                     last_exc = exc
                     await self._close_unlocked()
@@ -135,12 +141,6 @@ class SignerClient:
                             f"Signer pool TCP connection failed: {exc}",
                             code="signer_connection_failed",
                         ) from exc
-                except TimeoutError as exc:
-                    await self._close_unlocked()
-                    raise SignerClientError(
-                        f"Signer pool RPC timed out after {rpc_timeout:.1f}s",
-                        code="signer_timeout",
-                    ) from exc
                 except json.JSONDecodeError as exc:
                     await self._close_unlocked()
                     raise SignerClientError(
