@@ -947,10 +947,11 @@ async def test_r1_regression_settings_inheritance_dup_name_fallback_validation_a
     )
     assert r_bad_mcn.status_code == 422
 
-    # BUG-DOM-05: 1-click mark-all ({}) runs 3-step flow and clears unread_notifications & is_unread in DB
+    # BUG-DOM-05 + BUG-DOM-06: 64-bit action_id exact precision + 1-click mark-all ({}) 3-step flow
     r_noti = await domain_client.get(f"/api/v3/accounts/{acc1_id}/notifications?refresh=true", headers=hdr)
     assert r_noti.status_code == 200
     assert r_noti.json()["unread_count"] == 3
+    assert r_noti.json()["items"][0]["action_id"] == "1024362626634899664"
     assert r_noti.json()["items"][0]["is_unread"] is True
 
     fake_hub.dispatches.clear()
@@ -965,7 +966,12 @@ async def test_r1_regression_settings_inheritance_dup_name_fallback_validation_a
     dispatched_urls = [d["payload"]["url"] for d in fake_hub.dispatches]
     assert any("get_unread_count" in u for u in dispatched_urls)
     assert any("get_action_id_list" in u for u in dispatched_urls)
-    assert any("mark_action_cate_list_as_read" in u for u in dispatched_urls)
+    mark_dispatches = [d for d in fake_hub.dispatches if "mark_action_cate_list_as_read" in d["payload"]["url"]]
+    assert len(mark_dispatches) == 1
+    mark_body = json.loads(base64.b64decode(mark_dispatches[0]["payload"]["body_b64"]).decode("utf-8"))
+    assert mark_body["action_category_data_list"] == [
+        {"action_category": 1, "last_action_id": 1024362626634899664}
+    ]
 
     r_noti_after = await domain_client.get(f"/api/v3/accounts/{acc1_id}/notifications", headers=hdr)
     assert r_noti_after.status_code == 200

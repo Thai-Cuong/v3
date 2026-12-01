@@ -111,10 +111,23 @@ def _mask_contact(value: str) -> str:
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
-    try:
-        if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
             return default
-        return int(float(val))
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                return int(float(s))
+            except ValueError:
+                return default
+    try:
+        return int(val)
     except (TypeError, ValueError):
         return default
 
