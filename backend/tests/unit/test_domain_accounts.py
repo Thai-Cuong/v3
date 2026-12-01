@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import with_tenant_tx
 from app.core.quota import vn_today
 from app.main import create_app
-from app.models.publishing import PublishJob
+from app.models.publishing import PublishJob, UserSetting
 from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import PrewarmedProfile, ShopeeAccount, ShopeeUidRegistry
 from app.routers import accounts as accounts_router_mod
@@ -66,8 +66,9 @@ SAMPLE_COOKIE_B = _make_cookie(
 
 
 class FakeSignerClient:
-    def __init__(self, *, should_fail: bool = False) -> None:
+    def __init__(self, *, should_fail: bool = False, provision_raises: bool = False) -> None:
         self.should_fail = should_fail
+        self.provision_raises = provision_raises
         self.sign_calls: list[dict[str, Any]] = []
         self.provision_calls: list[dict[str, Any]] = []
 
@@ -108,6 +109,8 @@ class FakeSignerClient:
         self.provision_calls.append(
             {"profile_name": profile_name, "seed_id": seed_id, "hw_key": hw_key, "spc_f": spc_f}
         )
+        if self.provision_raises:
+            raise RuntimeError("signer_tcp_connection_refused")
         return {
             "ok": True,
             "profile_name": profile_name,
@@ -301,7 +304,8 @@ async def _seed_prewarmed_profiles(db_session: AsyncSession, count: int = 3) -> 
 @pytest_asyncio.fixture
 async def domain_app_and_mocks() -> AsyncIterator[tuple[FastAPI, FakeTunnelHub, FakeSignerClient]]:
     test_app = create_app()
-    test_app.include_router(accounts_router_mod.router)
+    if not any(getattr(r, "path", "").startswith("/api/v3/accounts") for r in test_app.routes):
+        test_app.include_router(accounts_router_mod.router)
 
     fake_hub = FakeTunnelHub()
     fake_signer = FakeSignerClient()
@@ -831,3 +835,147 @@ async def test_rls_isolation_cookie_decrypt_and_plan_limit(
     assert r_vdel.status_code == 200
     assert r_vdel.json()["ok"] is True
     _ = user_a
+
+
+@pytest.mark.asyncio
+async def test_r1_regression_settings_inheritance_dup_name_fallback_validation_and_mark_all(
+    domain_client: AsyncClient,
+    domain_app_and_mocks: tuple[FastAPI, FakeTunnelHub, FakeSignerClient],
+    create_verified_user: UserFactory,
+    db_session: AsyncSession,
+) -> None:
+    _, fake_hub, fake_signer = domain_app_and_mocks
+    user, token, _ = await create_verified_user(email="r1reg@test.local", plan_code="vip2")
+    hdr = {"Authorization": f"Bearer {token}"}
+
+    # BUG-DOM-03 (part 1): empty prewarmed pool + signer exception -> 503 (never 500)
+    fake_signer.provision_raises = True
+    r_fail = await domain_client.post(
+        "/api/v3/accounts",
+        json={"name": "Fallback Fail", "cookie": SAMPLE_COOKIE_A},
+        headers=hdr,
+    )
+    assert r_fail.status_code == 503
+    fake_signer.provision_raises = False
+
+    # BUG-DOM-03 (part 2): fallback provision saves PrewarmedProfile so android_id survives delete + rebind
+    r_fb = await domain_client.post(
+        "/api/v3/accounts",
+        json={"name": "Shop One", "cookie": SAMPLE_COOKIE_A},
+        headers=hdr,
+    )
+    assert r_fb.status_code == 201
+    fb_acc = r_fb.json()
+    assert fb_acc["device_android_id"] == "aid_fallback_001"
+    # BUG-DOM-01: default settings without UserSetting -> daily_quota=5 (min(5, 50)), perf_range="7d"
+    assert fb_acc["daily_quota"] == 5
+    assert fb_acc["perf_range"] == "7d"
+
+    r_del = await domain_client.delete(f"/api/v3/accounts/{fb_acc['id']}", headers=hdr)
+    assert r_del.status_code == 200
+
+    # Save canonical user_settings keys and verify inheritance on rebind
+    async with with_tenant_tx(db_session, user.id):
+        db_session.add(UserSetting(user_id=user.id, key="publish.default_daily_quota", value_json=12))
+        db_session.add(UserSetting(user_id=user.id, key="accounts.default_perf_range", value_json="yesterday"))
+        await db_session.flush()
+    await db_session.commit()
+
+    r_rebind = await domain_client.post(
+        "/api/v3/accounts",
+        json={"name": "Shop One", "cookie": SAMPLE_COOKIE_A},
+        headers=hdr,
+    )
+    assert r_rebind.status_code == 201
+    reb = r_rebind.json()
+    assert reb["device_profile"] == fb_acc["device_profile"]
+    assert reb["device_android_id"] == "aid_fallback_001"
+    assert reb["daily_quota"] == 12
+    assert reb["perf_range"] == "yesterday"
+    acc1_id = reb["id"]
+
+    # BUG-DOM-02: duplicate active account name -> 409 CONFLICT on POST, bulk-import, and PATCH
+    r_dup_name = await domain_client.post(
+        "/api/v3/accounts",
+        json={"name": "Shop One", "cookie": SAMPLE_COOKIE_B},
+        headers=hdr,
+    )
+    assert r_dup_name.status_code == 409
+    assert r_dup_name.json()["error"]["code"] == "CONFLICT"
+
+    r_bulk = await domain_client.post(
+        "/api/v3/accounts/bulk-import",
+        json={"items": [{"name": "Shop One", "cookie": SAMPLE_COOKIE_B}]},
+        headers=hdr,
+    )
+    assert r_bulk.status_code == 200
+    assert r_bulk.json()["failed_count"] == 1
+    assert r_bulk.json()["results"][0]["error_code"] == "CONFLICT"
+
+    r_acc2 = await domain_client.post(
+        "/api/v3/accounts",
+        json={"name": "Shop Two", "cookie": SAMPLE_COOKIE_B},
+        headers=hdr,
+    )
+    assert r_acc2.status_code == 201
+    acc2_id = r_acc2.json()["id"]
+
+    r_patch_dup = await domain_client.patch(
+        f"/api/v3/accounts/{acc2_id}",
+        json={"name": "Shop One"},
+        headers=hdr,
+    )
+    assert r_patch_dup.status_code == 409
+    assert r_patch_dup.json()["error"]["code"] == "CONFLICT"
+
+    # BUG-DOM-04: invalid proxy ports -> 400; PATCH egress_mode=proxy without proxy_url -> 422; bad mcn_id -> 422
+    for bad_port_url in ("http://203.113.148.22:99999", "http://203.113.148.22:abc"):
+        r_bp = await domain_client.post("/api/v3/accounts/test-proxy", json={"proxy_url": bad_port_url}, headers=hdr)
+        assert r_bp.status_code == 400
+
+    r_bad_proxy_patch = await domain_client.patch(
+        f"/api/v3/accounts/{acc1_id}",
+        json={"egress_mode": "proxy"},
+        headers=hdr,
+    )
+    assert r_bad_proxy_patch.status_code == 422
+
+    r_bad_mcn = await domain_client.post(
+        f"/api/v3/accounts/{acc1_id}/mcn-reply",
+        json={"mcn_id": "not-a-number", "request_id": "90002", "request_type": "INVITE", "is_accept": True},
+        headers=hdr,
+    )
+    assert r_bad_mcn.status_code == 422
+
+    # BUG-DOM-05: 1-click mark-all ({}) runs 3-step flow and clears unread_notifications & is_unread in DB
+    r_noti = await domain_client.get(f"/api/v3/accounts/{acc1_id}/notifications?refresh=true", headers=hdr)
+    assert r_noti.status_code == 200
+    assert r_noti.json()["unread_count"] == 3
+    assert r_noti.json()["items"][0]["is_unread"] is True
+
+    fake_hub.dispatches.clear()
+    r_mark_all = await domain_client.post(
+        f"/api/v3/accounts/{acc1_id}/notifications/mark-read",
+        json={},
+        headers=hdr,
+    )
+    assert r_mark_all.status_code == 200
+    assert r_mark_all.json()["ok"] is True
+    assert r_mark_all.json()["marked_count"] == 1
+    dispatched_urls = [d["payload"]["url"] for d in fake_hub.dispatches]
+    assert any("get_unread_count" in u for u in dispatched_urls)
+    assert any("get_action_id_list" in u for u in dispatched_urls)
+    assert any("mark_action_cate_list_as_read" in u for u in dispatched_urls)
+
+    r_noti_after = await domain_client.get(f"/api/v3/accounts/{acc1_id}/notifications", headers=hdr)
+    assert r_noti_after.status_code == 200
+    assert r_noti_after.json()["unread_count"] == 0
+    assert r_noti_after.json()["items"][0]["is_unread"] is False
+
+    # Malformed category_data -> 422
+    r_bad_cat = await domain_client.post(
+        f"/api/v3/accounts/{acc1_id}/notifications/mark-read",
+        json={"category_data": [{"action_category": "bad"}]},
+        headers=hdr,
+    )
+    assert r_bad_cat.status_code == 422

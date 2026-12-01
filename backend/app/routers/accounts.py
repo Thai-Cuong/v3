@@ -266,24 +266,38 @@ def _serialize_account_row(
 async def _load_user_account_defaults(
     session: AsyncSession,
     user_id: uuid.UUID,
-) -> tuple[int | None, AccountPerfRange]:
+) -> tuple[int, AccountPerfRange]:
     rows = (
         await session.execute(
             select(UserSetting.key, UserSetting.value_json).where(
                 UserSetting.user_id == user_id,
-                UserSetting.key.in_(("publishing.daily_quota", "accounts.perf_range")),
+                UserSetting.key.in_(
+                    (
+                        "publish.default_daily_quota",
+                        "accounts.default_perf_range",
+                        "publishing.daily_quota",
+                        "accounts.perf_range",
+                    )
+                ),
             )
         )
     ).all()
-    default_quota: int | None = None
-    default_range: AccountPerfRange = "30d"
-    for key, val in rows:
-        if key == "publishing.daily_quota":
-            q = _safe_int(val, 0)
+    kv: dict[str, Any] = {str(k): v for k, v in rows}
+
+    default_quota = 5
+    for q_key in ("publish.default_daily_quota", "publishing.daily_quota"):
+        if q_key in kv:
+            q = _safe_int(kv[q_key], 0)
             if q > 0:
                 default_quota = q
-        elif key == "accounts.perf_range" and val in ("yesterday", "7d", "30d"):
-            default_range = cast(AccountPerfRange, val)
+                break
+
+    default_range: AccountPerfRange = "7d"
+    for r_key in ("accounts.default_perf_range", "accounts.perf_range"):
+        if r_key in kv and kv[r_key] in ("yesterday", "7d", "30d"):
+            default_range = cast(AccountPerfRange, kv[r_key])
+            break
+
     return default_quota, default_range
 
 
@@ -487,12 +501,22 @@ async def _create_single_account(
                         message="Kho Device Profile tạo sẵn tạm hết và Signer Pool không khả dụng.",
                     )
                 gen_name = f"pw_live_{uuid.uuid4().hex[:12]}"
-                prov = await signer.provision_profile(
-                    profile_name=gen_name,
-                    seed_id=spc_u,
-                    hw_key="auto",
-                    spc_f=parsed.spc_f,
-                )
+                try:
+                    prov = await signer.provision_profile(
+                        profile_name=gen_name,
+                        seed_id=spc_u,
+                        hw_key="auto",
+                        spc_f=parsed.spc_f,
+                    )
+                except AppError:
+                    raise
+                except Exception as exc:
+                    raise AppError(
+                        status_code=503,
+                        code=ErrorCode.INTERNAL_ERROR,
+                        message=f"Không thể khởi tạo Device Profile 76B từ Signer Pool: {exc}",
+                    ) from exc
+
                 if not isinstance(prov, dict) or not prov.get("ok") or int(prov.get("b1_len") or 0) != 76:
                     raise AppError(
                         status_code=503,
@@ -502,6 +526,18 @@ async def _create_single_account(
                 profile_name = str(prov.get("profile_name") or gen_name)
                 hw_model = str(prov.get("device_model") or "SM-S918B")
                 android_id = str(prov.get("android_id") or "")
+                session.add(
+                    PrewarmedProfile(
+                        profile_name=profile_name,
+                        hw_key="auto",
+                        hw_model=hw_model,
+                        android_id=android_id,
+                        b1_len=76,
+                        status="ASSIGNED",
+                        assigned_spc_u=spc_u,
+                        assigned_at=now,
+                    )
+                )
 
             new_reg = ShopeeUidRegistry(
                 spc_u=spc_u,
@@ -545,6 +581,22 @@ async def _create_single_account(
                 existing_dp.android_id = android_id
 
         acc_name = payload.name.strip() or f"Shopee {spc_u}"
+        dup_name_acc = (
+            await session.execute(
+                select(ShopeeAccount.id).where(
+                    ShopeeAccount.user_id == user.id,
+                    ShopeeAccount.name == acc_name,
+                    ShopeeAccount.archived_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if dup_name_acc is not None:
+            raise AppError(
+                status_code=409,
+                code=ErrorCode.CONFLICT,
+                message=f"Tên tài khoản '{acc_name}' đã tồn tại trong workspace của bạn.",
+                details={"name": acc_name},
+            )
         has_st = parsed.has_spc_st
         acc = ShopeeAccount(
             user_id=user.id,
@@ -850,7 +902,25 @@ async def update_account(
             acc.cookie_error = "" if parsed.has_spc_st else "Thiếu SPC_ST"
 
         if payload.name is not None:
-            acc.name = payload.name.strip()
+            new_name = payload.name.strip()
+            dup_name_id = (
+                await session.execute(
+                    select(ShopeeAccount.id).where(
+                        ShopeeAccount.user_id == current_user.id,
+                        ShopeeAccount.name == new_name,
+                        ShopeeAccount.id != acc.id,
+                        ShopeeAccount.archived_at.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            if dup_name_id is not None:
+                raise AppError(
+                    status_code=409,
+                    code=ErrorCode.CONFLICT,
+                    message=f"Tên tài khoản '{new_name}' đã tồn tại trong workspace của bạn.",
+                    details={"name": new_name},
+                )
+            acc.name = new_name
         if payload.egress_mode is not None:
             acc.egress_mode = payload.egress_mode
             if payload.egress_mode == "pc_tunnel":
@@ -861,6 +931,12 @@ async def update_account(
                 acc.proxy_meta_json = {**(acc.proxy_meta_json or {}), "proxy_status": "UNCHECKED"}
             else:
                 acc.proxy_url_enc = None
+        if acc.egress_mode == "proxy" and not acc.proxy_url_enc:
+            raise AppError(
+                status_code=422,
+                code=ErrorCode.VALIDATION_ERROR,
+                message="Chế độ proxy yêu cầu cung cấp proxy_url hợp lệ.",
+            )
         if payload.group_name is not None:
             acc.group_name = payload.group_name.strip()
         if payload.notes is not None:
@@ -1538,12 +1614,38 @@ async def mark_account_notifications_read(
         category_data=payload.category_data or None,
         target_machine_id=payload.target_machine_id,
     )
-    if res.get("ok") and payload.action_ids:
+    if res.get("ok"):
         async with with_tenant_tx(session, current_user.id):
             acc = await _get_owned_account(session, current_user.id, acc_uuid)
-            read_set = set(acc.notifications_read_ids_json or [])
-            read_set.update(payload.action_ids)
-            acc.notifications_read_ids_json = sorted(read_set)
+            notifs = [dict(n) for n in (acc.notifications_json or []) if isinstance(n, dict)]
+            perf = dict(acc.perf_30d_json or {})
+
+            if payload.action_ids:
+                id_set = set(payload.action_ids)
+                read_set = set(acc.notifications_read_ids_json or [])
+                read_set.update(id_set)
+                acc.notifications_read_ids_json = sorted(read_set)
+                for n in notifs:
+                    if str(n.get("action_id") or "") in id_set:
+                        n["is_unread"] = False
+                acc.notifications_json = notifs
+                if notifs:
+                    perf["unread_notifications"] = sum(1 for n in notifs if n.get("is_unread"))
+            elif res.get("all_read"):
+                for n in notifs:
+                    n["is_unread"] = False
+                acc.notifications_json = notifs
+                perf["unread_notifications"] = 0
+            else:
+                marked_cats = set(res.get("marked_category_ids") or [])
+                for n in notifs:
+                    if _safe_int(n.get("action_cate"), 0) in marked_cats:
+                        n["is_unread"] = False
+                acc.notifications_json = notifs
+                if notifs:
+                    perf["unread_notifications"] = sum(1 for n in notifs if n.get("is_unread"))
+
+            acc.perf_30d_json = perf
             acc.updated_at = datetime.now(UTC)
             await session.flush()
         await session.commit()

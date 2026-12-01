@@ -143,7 +143,21 @@ def validate_proxy_url(
             details={"host": host},
         )
 
-    port = parsed.port or (1080 if scheme.startswith("socks5") else (443 if scheme == "https" else 80))
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ProxySSRFError(
+            "Cổng (port) trong Proxy URL không hợp lệ.",
+            details={"host": host},
+        ) from exc
+
+    if raw_port is not None and not (1 <= raw_port <= 65535):
+        raise ProxySSRFError(
+            f"Cổng (port) '{raw_port}' trong Proxy URL vượt quá phạm vi 1-65535.",
+            details={"host": host, "port": raw_port},
+        )
+
+    port = raw_port or (1080 if scheme.startswith("socks5") else (443 if scheme == "https" else 80))
 
     # Direct IP literal check
     try:

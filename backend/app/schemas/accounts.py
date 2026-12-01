@@ -286,8 +286,8 @@ class AccountPerformanceResponse(BaseModel):
 
 
 class McnReplyRequest(BaseModel):
-    mcn_id: str = Field(..., min_length=1, max_length=32)
-    request_id: str = Field(..., min_length=1, max_length=32)
+    mcn_id: str = Field(..., min_length=1, max_length=32, pattern=r"^\d+$")
+    request_id: str = Field(..., min_length=1, max_length=32, pattern=r"^\d+$")
     request_type: str = Field(..., min_length=1, max_length=64)
     is_accept: bool
     target_machine_id: str | None = None

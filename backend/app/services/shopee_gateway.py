@@ -560,6 +560,14 @@ class ShopeeGateway:
         target_machine_id: str | None = None,
     ) -> dict[str, Any]:
         """POST affiliate.shopee.vn/api/v3/gql/?q=mcnKOLReplyToMCNRequest (Unsigned Mobile)."""
+        clean_mcn = mcn_id.strip()
+        clean_req = request_id.strip()
+        if not clean_mcn.isdigit() or not clean_req.isdigit():
+            raise AppError(
+                status_code=422,
+                code=ErrorCode.VALIDATION_ERROR,
+                message="mcn_id và request_id bắt buộc là chuỗi chữ số nguyên hợp lệ.",
+            )
         body = {
             "operationName": "mcnKOLReplyToMCNRequest",
             "query": (
@@ -569,8 +577,8 @@ class ShopeeGateway:
                 "requestType: $requestType, isAccept: $isAccept) { isSuccess } }"
             ),
             "variables": {
-                "mcnId": int(mcn_id),
-                "requestId": int(request_id),
+                "mcnId": int(clean_mcn),
+                "requestId": int(clean_req),
                 "requestType": request_type,
                 "isAccept": is_accept,
             },
@@ -697,8 +705,18 @@ class ShopeeGateway:
         category_data: list[dict[str, Any]] | None = None,
         target_machine_id: str | None = None,
     ) -> dict[str, Any]:
-        """notification/03: mark_action_list_as_read or mark_action_cate_list_as_read (Unsigned Mobile)."""
+        """notification/03: mark_action_list_as_read, mark_action_cate_list_as_read, or 3-step 1-click mark-all."""
         if action_ids:
+            clean_ids: list[int] = []
+            for aid in action_ids:
+                s = str(aid).strip()
+                if not s.isdigit():
+                    raise AppError(
+                        status_code=422,
+                        code=ErrorCode.VALIDATION_ERROR,
+                        message=f"action_id '{aid}' không phải chuỗi số nguyên hợp lệ.",
+                    )
+                clean_ids.append(int(s))
             resp, data = await self._request_for_account(
                 session,
                 user,
@@ -707,18 +725,90 @@ class ShopeeGateway:
                 url="https://mall.shopee.vn/api/v4/notification/mark_action_list_as_read",
                 action="shopee.notification.mark_list_read",
                 header_group=HeaderGroup.UNSIGNED_MOBILE,
-                body_json={"action_id_list": [int(aid) for aid in action_ids if aid.isdigit()]},
+                body_json={"action_id_list": clean_ids},
                 target_machine_id=target_machine_id,
             )
-            return {"ok": resp.status_code == 200 and data.get("error") in (None, 0), "marked_ids": action_ids}
-
-        payload_list = [
-            {
-                "action_category": int(item["action_category"]),
-                "last_action_id": int(item["last_action_id"]),
+            return {
+                "ok": resp.status_code == 200 and data.get("error") in (None, 0),
+                "marked_ids": [str(x) for x in clean_ids],
+                "all_read": False,
             }
-            for item in (category_data or [])
-        ]
+
+        payload_list: list[dict[str, int]] = []
+        is_mark_all = False
+
+        if category_data:
+            for item in category_data:
+                if not isinstance(item, dict) or "action_category" not in item or "last_action_id" not in item:
+                    raise AppError(
+                        status_code=422,
+                        code=ErrorCode.VALIDATION_ERROR,
+                        message="Mỗi phần tử category_data bắt buộc có 'action_category' và 'last_action_id'.",
+                    )
+                try:
+                    cat_int = int(str(item["action_category"]).strip())
+                    last_id_int = int(str(item["last_action_id"]).strip())
+                except (TypeError, ValueError) as exc:
+                    raise AppError(
+                        status_code=422,
+                        code=ErrorCode.VALIDATION_ERROR,
+                        message="action_category và last_action_id phải là số nguyên hợp lệ.",
+                    ) from exc
+                payload_list.append({"action_category": cat_int, "last_action_id": last_id_int})
+        else:
+            # 1-click mark_all_as_read (3-step flow per api_docs_hub/notification/03):
+            # Step 1: get_unread_count -> categories with unread_count > 0
+            is_mark_all = True
+            resp_u, data_u = await self._request_for_account(
+                session,
+                user,
+                account,
+                method="POST",
+                url="https://mall.shopee.vn/api/v4/notification/get_unread_count",
+                action="shopee.notification.unread_count",
+                header_group=HeaderGroup.UNSIGNED_MOBILE,
+                body_json={"action_category_list": list(VALID_NOTIF_CATEGORIES)},
+                target_machine_id=target_machine_id,
+            )
+            unread_cats: list[int] = []
+            if resp_u.status_code == 200:
+                u_inner = _as_dict(data_u.get("data"))
+                for entry in _as_list(u_inner.get("unread_count_list")):
+                    if not isinstance(entry, dict):
+                        continue
+                    cnt = _safe_int(entry.get("unread_count"), 0)
+                    cat = _safe_int(entry.get("action_cate") or entry.get("action_category"), 0)
+                    if cnt > 0 and cat > 0 and cat not in unread_cats:
+                        unread_cats.append(cat)
+
+            if not unread_cats:
+                return {"ok": True, "marked_categories": 0, "marked_category_ids": [], "all_read": True}
+
+            # Step 2: get_action_id_list(limit=1) per unread category -> latest last_action_id
+            for cat in unread_cats:
+                resp_id, data_id = await self._request_for_account(
+                    session,
+                    user,
+                    account,
+                    method="POST",
+                    url="https://mall.shopee.vn/api/v4/notification/get_action_id_list",
+                    action="shopee.notification.action_id_list",
+                    header_group=HeaderGroup.UNSIGNED_MOBILE,
+                    body_json={"action_cate": cat, "limit": 1, "offset": 0, "last_action_id": 0},
+                    target_machine_id=target_machine_id,
+                )
+                if resp_id.status_code == 200:
+                    id_inner = _as_dict(data_id.get("data"))
+                    slist = _as_list(id_inner.get("simple_action_list"))
+                    if slist and isinstance(slist[0], dict):
+                        latest_aid = _safe_int(slist[0].get("action_id"), 0)
+                        if latest_aid > 0:
+                            payload_list.append({"action_category": cat, "last_action_id": latest_aid})
+
+            if not payload_list:
+                return {"ok": True, "marked_categories": 0, "marked_category_ids": [], "all_read": True}
+
+        # Step 3: mark_action_cate_list_as_read
         resp, data = await self._request_for_account(
             session,
             user,
@@ -730,7 +820,12 @@ class ShopeeGateway:
             body_json={"action_category_data_list": payload_list, "platform_type": 1},
             target_machine_id=target_machine_id,
         )
-        return {"ok": resp.status_code == 200 and data.get("error") in (None, 0), "marked_categories": len(payload_list)}
+        return {
+            "ok": resp.status_code == 200 and data.get("error") in (None, 0),
+            "marked_categories": len(payload_list),
+            "marked_category_ids": [item["action_category"] for item in payload_list],
+            "all_read": is_mark_all,
+        }
 
     async def list_account_videos(
         self,
