@@ -10,7 +10,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.database import with_tenant_tx
 from app.core.mailer import send_email_otp
 from app.core.redis_client import get_redis_queue
@@ -325,7 +325,7 @@ async def test_ws_ticket_health_cache_and_production_mailer_masking(
     t_data = ticket_resp.json()
     assert t_data["expires_in"] == 30
     redis_q = get_redis_queue()
-    stored_uid = await redis_q.get(f"becore:ws_ticket:{t_data['ticket']}")
+    stored_uid = await redis_q.get(get_settings().prefixed_key(f"ws_ticket:{t_data['ticket']}"))
     assert stored_uid == str(u_a.id)
 
     # 2. /healthz + 5s RAM-cached /api/v3/health

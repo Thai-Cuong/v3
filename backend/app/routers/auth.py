@@ -413,6 +413,9 @@ async def login(
         session.add(sess_row)
         await session.flush()
 
+    if session.in_transaction():
+        await session.commit()
+
     access_token = create_access_token(
         user_id=user.id,
         email=user.email,
@@ -626,6 +629,9 @@ async def change_password(
             stmt = stmt.where(UserSession.refresh_token_hash != current_hash)
         await session.execute(stmt.values(revoked_at=now, rotated_at=None))
 
+    if session.in_transaction():
+        await session.commit()
+
     return MessageResponse(
         ok=True,
         message="Đổi mật khẩu thành công. Các phiên đăng nhập khác đã được thu hồi.",
@@ -752,6 +758,9 @@ async def reset_password(
             .where(UserSession.user_id == user.id)
             .values(revoked_at=now, rotated_at=None)
         )
+
+    if session.in_transaction():
+        await session.commit()
 
     clear_refresh_cookie(response, settings)
     return MessageResponse(

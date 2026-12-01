@@ -383,6 +383,8 @@ async def admin_release_shopee_uid(
                     )
                 ).all()
                 jobs_cancelled = len(cancelled)
+        if session.in_transaction():
+            await session.commit()
 
     # Reload registry row cleanly and release ownership/cooldown while preserving device_profile_name
     reg = await session.get(ShopeeUidRegistry, clean_uid)

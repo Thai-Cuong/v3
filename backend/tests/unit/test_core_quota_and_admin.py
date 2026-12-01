@@ -370,3 +370,30 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
         acc_after = await db_session.get(ShopeeAccount, acc_a_id)
         assert acc_after is not None
         assert acc_after.archived_at is not None
+
+
+async def test_quota_snapshot_does_not_leak_autobegin_transaction(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    user_a: tuple[User, str, str],
+) -> None:
+    u_a, token_a, _ = user_a
+
+    # Calling resolve_effective_plan & get_user_quota_snapshot on an idle session must not leak an open tx
+    assert db_session.in_transaction() is False
+    _ = await quota_guard.resolve_effective_plan(db_session, u_a)
+    assert db_session.in_transaction() is False
+    snap = await quota_guard.get_user_quota_snapshot(db_session, u_a)
+    assert snap["shopee_accounts_used"] == 0
+    assert db_session.in_transaction() is False
+
+    # Subsequent with_tenant_tx writes must commit directly to PostgreSQL and be visible via HTTP /auth/me
+    async with with_tenant_tx(db_session, u_a.id):
+        db_session.add(ShopeeAccount(user_id=u_a.id, name="Visible Acc 1", spc_u="8008881001"))
+        db_session.add(ShopeeAccount(user_id=u_a.id, name="Visible Acc 2", spc_u="8008881002"))
+        await db_session.flush()
+    assert db_session.in_transaction() is False
+
+    me_resp = await async_client.get("/api/v3/auth/me", headers={"Authorization": f"Bearer {token_a}"})
+    assert me_resp.status_code == 200
+    assert me_resp.json()["quota"]["shopee_accounts_used"] == 2

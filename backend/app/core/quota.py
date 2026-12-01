@@ -84,36 +84,45 @@ class QuotaGuard:
         *,
         now_utc: datetime | None = None,
     ) -> EffectivePlan:
-        now = now_utc or datetime.now(UTC)
-        is_expired = (
-            user.plan_code != "free"
-            and user.plan_expires_at is not None
-            and user.plan_expires_at < now
-        )
-        effective_code = "free" if is_expired else user.plan_code
-
-        plan = await session.get(Plan, effective_code)
-        if plan is None:
-            plan = await session.get(Plan, "free")
-        if plan is None:
-            raise AppError(
-                status_code=500,
-                code=ErrorCode.INTERNAL_ERROR,
-                message="Không tìm thấy cấu hình gói dịch vụ trong hệ thống.",
+        was_in_tx = session.in_transaction()
+        try:
+            now = now_utc or datetime.now(UTC)
+            is_expired = (
+                user.plan_code != "free"
+                and user.plan_expires_at is not None
+                and user.plan_expires_at < now
             )
+            effective_code = "free" if is_expired else user.plan_code
 
-        return EffectivePlan(
-            plan_code=user.plan_code,
-            effective_plan_code=plan.code,
-            display_name=plan.display_name,
-            plan_expired=is_expired,
-            plan_expires_at=user.plan_expires_at,
-            max_shopee_accounts=plan.max_shopee_accounts,
-            daily_publish_per_account=plan.daily_publish_per_account,
-            daily_api_units_limit=plan.daily_api_units_limit,
-            max_tiktok_channels=plan.max_tiktok_channels,
-            max_desktop_devices=plan.max_desktop_devices,
-        )
+            plan = await session.get(Plan, effective_code)
+            if plan is None:
+                plan = await session.get(Plan, "free")
+            if plan is None:
+                raise AppError(
+                    status_code=500,
+                    code=ErrorCode.INTERNAL_ERROR,
+                    message="Không tìm thấy cấu hình gói dịch vụ trong hệ thống.",
+                )
+
+            result = EffectivePlan(
+                plan_code=user.plan_code,
+                effective_plan_code=plan.code,
+                display_name=plan.display_name,
+                plan_expired=is_expired,
+                plan_expires_at=user.plan_expires_at,
+                max_shopee_accounts=plan.max_shopee_accounts,
+                daily_publish_per_account=plan.daily_publish_per_account,
+                daily_api_units_limit=plan.daily_api_units_limit,
+                max_tiktok_channels=plan.max_tiktok_channels,
+                max_desktop_devices=plan.max_desktop_devices,
+            )
+            if not was_in_tx and session.in_transaction():
+                await session.commit()
+            return result
+        except Exception:
+            if not was_in_tx and session.in_transaction():
+                await session.rollback()
+            raise
 
     async def reserve_api_unit(
         self,
@@ -436,42 +445,51 @@ class QuotaGuard:
             await session.commit()
 
     async def get_user_quota_snapshot(self, session: AsyncSession, user: User) -> dict[str, Any]:
-        effective = await self.resolve_effective_plan(session, user)
-        today = vn_today()
+        was_in_tx = session.in_transaction()
+        try:
+            effective = await self.resolve_effective_plan(session, user)
+            today = vn_today()
 
-        async with with_tenant_tx(session, user.id):
-            usage_row = (
-                await session.execute(
-                    select(UsageDaily).where(
-                        UsageDaily.user_id == user.id,
-                        UsageDaily.usage_date == today,
+            async with with_tenant_tx(session, user.id):
+                usage_row = (
+                    await session.execute(
+                        select(UsageDaily).where(
+                            UsageDaily.user_id == user.id,
+                            UsageDaily.usage_date == today,
+                        )
                     )
-                )
-            ).scalar_one_or_none()
+                ).scalar_one_or_none()
 
-            accounts_used = (
-                await session.execute(
-                    select(func.count(ShopeeAccount.id)).where(
-                        ShopeeAccount.user_id == user.id,
-                        ShopeeAccount.archived_at.is_(None),
+                accounts_used = (
+                    await session.execute(
+                        select(func.count(ShopeeAccount.id)).where(
+                            ShopeeAccount.user_id == user.id,
+                            ShopeeAccount.archived_at.is_(None),
+                        )
                     )
-                )
-            ).scalar_one() or 0
+                ).scalar_one() or 0
 
-            channels_used = (
-                await session.execute(
-                    select(func.count(TiktokChannel.id)).where(
-                        TiktokChannel.user_id == user.id,
-                        TiktokChannel.archived_at.is_(None),
+                channels_used = (
+                    await session.execute(
+                        select(func.count(TiktokChannel.id)).where(
+                            TiktokChannel.user_id == user.id,
+                            TiktokChannel.archived_at.is_(None),
+                        )
                     )
-                )
-            ).scalar_one() or 0
+                ).scalar_one() or 0
 
-            devices_used = (
-                await session.execute(
-                    select(func.count(DesktopDevice.id)).where(DesktopDevice.user_id == user.id)
-                )
-            ).scalar_one() or 0
+                devices_used = (
+                    await session.execute(
+                        select(func.count(DesktopDevice.id)).where(DesktopDevice.user_id == user.id)
+                    )
+                ).scalar_one() or 0
+
+            if not was_in_tx and session.in_transaction():
+                await session.commit()
+        except Exception:
+            if not was_in_tx and session.in_transaction():
+                await session.rollback()
+            raise
 
         tiktok_used = int(usage_row.tiktok_requests_used) if usage_row else 0
         shopee_used = int(usage_row.shopee_requests_used) if usage_row else 0
