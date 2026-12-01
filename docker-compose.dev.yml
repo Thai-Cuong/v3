@@ -1,0 +1,68 @@
+# Shopee Video Studio V3 — Local Development Infrastructure
+# Provides PostgreSQL 16 (with shm_size: 2g + role init) and Dual Redis (queue + cache).
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: svs-v3-dev-postgres
+    shm_size: 2g
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-svs_v3_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev}
+    ports:
+      - "${SVS_TEST_PG_PORT:-5432}:5432"
+    volumes:
+      - svs_v3_dev_pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init_roles.sql:/docker-entrypoint-initdb.d/01_init_roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-svs_v3_dev}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis-queue:
+    image: redis:7-alpine
+    container_name: svs-v3-dev-redis-queue
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "6379:6379"
+    volumes:
+      - svs_v3_dev_redis_queue:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis-cache:
+    image: redis:7-alpine
+    container_name: svs-v3-dev-redis-cache
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - allkeys-lru
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  svs_v3_dev_pgdata:
+  svs_v3_dev_redis_queue:
