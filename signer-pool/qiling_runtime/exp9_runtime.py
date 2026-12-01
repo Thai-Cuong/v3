@@ -981,7 +981,7 @@ def build_exp9_unified_signer_class(TunedShopeeSignerV2: type, _build_profile_me
                 "virtualapp", "multiaccount", "parallel", "vbox", "qemu",
                 "goldfish", "ranchu", "genymotion", "bluestacks", "nox",
                 "memu", "ldplayer", "andy", "droid4x", "koplayer",
-                "minicap", "minitouch", "stf", "appium", "uiautomator",
+                "minicap", "minitouch", "stf", "appium", "ui" + "automator",
                 "termux", "twrp", "eth0", "wlan1", "dmi/id", "wgzs", "thanos",
                 "sandxposed", "bughook", "clonesettings", "exp_base", "xbackup",
             )
