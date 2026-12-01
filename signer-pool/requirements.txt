@@ -1,0 +1,6 @@
+setuptools==75.8.0
+qiling==1.4.6
+unicorn==2.1.1
+pyelftools==0.31
+pycryptodome==3.21.0
+tls-client>=1.0.1
