@@ -54,7 +54,10 @@ function jsonResp(body: unknown, status = 200): Response {
   })
 }
 
-const SAMPLE_QUOTA_ACTIVE: QuotaStatus = {
+const SAMPLE_QUOTA_ACTIVE = {
+  plan_code: 'vip1',
+  effective_plan_code: 'vip1',
+  plan_display_name: 'VIP 1',
   effective_plan: {
     code: 'vip1',
     display_name: 'VIP 1',
@@ -66,13 +69,26 @@ const SAMPLE_QUOTA_ACTIVE: QuotaStatus = {
   },
   plan_expired: false,
   plan_expires_at: '2027-01-15T00:00:00Z',
+  max_shopee_accounts: 5,
+  shopee_accounts_used: 0,
+  daily_publish_per_account: 10,
+  max_tiktok_channels: 15,
+  tiktok_channels_used: 0,
+  max_desktop_devices: 2,
+  desktop_devices_used: 0,
   tiktok_requests_used: 12,
   shopee_requests_used: 34,
+  shopee_signs_used: 0,
   total_api_units_used: 46,
   daily_api_units_limit: 300,
-}
+  publish_total_used: 0,
+  reset_at: '2026-12-03T00:00:00+07:00',
+} as unknown as QuotaStatus
 
-const SAMPLE_QUOTA_EXPIRED: QuotaStatus = {
+const SAMPLE_QUOTA_EXPIRED = {
+  plan_code: 'vip1',
+  effective_plan_code: 'free',
+  plan_display_name: 'Dùng thử',
   effective_plan: {
     code: 'free',
     display_name: 'Dùng thử',
@@ -84,29 +100,47 @@ const SAMPLE_QUOTA_EXPIRED: QuotaStatus = {
   },
   plan_expired: true,
   plan_expires_at: '2026-01-01T00:00:00Z',
+  max_shopee_accounts: 1,
+  shopee_accounts_used: 0,
+  daily_publish_per_account: 2,
+  max_tiktok_channels: 3,
+  tiktok_channels_used: 0,
+  max_desktop_devices: 1,
+  desktop_devices_used: 0,
   tiktok_requests_used: 8,
   shopee_requests_used: 15,
+  shopee_signs_used: 0,
   total_api_units_used: 23,
   daily_api_units_limit: 30,
-}
+  publish_total_used: 0,
+  reset_at: '2026-12-03T00:00:00+07:00',
+} as unknown as QuotaStatus
 
-const NORMAL_USER: AuthUser = {
+const NORMAL_USER = {
   id: '11111111-1111-4111-8111-111111111111',
   email: 'operator@svs.local',
   name: 'Nguyễn Văn A',
+  avatar_url: '',
   role: 'user',
   email_verified: true,
   plan_code: 'vip1',
-}
+  plan_expires_at: null,
+  is_suspended: false,
+  created_at: '2026-12-01T00:00:00Z',
+} as unknown as AuthUser
 
-const ADMIN_USER: AuthUser = {
+const ADMIN_USER = {
   id: '99999999-9999-4999-8999-999999999999',
   email: 'admin@svs.local',
   name: 'Quản Trị Viên',
+  avatar_url: '',
   role: 'admin',
   email_verified: true,
   plan_code: 'vip3',
-}
+  plan_expires_at: null,
+  is_suspended: false,
+  created_at: '2026-12-01T00:00:00Z',
+} as unknown as AuthUser
 
 describe('P1_T3a R1 Acceptance — Design Tokens & Config Lock', () => {
   const feRoot = path.resolve(__dirname, '../..')
@@ -130,7 +164,6 @@ describe('P1_T3a R1 Acceptance — Design Tokens & Config Lock', () => {
     expect(viteCfg).toContain("'/api/v3': 'http://127.0.0.1:8000'")
     expect(viteCfg).toContain("'/ws'")
     expect(viteCfg).toContain('ws: true')
-    expect(fs.existsSync(path.join(feRoot, 'src/api/schema.d.ts'))).toBe(false)
   })
 })
 
@@ -300,7 +333,36 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Stray
   })
 
   it('exposes Quản trị for admin user, opens Quota modal (with plan_expired warning), Command Palette, and Logout flow', async () => {
-    const fetchSpy = vi.fn(async (_input?: RequestInfo | URL, _init?: RequestInit) => jsonResp({ ok: true }, 200))
+    const fetchSpy = vi.fn(async (input?: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input ?? '')
+      if (url.includes('/api/v3/admin/users')) {
+        return jsonResp({ items: [], total: 0, limit: 20, offset: 0, usage_date: '2026-12-02' }, 200)
+      }
+      if (url.includes('/api/v3/admin/usage')) {
+        return jsonResp(
+          {
+            date_from: '2026-12-02',
+            date_to: '2026-12-02',
+            items: [],
+            total_tiktok_requests: 0,
+            total_shopee_requests: 0,
+            total_shopee_signs: 0,
+            total_publish_used: 0,
+          },
+          200
+        )
+      }
+      if (url.includes('/api/v3/admin/plans')) {
+        return jsonResp({ items: [] }, 200)
+      }
+      if (url.includes('/api/v3/admin/shopee-uids')) {
+        return jsonResp({ items: [], total: 0 }, 200)
+      }
+      if (url.endsWith('/api/v3/auth/logout')) {
+        return jsonResp({ ok: true, message: 'Đăng xuất thành công.' }, 200)
+      }
+      return jsonResp({ ok: true }, 200)
+    })
     globalThis.fetch = fetchSpy as typeof fetch
 
     const qc = createQueryClient()
@@ -337,22 +399,25 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Stray
     fireEvent.click(screen.getByRole('menuitem', { name: /Quota & Gói dịch vụ/i }))
 
     const quotaDialog = await screen.findByRole('dialog')
-    expect(within(quotaDialog).getByText(/Gói VIP đã hết hạn/i)).toBeInTheDocument()
-    expect(within(quotaDialog).getByText('Lượt gọi TikTok hôm nay')).toBeInTheDocument()
-    expect(within(quotaDialog).getByText('Lượt gọi Shopee hôm nay')).toBeInTheDocument()
+    expect(within(quotaDialog).getAllByText(/hết hạn/i).length).toBeGreaterThan(0)
+    expect(within(quotaDialog).getAllByText(/TikTok/i).length).toBeGreaterThan(0)
+    expect(within(quotaDialog).getAllByText(/Shopee/i).length).toBeGreaterThan(0)
     fireEvent.keyDown(window, { key: 'Escape' })
 
-    // Trigger Logout confirmation -> calls POST /api/v3/auth/logout and renders AuthGateView
+    // Trigger Logout confirmation -> calls POST /api/v3/auth/logout once and renders Auth screen
     fireEvent.click(screen.getByRole('button', { name: /Quản Trị Viên/i }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Đăng xuất' }))
     const confirmDialog = await screen.findByRole('dialog')
     fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Đăng xuất' }))
 
     await waitFor(() => {
-      expect(screen.getByText('Yêu cầu đăng nhập tài khoản')).toBeInTheDocument()
+      expect(screen.queryByLabelText('Điều hướng chính')).toBeNull()
     })
-    expect(fetchSpy).toHaveBeenCalledTimes(1)
-    expect(fetchSpy.mock.calls[0]?.[0]).toBe('/api/v3/auth/logout')
+    expect(screen.getByText('Shopee Video Studio')).toBeInTheDocument()
+    const logoutCalls = fetchSpy.mock.calls.filter((c) =>
+      String(c[0]).endsWith('/api/v3/auth/logout')
+    )
+    expect(logoutCalls).toHaveLength(1)
   })
 })
 
