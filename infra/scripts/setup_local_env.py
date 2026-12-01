@@ -59,6 +59,8 @@ V3_DATABASES = [
     "svs_v3_test_bedomain",
     "svs_v3_test_signer",
     "svs_v3_qa_r1",
+    "svs_v3_qa_r1_be",
+    "svs_v3_qa_r1_infra",
     "svs_v3_qa_r2",
 ]
 
