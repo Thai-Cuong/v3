@@ -271,17 +271,224 @@ describe('P1_T3a R1 Acceptance — API Client Single-Flight & QueryClient Rules'
   })
 })
 
-describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Stray Requests)', () => {
+function mockAppShellApiResponse(url: string, quota: QuotaStatus): Response {
+  if (url.includes('/api/v3/desktop/devices')) {
+    return jsonResp({ items: [], devices: [], max_desktop_devices: 2 }, 200)
+  }
+  if (url.includes('/api/v3/desktop/download-info')) {
+    return jsonResp(
+      {
+        version: '3.0.0',
+        download_url: '/downloads/ShopeeVideo.exe',
+        platform: 'windows',
+        arch: 'amd64',
+        filename: 'ShopeeVideo.exe',
+      },
+      200
+    )
+  }
+  if (url.includes('/api/v3/accounts')) {
+    return jsonResp(
+      {
+        items: [],
+        summary: {
+          total: 0,
+          enabled_count: 0,
+          live: 0,
+          no_spc_st: 0,
+          expired: 0,
+          unverified: 0,
+          can_post: 0,
+          can_cart: 0,
+          tax_approved: 0,
+          total_videos: 0,
+          total_views: 0,
+          total_likes: 0,
+        },
+      },
+      200
+    )
+  }
+  if (url.includes('/api/v3/dashboard')) {
+    return jsonResp(
+      {
+        accounts_total: 0,
+        accounts_live: 0,
+        accounts_expired: 0,
+        channels_total: 0,
+        videos_total: 0,
+        ec_videos_total: 0,
+        videos_downloaded: 0,
+        products_total: 0,
+        matches_confirmed: 0,
+        matches_pending: 0,
+        mixed_videos: 0,
+        presets_count: 0,
+        campaigns_active: 0,
+        published_today: 0,
+        live_published: 0,
+        dryrun_ok_count: 0,
+        scheduled_pending: 0,
+        failed_jobs: 0,
+        desktop_online_count: 0,
+        daily_quota: quota,
+        pipeline_steps: [],
+        accounts_digest: [],
+        channels_digest: [],
+        video_progress_cards: [],
+        recent_events: [],
+      },
+      200
+    )
+  }
+  if (url.includes('/api/v3/command-search')) {
+    return jsonResp(
+      { query: '', accounts: [], channels: [], videos: [], publish_jobs: [], matching_rows: [] },
+      200
+    )
+  }
+  if (url.includes('/api/v3/events/summary')) {
+    return jsonResp(
+      {
+        total: 0,
+        area_counts: {},
+        level_counts: {},
+        active_tasks: {
+          downloads_active: 0,
+          mix_active: 0,
+          publish_running: 0,
+          publish_scheduled: 0,
+          total_running: 0,
+        },
+      },
+      200
+    )
+  }
+  if (url.includes('/api/v3/events')) {
+    return jsonResp({ items: [], total: 0, page: 1, page_size: 20 }, 200)
+  }
+  if (url.includes('/api/v3/settings/schema')) {
+    return jsonResp({ total: 0, sections: [], items: [] }, 200)
+  }
+  if (url.includes('/api/v3/settings')) {
+    return jsonResp({ revision: 1, values: {} }, 200)
+  }
+  if (url.includes('/api/v3/system/diagnostics')) {
+    return jsonResp(
+      {
+        ok: true,
+        version: '3.0.0',
+        postgres_ok: true,
+        redis_queue_ok: true,
+        redis_cache_ok: true,
+        signer_ok: true,
+        desktop_online: false,
+        desktop_online_count: 0,
+        ffmpeg_ok: false,
+        ffmpeg_path: '',
+        ffprobe_ok: false,
+        storage: {
+          media_bytes: 0,
+          renders_bytes: 0,
+          total_bytes: 0,
+          orphan_parts_count: 0,
+          events_count: 0,
+        },
+        checked_at: '2026-12-02T00:00:00Z',
+      },
+      200
+    )
+  }
+  if (url.includes('/api/v3/publishing/overview')) {
+    return jsonResp({ jobs: [], campaigns: [], accounts: [], channels: [], ready_videos: [] }, 200)
+  }
+  if (url.includes('/api/v3/admin/users')) {
+    return jsonResp({ items: [], total: 0, limit: 20, offset: 0, usage_date: '2026-12-02' }, 200)
+  }
+  if (url.includes('/api/v3/admin/usage')) {
+    return jsonResp(
+      {
+        date_from: '2026-12-02',
+        date_to: '2026-12-02',
+        items: [],
+        total_tiktok_requests: 0,
+        total_shopee_requests: 0,
+        total_shopee_signs: 0,
+        total_publish_used: 0,
+      },
+      200
+    )
+  }
+  if (url.includes('/api/v3/admin/plans')) {
+    return jsonResp({ items: [] }, 200)
+  }
+  if (url.includes('/api/v3/admin/shopee-uids')) {
+    return jsonResp({ items: [], total: 0 }, 200)
+  }
+  if (url.includes('/api/v3/auth/ws-ticket')) {
+    return jsonResp({ ticket: 'ws_tkt_shell_01', expires_in: 30 }, 200)
+  }
+  if (url.endsWith('/api/v3/auth/logout')) {
+    return jsonResp({ ok: true, message: 'Đăng xuất thành công.' }, 200)
+  }
+  return jsonResp(
+    {
+      ok: true,
+      items: [],
+      devices: [],
+      accounts: [],
+      channels: [],
+      videos: [],
+      presets: [],
+      jobs: [],
+      campaigns: [],
+      ready_videos: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+    },
+    200
+  )
+}
+
+describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Duplicate & Canonical /api/v3)', () => {
   const originalFetch = globalThis.fetch
+  const OriginalWebSocket = globalThis.WebSocket
+
+  beforeEach(() => {
+    class QuietWebSocket {
+      static OPEN = 1
+      static CONNECTING = 0
+      static CLOSING = 2
+      static CLOSED = 3
+      readyState = QuietWebSocket.OPEN
+      url: string
+      onopen: (() => void) | null = null
+      onmessage: ((e: { data: string }) => void) | null = null
+      onerror: (() => void) | null = null
+      onclose: (() => void) | null = null
+      constructor(url: string) {
+        this.url = url
+      }
+      send() {}
+      close() {
+        this.readyState = QuietWebSocket.CLOSED
+      }
+    }
+    globalThis.WebSocket = QuietWebSocket as unknown as typeof WebSocket
+  })
 
   afterEach(() => {
     globalThis.fetch = originalFetch
+    globalThis.WebSocket = OriginalWebSocket
     cleanup()
     vi.restoreAllMocks()
   })
 
-  it('renders exact 9 Vietnamese pages for normal user, hides Admin in Sidebar/Palette/Route, and fires 0 stray fetches', async () => {
-    const fetchSpy = vi.fn(async () => jsonResp({ ok: true }, 200))
+  it('renders exact 9 Vietnamese pages for normal user, hides Admin in Sidebar/Palette/Route, and enforces RBAC + 0 duplicate GETs + canonical /api/v3', async () => {
+    const fetchSpy = vi.fn(async (input?: RequestInfo | URL, _init?: RequestInit) =>
+      mockAppShellApiResponse(String(input ?? ''), SAMPLE_QUOTA_ACTIVE)
+    )
     globalThis.fetch = fetchSpy as typeof fetch
 
     const qc = createQueryClient()
@@ -322,47 +529,46 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Stray
     })
     expect(screen.queryByRole('heading', { name: 'Quản trị' })).toBeNull()
 
-    // Navigate across every single one of the 9 pages and ensure 0 network requests are fired
+    // Navigate across every single one of the 9 pages and enforce Wave 2..4 durable invariants:
+    // 1. 0 calls to /api/v3/admin/* for role='user'
+    // 2. 0 duplicate GET calls to the same URL (TanStack Query cache invariant)
+    // 3. 0 calls to legacy /api/v1/ or /api/v2/ prefixes
     for (const label of expectedNine) {
       fireEvent.click(within(sidebar).getByText(label))
       await waitFor(() => {
         expect(screen.getByRole('heading', { name: label })).toBeInTheDocument()
       })
     }
-    expect(fetchSpy).toHaveBeenCalledTimes(0)
+
+    const recordedCalls = fetchSpy.mock.calls.map(([input, init]) => ({
+      url: String(input ?? ''),
+      method: (init?.method ?? 'GET').toUpperCase(),
+    }))
+
+    const adminCalls = recordedCalls.filter((c) => c.url.includes('/api/v3/admin'))
+    expect(adminCalls).toEqual([])
+
+    const legacyPrefixCalls = recordedCalls.filter(
+      (c) => c.url.includes('/api/v1/') || c.url.includes('/api/v2/')
+    )
+    expect(legacyPrefixCalls).toEqual([])
+
+    const getUrls = recordedCalls.filter((c) => c.method === 'GET').map((c) => c.url)
+    const seenGetUrls = new Set<string>()
+    const duplicateGetUrls: string[] = []
+    for (const u of getUrls) {
+      if (seenGetUrls.has(u)) {
+        duplicateGetUrls.push(u)
+      }
+      seenGetUrls.add(u)
+    }
+    expect(duplicateGetUrls).toEqual([])
   })
 
   it('exposes Quản trị for admin user, opens Quota modal (with plan_expired warning), Command Palette, and Logout flow', async () => {
-    const fetchSpy = vi.fn(async (input?: RequestInfo | URL, _init?: RequestInit) => {
-      const url = String(input ?? '')
-      if (url.includes('/api/v3/admin/users')) {
-        return jsonResp({ items: [], total: 0, limit: 20, offset: 0, usage_date: '2026-12-02' }, 200)
-      }
-      if (url.includes('/api/v3/admin/usage')) {
-        return jsonResp(
-          {
-            date_from: '2026-12-02',
-            date_to: '2026-12-02',
-            items: [],
-            total_tiktok_requests: 0,
-            total_shopee_requests: 0,
-            total_shopee_signs: 0,
-            total_publish_used: 0,
-          },
-          200
-        )
-      }
-      if (url.includes('/api/v3/admin/plans')) {
-        return jsonResp({ items: [] }, 200)
-      }
-      if (url.includes('/api/v3/admin/shopee-uids')) {
-        return jsonResp({ items: [], total: 0 }, 200)
-      }
-      if (url.endsWith('/api/v3/auth/logout')) {
-        return jsonResp({ ok: true, message: 'Đăng xuất thành công.' }, 200)
-      }
-      return jsonResp({ ok: true }, 200)
-    })
+    const fetchSpy = vi.fn(async (input?: RequestInfo | URL, _init?: RequestInit) =>
+      mockAppShellApiResponse(String(input ?? ''), SAMPLE_QUOTA_EXPIRED)
+    )
     globalThis.fetch = fetchSpy as typeof fetch
 
     const qc = createQueryClient()
