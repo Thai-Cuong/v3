@@ -15,15 +15,45 @@ export interface LocalImportResult {
   height: number
 }
 
+export interface LocalPreviewSession {
+  previewAddr: string
+  previewToken: string
+}
+
+let activeSession: LocalPreviewSession = {
+  previewAddr: DEFAULT_LOCAL_PREVIEW_BASE,
+  previewToken: '',
+}
+
 function normalizeBase(base?: string): string {
   return (base || DEFAULT_LOCAL_PREVIEW_BASE).replace(/\/+$/, '')
 }
 
-export async function checkLocalPreviewOnline(base = DEFAULT_LOCAL_PREVIEW_BASE): Promise<boolean> {
+export function syncLocalPreviewSession(previewAddr?: string, previewToken?: string): void {
+  activeSession = {
+    previewAddr: normalizeBase(previewAddr),
+    previewToken: previewToken || '',
+  }
+}
+
+export function getLocalPreviewSession(): LocalPreviewSession {
+  return { ...activeSession }
+}
+
+export function clearLocalPreviewSession(): void {
+  activeSession = {
+    previewAddr: DEFAULT_LOCAL_PREVIEW_BASE,
+    previewToken: '',
+  }
+}
+
+export async function checkLocalPreviewOnline(base?: string): Promise<boolean> {
   try {
     const ctl = new AbortController()
     const timer = window.setTimeout(() => ctl.abort(), 1500)
-    const resp = await fetch(`${normalizeBase(base)}/health`, { signal: ctl.signal })
+    const resp = await fetch(`${normalizeBase(base || activeSession.previewAddr)}/health`, {
+      signal: ctl.signal,
+    })
     window.clearTimeout(timer)
     return resp.ok
   } catch {
@@ -33,52 +63,56 @@ export async function checkLocalPreviewOnline(base = DEFAULT_LOCAL_PREVIEW_BASE)
 
 export function buildLocalMediaUrl(
   assetId: string,
-  previewToken = '',
-  base = DEFAULT_LOCAL_PREVIEW_BASE
+  previewToken?: string,
+  base?: string
 ): string {
   if (!assetId) return ''
-  const root = normalizeBase(base)
-  const q = previewToken ? `?token=${encodeURIComponent(previewToken)}` : ''
+  const root = normalizeBase(base ?? activeSession.previewAddr)
+  const tok = previewToken !== undefined ? previewToken : activeSession.previewToken
+  const q = tok ? `?token=${encodeURIComponent(tok)}` : ''
   return `${root}/media/${encodeURIComponent(assetId)}${q}`
 }
 
 export function buildLocalThumbUrl(
   assetId: string,
-  previewToken = '',
-  base = DEFAULT_LOCAL_PREVIEW_BASE
+  previewToken?: string,
+  base?: string
 ): string {
   if (!assetId) return ''
-  const root = normalizeBase(base)
-  const q = previewToken ? `?token=${encodeURIComponent(previewToken)}` : ''
+  const root = normalizeBase(base ?? activeSession.previewAddr)
+  const tok = previewToken !== undefined ? previewToken : activeSession.previewToken
+  const q = tok ? `?token=${encodeURIComponent(tok)}` : ''
   return `${root}/thumb/${encodeURIComponent(assetId)}${q}`
 }
 
 export function buildLocalFrameUrl(
   assetId: string,
   sec = 0.5,
-  previewToken = '',
-  base = DEFAULT_LOCAL_PREVIEW_BASE
+  previewToken?: string,
+  base?: string
 ): string {
   if (!assetId) return ''
-  const root = normalizeBase(base)
+  const root = normalizeBase(base ?? activeSession.previewAddr)
+  const tok = previewToken !== undefined ? previewToken : activeSession.previewToken
   const safeSec = Number.isFinite(sec) && sec >= 0 ? sec : 0.5
   const params = new URLSearchParams({ t: String(Number(safeSec.toFixed(2))) })
-  if (previewToken) params.set('token', previewToken)
+  if (tok) params.set('token', tok)
   return `${root}/frame/${encodeURIComponent(assetId)}?${params.toString()}`
 }
 
 export async function uploadLocalVideo(
   file: Blob | File,
-  previewToken: string,
-  base = DEFAULT_LOCAL_PREVIEW_BASE
+  previewToken?: string,
+  base?: string
 ): Promise<LocalImportResult> {
-  if (!previewToken) {
+  const tok = previewToken !== undefined ? previewToken : activeSession.previewToken
+  if (!tok) {
     throw new Error('Chưa có mã xác thực cục bộ (preview_token). Vui lòng bật ShopeeVideo.exe.')
   }
-  const resp = await fetch(`${normalizeBase(base)}/local/import`, {
+  const resp = await fetch(`${normalizeBase(base ?? activeSession.previewAddr)}/local/import`, {
     method: 'POST',
     headers: {
-      'X-Local-Token': previewToken,
+      'X-Local-Token': tok,
       'Content-Type': 'application/octet-stream',
     },
     body: file,
