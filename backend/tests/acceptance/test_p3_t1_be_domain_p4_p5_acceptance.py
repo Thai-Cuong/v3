@@ -1419,7 +1419,6 @@ async def test_r1_pipeline_quick_run_and_pg16_force_rls_isolation(
     await db_session.commit()
 
     acc_a = await _seed_shopee_account(db_session, user_a.id, spc_u="6638062355")
-    tunnel.register_online_pc(user_a.id, "pc-quickrun-a")
 
     ch_a = (await client.post("/api/v3/channels", headers=hdr_a, json={"handle": "@quickshop_a"})).json()
     await client.post(f"/api/v3/channels/{ch_a['id']}/crawl", headers=hdr_a, json={})
@@ -1440,6 +1439,9 @@ async def test_r1_pipeline_quick_run_and_pg16_force_rls_isolation(
         },
     )
     assert save_m.status_code == 200
+
+    # Bring PC online right before quick-run so W7-4 Auto-Prepare does not pre-download VID_64_A during save-matches
+    tunnel.register_online_pc(user_a.id, "pc-quickrun-a")
 
     # Quick-run on REMOTE video: Download -> Mix -> Create PublishJob
     qr = await client.post(

@@ -168,7 +168,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
 
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPaths = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPaths.length).toBe(97)
+    expect(topLevelPaths.length).toBe(103)
     expect(schemaText).toContain('"/api/v3/matching/products/{product_id}/refresh-media": {')
     expect(schemaText).toContain('RefreshProductMediaResponse: {')
     expect(schemaText).toContain('refreshed_from_video_id: string;')
@@ -286,17 +286,22 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
     renderWithR1Harness(<MatchingSearchModal row={brokenRow} onClose={vi.fn()} />, qc)
 
     // Fake shopify icon stripped immediately -> only the 1 non-placeholder URL initially present
-    const stage = screen.getByTestId('crop-image-stage')
+    const stage = screen.getByTestId('matching-image-stage')
     const initialImg = within(stage).getByRole('img')
     expect(initialImg).toHaveAttribute(
       'src',
       'https://p16-oec-sg.ibyteimg.com/deleted-by-seller-404.jpeg'
     )
 
-    // Both `Toàn ảnh` (because custom crop is active) and `Làm mới ảnh` appear side-by-side
-    expect(screen.getByRole('button', { name: /Toàn ảnh/i })).toBeInTheDocument()
+    // Both `Tự bắt khung` / `Full ảnh` and `Làm mới ảnh` appear side-by-side
+    expect(screen.getByRole('button', { name: /Full ảnh/i })).toBeInTheDocument()
     const refreshBtn = screen.getByTestId('refresh-product-media-btn')
     expect(refreshBtn).toHaveTextContent(/Làm mới ảnh/i)
+
+    // Wait for initial detect-boxes request on mount to settle so controls unlock
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled()
+    })
 
     // Simulate 404 image load failure -> displays Vietnamese alert hint
     fireEvent.error(initialImg)
@@ -311,10 +316,11 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
     })
     expect(refreshBtn).not.toBeDisabled()
 
-    // 2nd click succeeds -> updates 9 clean 800x800 OEC images live, clears hint, resets cropBox to full image
+    // 2nd click succeeds -> updates 9 clean 800x800 OEC images live, clears hint, resets frame state
     fireEvent.click(refreshBtn)
     await waitFor(() => {
       expect(screen.queryByTestId('product-image-error-hint')).not.toBeInTheDocument()
+      expect(refreshBtn).not.toBeDisabled()
     })
     expect(
       await screen.findByText(/Đã làm mới 9 ảnh sản phẩm từ video gốc/i)
@@ -333,11 +339,15 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
     }
     expect(document.body.innerHTML).not.toContain('6805474799129724943shopify.png')
 
-    // Crop reset to full frame (Toàn ảnh button hidden when crop == {0,0,1,1})
-    expect(screen.queryByRole('button', { name: /Toàn ảnh/i })).not.toBeInTheDocument()
+    // Mode controls remain available (Tự bắt khung + Full ảnh)
+    expect(screen.getByTestId('frame-mode-auto')).toBeInTheDocument()
+    expect(screen.getByTestId('frame-mode-full')).toBeInTheDocument()
 
     // Select refreshed Image #2 (`Ảnh 2`) and trigger Shopee search -> sends image_index=1
     fireEvent.click(screen.getByAltText('Ảnh 2').closest('button')!)
+    await waitFor(() => {
+      expect(refreshBtn).not.toBeDisabled()
+    })
     fireEvent.click(screen.getByRole('button', { name: /Tìm trên Shopee/i }))
 
     await waitFor(() => {
@@ -349,7 +359,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
     expect(searchCall?.body).toMatchObject({
       product_id: PROD_ID_64,
       image_index: 1,
-      mode: 'hybrid',
+      mode: 'image',
     })
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['matching'] })
   })

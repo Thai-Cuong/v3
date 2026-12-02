@@ -486,7 +486,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     )
 
     fireEvent.click(await screen.findByText('Clip độc hại XSS'))
-    await screen.findByRole('button', { name: /Chạy nhanh Pipeline/i })
+    await screen.findByRole('button', { name: /Làm mới link & ảnh bìa/i })
     expect(screen.queryByRole('link', { name: /Mở link nguồn/i })).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByText('Clip hợp lệ HTTPS'))
@@ -809,7 +809,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
 
     // Verify custom settings template & hashtags are active
     const jobCaptionBox = within(offlineDialog).getByRole('textbox', {
-      name: /Mẫu Caption/i,
+      name: /Mô tả bài đăng/i,
     }) as HTMLTextAreaElement
     await waitFor(() => {
       expect(jobCaptionBox.value).toBe('{product_title} — Chốt đơn ngay {hashtags}')
@@ -829,7 +829,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     expect(localImportCount).toBe(0)
 
     // Manual fallback `local_asset_id` still works cleanly!
-    const manualInput = within(offlineDialog).getByPlaceholderText('asset_...')
+    const manualInput = within(offlineDialog).getByPlaceholderText('Mã tệp video...')
     fireEvent.change(manualInput, { target: { value: 'local_manual_fallback_01' } })
     fireEvent.keyDown(window, { key: 'Escape' })
     await waitFor(() => {
@@ -857,18 +857,18 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     const dupGetsBeforeMut = Array.from(getCounter.entries()).filter(([, count]) => count > 1)
     expect(dupGetsBeforeMut).toEqual([])
 
-    // Check Campaign Modal ALSO picks up updated Settings (`publish.caption_template` + `publish.default_hashtags`)
-    fireEvent.click(screen.getByRole('tab', { name: /Chiến dịch/i }))
+    // Check Auto-Schedule Modal ALSO picks up updated Settings (`publish.caption_template` + `publish.default_hashtags`)
+    fireEvent.click(screen.getByRole('tab', { name: /Lịch tự động/i }))
     await waitFor(() => {
-      expect(screen.getAllByRole('button', { name: /Tạo chiến dịch/i }).length).toBeGreaterThan(0)
+      expect(screen.getAllByRole('button', { name: /Tạo lịch tự động/i }).length).toBeGreaterThan(0)
     })
-    fireEvent.click(screen.getAllByRole('button', { name: /Tạo chiến dịch/i })[0])
+    fireEvent.click(screen.getAllByRole('button', { name: /Tạo lịch tự động/i })[0])
     const campDialog = await screen.findByRole('dialog')
     expect(within(campDialog).getByText(/#dealxịn #hangchuanr1/i)).toBeInTheDocument()
-    fireEvent.change(within(campDialog).getByPlaceholderText(/Chiến dịch Gia dụng/i), {
-      target: { value: 'Chiến dịch R1 W55' },
+    fireEvent.change(within(campDialog).getByPlaceholderText(/Gia dụng 08:00-22:00/i), {
+      target: { value: 'Lịch tự động R1 W55' },
     })
-    fireEvent.click(within(campDialog).getByRole('button', { name: /^Tạo chiến dịch$/i }))
+    fireEvent.click(within(campDialog).getByRole('button', { name: /^Tạo lịch tự động$/i }))
     await waitFor(() => {
       expect(createdCampaigns.length).toBe(1)
     })
