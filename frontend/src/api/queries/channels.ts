@@ -140,11 +140,22 @@ export function useUpdateChannel() {
 
 export function useDeleteChannel() {
   const qc = useQueryClient()
-  return useMutation<DeleteChannelResponse, Error, string>({
-    mutationFn: (channelId) =>
-      apiRequest<DeleteChannelResponse>(`/channels/${encodeURIComponent(channelId)}`, {
-        method: 'DELETE',
-      }),
+  return useMutation<
+    DeleteChannelResponse,
+    Error,
+    string | { channelId: string; hard?: boolean }
+  >({
+    mutationFn: (arg) => {
+      const channelId = typeof arg === 'string' ? arg : arg.channelId
+      const hard = typeof arg === 'string' ? false : Boolean(arg.hard)
+      const qs = hard ? '?hard=true' : ''
+      return apiRequest<DeleteChannelResponse>(
+        `/channels/${encodeURIComponent(channelId)}${qs}`,
+        {
+          method: 'DELETE',
+        }
+      )
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.root })
       void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })

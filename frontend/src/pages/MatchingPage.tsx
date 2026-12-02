@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   Check,
   LoaderCircle,
@@ -10,7 +11,9 @@ import {
   X,
   ZoomIn,
 } from 'lucide-react'
+import { AUTH_ME_QUERY_KEY } from '@/api/queries/auth'
 import {
+  MATCHING_QUERY_KEYS,
   useBulkAutoMatch,
   useBulkConfirmMatches,
   useConfirmMatch,
@@ -45,8 +48,8 @@ import {
 } from './matching/MatchingCompareModal'
 import { MatchingSearchModal } from './matching/MatchingSearchModal'
 
-type MatchFilter = 'ALL' | 'REVIEW' | 'UNMATCHED' | 'CONFIRMED' | 'REJECTED'
-type SortOrder = 'default' | 'videos_desc'
+type MatchFilter = 'ALL' | 'REVIEW' | 'UNMATCHED' | 'CONFIRMED'
+type SortOrder = 'updated_desc' | 'title_asc'
 const PAGE_SIZE = 20
 
 function resolveRowStatus(row: MatchingTableRow): {
@@ -67,6 +70,7 @@ function resolveRowStatus(row: MatchingTableRow): {
 
 export default function MatchingPage() {
   const { pushToast } = useStudio()
+  const qc = useQueryClient()
   const initialQuery = useMemo(
     () => readLocationQuery(window.location.search, window.location.hash),
     []
@@ -74,7 +78,7 @@ export default function MatchingPage() {
 
   const [page, setPage] = useState(1)
   const [filter, setFilter] = useState<MatchFilter>('ALL')
-  const [sortOrder, setSortOrder] = useState<SortOrder>('default')
+  const [sortOrder, setSortOrder] = useState<SortOrder>('updated_desc')
   const [search, setSearch] = useState(initialQuery.q || '')
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [bulkPolling, setBulkPolling] = useState(false)
@@ -86,10 +90,19 @@ export default function MatchingPage() {
     page,
     page_size: PAGE_SIZE,
     status: filter,
-    sort: sortOrder,
+    sort: sortOrder === 'updated_desc' ? '' : sortOrder,
     search,
   })
   const bulkStatusQuery = useMatchingBulkStatus(bulkPolling, bulkPolling ? 2500 : false)
+
+  // Stop polling & refresh matching/quota queries once bulk-auto finishes
+  useEffect(() => {
+    if (bulkPolling && bulkStatusQuery.data && !bulkStatusQuery.data.running) {
+      setBulkPolling(false)
+      void qc.invalidateQueries({ queryKey: MATCHING_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
+    }
+  }, [bulkPolling, bulkStatusQuery.data, qc])
 
   const bulkAutoMut = useBulkAutoMatch()
   const bulkConfirmMut = useBulkConfirmMatches()
@@ -102,11 +115,11 @@ export default function MatchingPage() {
   const totalPages = Math.max(1, tableQuery.data?.total_pages ?? 1)
   const bulkRunning = Boolean(bulkStatusQuery.data?.running)
 
-  const hasActiveFilters = filter !== 'ALL' || sortOrder !== 'default' || search.trim() !== ''
+  const hasActiveFilters = filter !== 'ALL' || sortOrder !== 'updated_desc' || search.trim() !== ''
 
   const resetFilters = () => {
     setFilter('ALL')
-    setSortOrder('default')
+    setSortOrder('updated_desc')
     setSearch('')
     setPage(1)
   }
@@ -402,21 +415,20 @@ export default function MatchingPage() {
                   { value: 'REVIEW', label: 'Chờ duyệt' },
                   { value: 'UNMATCHED', label: 'Chưa ghép' },
                   { value: 'CONFIRMED', label: 'Đã ghép' },
-                  { value: 'REJECTED', label: 'Đã loại' },
                 ]}
               />
 
               <Select
                 aria-label="Sắp xếp sản phẩm"
-                className="w-[175px]"
+                className="w-[185px]"
                 value={sortOrder}
                 onChange={(e) => {
                   setSortOrder(e.target.value as SortOrder)
                   setPage(1)
                 }}
               >
-                <option value="default">Mặc định mới nhất</option>
-                <option value="videos_desc">Nhiều video nhất</option>
+                <option value="updated_desc">Mặc định mới nhất</option>
+                <option value="title_asc">Tên sản phẩm A → Z</option>
               </Select>
             </div>
 

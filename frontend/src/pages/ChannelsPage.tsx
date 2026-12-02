@@ -47,6 +47,14 @@ import {
 import { useStudio } from '@/shared/context'
 import { fmtCompact, fmtInt, fmtRelativeTime } from '@/shared/format'
 
+function isChannelErrorStatus(status: string): boolean {
+  return status === 'ERROR' || status === 'FAILED'
+}
+
+function isChannelCrawlingStatus(status: string): boolean {
+  return status === 'CRAWLING' || status === 'RUNNING'
+}
+
 type ChannelFilter = 'ALL' | 'COMPLETED' | 'FAILED'
 type CartModeFilter = 'ALL' | 'ONLY_CART' | 'ALL_VIDEOS'
 
@@ -128,7 +136,7 @@ export default function ChannelsPage() {
       if (filter === 'COMPLETED' && c.crawl_status !== 'COMPLETED' && c.crawl_status !== 'PARTIAL') {
         return false
       }
-      if (filter === 'FAILED' && c.crawl_status !== 'FAILED') return false
+      if (filter === 'FAILED' && !isChannelErrorStatus(c.crawl_status)) return false
       const effectiveOnlyCart =
         c.only_with_products !== null && c.only_with_products !== undefined
           ? c.only_with_products
@@ -149,7 +157,7 @@ export default function ChannelsPage() {
     const completed = channels.filter(
       (c) => c.crawl_status === 'COMPLETED' || c.crawl_status === 'PARTIAL'
     ).length
-    const failed = channels.filter((c) => c.crawl_status === 'FAILED').length
+    const failed = channels.filter((c) => isChannelErrorStatus(c.crawl_status)).length
     const totalSavedVideos = channels.reduce((sum, c) => sum + (c.video_count_saved || 0), 0)
     return { completed, failed, totalSavedVideos }
   }, [channels])
@@ -318,8 +326,8 @@ export default function ChannelsPage() {
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return
     try {
-      await deleteChannelMut.mutateAsync(deleteTarget.id)
-      pushToast('success', `Đã xóa kênh @${deleteTarget.handle}.`)
+      await deleteChannelMut.mutateAsync({ channelId: deleteTarget.id, hard: true })
+      pushToast('success', `Đã xóa vĩnh viễn kênh @${deleteTarget.handle}.`)
       setSelectedIds((prev) => prev.filter((id) => id !== deleteTarget.id))
       setDeleteTarget(null)
     } catch (err) {
@@ -387,7 +395,7 @@ export default function ChannelsPage() {
       width: '17%',
       sortValue: (c) => c.crawl_status,
       cell: (c) => {
-        const isRunning = Boolean(crawlingIds[c.id]) || c.crawl_status === 'RUNNING'
+        const isRunning = Boolean(crawlingIds[c.id]) || isChannelCrawlingStatus(c.crawl_status)
         if (isRunning) {
           return <StatusText tone="info">Đang quét...</StatusText>
         }
@@ -403,7 +411,7 @@ export default function ChannelsPage() {
             </div>
           )
         }
-        if (c.crawl_status === 'FAILED') {
+        if (isChannelErrorStatus(c.crawl_status)) {
           return (
             <button
               type="button"

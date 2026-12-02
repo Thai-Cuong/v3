@@ -67,7 +67,7 @@ interface PresetParamsDraft {
   brightness: number
   contrast: number
   saturation: number
-  strip_metadata: boolean
+  android_clean: boolean
   fps: number
   crf: number
 }
@@ -82,13 +82,19 @@ const DEFAULT_PRESET_PARAMS: PresetParamsDraft = {
   brightness: 0.02,
   contrast: 1.05,
   saturation: 1.05,
-  strip_metadata: true,
+  android_clean: true,
   fps: 30,
   crf: 22,
 }
 
 function parsePresetParams(raw?: Record<string, unknown>): PresetParamsDraft {
   const r = raw ?? {}
+  const androidClean =
+    r.android_clean !== undefined
+      ? Boolean(r.android_clean)
+      : r.strip_metadata !== undefined
+        ? Boolean(r.strip_metadata)
+        : true
   return {
     speed: Number(r.speed ?? DEFAULT_PRESET_PARAMS.speed),
     audio_pitch: Number(r.audio_pitch ?? DEFAULT_PRESET_PARAMS.audio_pitch),
@@ -99,7 +105,7 @@ function parsePresetParams(raw?: Record<string, unknown>): PresetParamsDraft {
     brightness: Number(r.brightness ?? DEFAULT_PRESET_PARAMS.brightness),
     contrast: Number(r.contrast ?? DEFAULT_PRESET_PARAMS.contrast),
     saturation: Number(r.saturation ?? DEFAULT_PRESET_PARAMS.saturation),
-    strip_metadata: r.strip_metadata !== undefined ? Boolean(r.strip_metadata) : true,
+    android_clean: androidClean,
     fps: Number(r.fps ?? DEFAULT_PRESET_PARAMS.fps),
     crf: Number(r.crf ?? DEFAULT_PRESET_PARAMS.crf),
   }
@@ -182,15 +188,34 @@ export default function StudioPage() {
   const counts = videosQuery.data?.counts ?? {}
   const presets = presetsQuery.data?.items ?? []
 
-  // Resolve online desktop preview session
-  const onlineDesktop = useMemo(() => {
-    const devs = desktopDevicesQuery.data?.items ?? []
-    return devs.find((d) => d.online) ?? null
-  }, [desktopDevicesQuery.data?.items])
+  // Resolve online desktop preview session (prefer online PC matching video's device_machine_id)
+  const desktopDevices = desktopDevicesQuery.data?.items ?? []
+  const resolveDesktopForVideo = (deviceMachineId?: string | null) => {
+    if (deviceMachineId) {
+      const exact = desktopDevices.find((d) => d.online && d.machine_id === deviceMachineId)
+      if (exact) {
+        return {
+          online: true,
+          previewToken: exact.preview_token || ctxToken || '',
+          previewAddr: exact.preview_addr || ctxAddr || 'http://127.0.0.1:17890',
+        }
+      }
+    }
+    const fallback = desktopDevices.find((d) => d.online) ?? null
+    return {
+      online: Boolean(fallback?.online) || ctxDesktopOnline,
+      previewToken: fallback?.preview_token || ctxToken || '',
+      previewAddr: fallback?.preview_addr || ctxAddr || 'http://127.0.0.1:17890',
+    }
+  }
 
-  const isDesktopOnline = Boolean(onlineDesktop?.online) || ctxDesktopOnline
-  const activePreviewToken = onlineDesktop?.preview_token || ctxToken || ''
-  const activePreviewAddr = onlineDesktop?.preview_addr || ctxAddr || 'http://127.0.0.1:17890'
+  const allCount =
+    typeof counts.ALL === 'number'
+      ? counts.ALL
+      : (counts.NOT_DOWNLOADED ?? 0) +
+        (counts.UNMIXED ?? 0) +
+        (counts.MIXED ?? 0) +
+        (counts.FAILED ?? 0)
 
   useEffect(() => {
     if (presets.length === 0) return
@@ -236,7 +261,11 @@ export default function StudioPage() {
       setPresetError('Vui lòng nhập tên preset.')
       return
     }
-    const payloadParams: Record<string, unknown> = { ...draftParams }
+    const payloadParams: Record<string, unknown> = {
+      ...(editingPreset?.params ?? {}),
+      ...draftParams,
+    }
+    delete payloadParams.strip_metadata
     try {
       if (editingPreset) {
         await updatePresetMut.mutateAsync({
@@ -364,9 +393,10 @@ export default function StudioPage() {
       header: 'Video nguồn',
       width: '34%',
       cell: (v) => {
+        const pc = resolveDesktopForVideo(v.device_machine_id)
         const thumbSrc =
-          !isRemoteVideo(v) && v.asset_id && isDesktopOnline && activePreviewToken
-            ? buildLocalThumbUrl(v.asset_id, activePreviewToken, activePreviewAddr)
+          !isRemoteVideo(v) && v.asset_id && pc.online && pc.previewToken
+            ? buildLocalThumbUrl(v.asset_id, pc.previewToken, pc.previewAddr)
             : v.cover_url
         return (
           <div className="flex min-w-0 items-center gap-3">
@@ -506,17 +536,18 @@ export default function StudioPage() {
     },
   ]
 
+  const abPc = resolveDesktopForVideo(abVideo?.device_machine_id)
   const abOrigUrl =
-    abVideo && abVideo.asset_id && isDesktopOnline && activePreviewToken && !abFailed.orig
-      ? buildLocalMediaUrl(abVideo.asset_id, activePreviewToken, activePreviewAddr)
+    abVideo && abVideo.asset_id && abPc.online && abPc.previewToken && !abFailed.orig
+      ? buildLocalMediaUrl(abVideo.asset_id, abPc.previewToken, abPc.previewAddr)
       : ''
   const abMixUrl =
     abVideo &&
     abVideo.latest_render_asset_id &&
-    isDesktopOnline &&
-    activePreviewToken &&
+    abPc.online &&
+    abPc.previewToken &&
     !abFailed.mixed
-      ? buildLocalMediaUrl(abVideo.latest_render_asset_id, activePreviewToken, activePreviewAddr)
+      ? buildLocalMediaUrl(abVideo.latest_render_asset_id, abPc.previewToken, abPc.previewAddr)
       : ''
 
   return (
@@ -612,9 +643,9 @@ export default function StudioPage() {
                     <span className="rounded bg-surface-subtle px-1.5 py-0.5">
                       {params.width}x{params.height}
                     </span>
-                    {params.strip_metadata && (
+                    {params.android_clean && (
                       <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">
-                        Clean Meta
+                        Android-Clean
                       </span>
                     )}
                   </div>
@@ -661,7 +692,7 @@ export default function StudioPage() {
                 setPage(1)
               }}
               options={[
-                { value: 'ALL', label: 'Tất cả', count: counts.ALL },
+                { value: 'ALL', label: 'Tất cả', count: allCount },
                 { value: 'NOT_DOWNLOADED', label: 'Chưa tải MP4', count: counts.NOT_DOWNLOADED },
                 { value: 'UNMIXED', label: 'Chưa Mix', count: counts.UNMIXED },
                 { value: 'MIXED', label: 'Đã Mix', count: counts.MIXED },
@@ -866,11 +897,11 @@ export default function StudioPage() {
               />
             </label>
             <label className="flex cursor-pointer items-center justify-between text-[13px]">
-              <span>Xóa sạch metadata gốc (Android-Clean strip_metadata)</span>
+              <span>Chế độ Android-Clean (xóa metadata & chuẩn hóa luồng MP4)</span>
               <Switch
-                checked={draftParams.strip_metadata}
-                onChange={(v) => setDraftParams((p) => ({ ...p, strip_metadata: v }))}
-                label="Xóa metadata"
+                checked={draftParams.android_clean}
+                onChange={(v) => setDraftParams((p) => ({ ...p, android_clean: v }))}
+                label="Android-Clean"
               />
             </label>
             <label className="flex cursor-pointer items-center justify-between text-[13px]">
@@ -927,7 +958,7 @@ export default function StudioPage() {
                   />
                 ) : (
                   <div className="px-4 text-center text-[12.5px] text-white/80">
-                    {!isDesktopOnline || !activePreviewToken
+                    {!abPc.online || !abPc.previewToken
                       ? 'ShopeeVideo.exe đang ngoại tuyến hoặc thiếu preview_token — không thể phát luồng cục bộ.'
                       : 'Chưa có tệp MP4 gốc cục bộ.'}
                   </div>
@@ -956,7 +987,7 @@ export default function StudioPage() {
                   />
                 ) : (
                   <div className="px-4 text-center text-[12.5px] text-white/80">
-                    {!isDesktopOnline || !activePreviewToken
+                    {!abPc.online || !abPc.previewToken
                       ? 'ShopeeVideo.exe đang ngoại tuyến hoặc thiếu preview_token.'
                       : 'Video này chưa có bản Mix. Hãy bấm Mix hoặc Thử Preset trước.'}
                   </div>

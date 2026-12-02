@@ -59,7 +59,7 @@ import { readLocationQuery, videoIdFromLocation } from '@/shared/router'
 const PAGE_SIZE = 20
 
 type DownloadedFilter = 'all' | 'yes' | 'no'
-type MappingFilter = 'all' | 'MAPPED' | 'UNMAPPED' | 'NO_PRODUCTS'
+type MappingFilter = 'all' | 'mapped' | 'unmapped' | 'has_products'
 
 function resolveMappingState(video: LibraryVideoItem): {
   label: string
@@ -153,15 +153,36 @@ export default function LibraryPage() {
   const totalPages = Math.max(1, videosQuery.data?.total_pages ?? 1)
   const channels = channelsQuery.data?.items ?? []
 
-  // Resolve online desktop session (prefer live device query, fallback to AuthContext)
-  const onlineDesktop = useMemo(() => {
-    const devs = desktopDevicesQuery.data?.items ?? []
-    return devs.find((d) => d.online) ?? null
-  }, [desktopDevicesQuery.data?.items])
+  // Resolve online desktop session (prefer live device matching video's device_machine_id, then first online PC)
+  const desktopDevices = desktopDevicesQuery.data?.items ?? []
+  const resolveDesktopForVideo = (deviceMachineId?: string | null) => {
+    if (deviceMachineId) {
+      const exact = desktopDevices.find((d) => d.online && d.machine_id === deviceMachineId)
+      if (exact) {
+        return {
+          online: true,
+          previewToken: exact.preview_token || ctxToken || '',
+          previewAddr: exact.preview_addr || ctxAddr || 'http://127.0.0.1:17890',
+        }
+      }
+    }
+    const fallback = desktopDevices.find((d) => d.online) ?? null
+    return {
+      online: Boolean(fallback?.online) || ctxDesktopOnline,
+      previewToken: fallback?.preview_token || ctxToken || '',
+      previewAddr: fallback?.preview_addr || ctxAddr || 'http://127.0.0.1:17890',
+    }
+  }
 
-  const isDesktopOnline = Boolean(onlineDesktop?.online) || ctxDesktopOnline
-  const activePreviewToken = onlineDesktop?.preview_token || ctxToken || ''
-  const activePreviewAddr = onlineDesktop?.preview_addr || ctxAddr || 'http://127.0.0.1:17890'
+  // Sync open drawerVideo when items refetch (e.g. REMOTE -> DOWNLOADED after POST /downloads)
+  useEffect(() => {
+    if (!drawerVideo) return
+    const updated = items.find((v) => v.video_id === drawerVideo.video_id)
+    if (updated && updated !== drawerVideo) {
+      setDrawerVideo(updated)
+      setDrawerVideoFailed(false)
+    }
+  }, [items, drawerVideo])
 
   // Honor deep link `/tiktok/videos/:videoId`
   useEffect(() => {
@@ -255,8 +276,9 @@ export default function LibraryPage() {
 
   const resolveThumbForVideo = (v: LibraryVideoItem): string => {
     const localAsset = v.latest_render_asset_id || v.asset_id
-    if (v.local_status !== 'REMOTE' && localAsset && isDesktopOnline && activePreviewToken) {
-      return buildLocalThumbUrl(localAsset, activePreviewToken, activePreviewAddr)
+    const pc = resolveDesktopForVideo(v.device_machine_id)
+    if (v.local_status !== 'REMOTE' && localAsset && pc.online && pc.previewToken) {
+      return buildLocalThumbUrl(localAsset, pc.previewToken, pc.previewAddr)
     }
     return v.cover_url || ''
   }
@@ -417,16 +439,17 @@ export default function LibraryPage() {
   const drawerAssetId = drawerVideo
     ? drawerVideo.latest_render_asset_id || drawerVideo.asset_id
     : ''
+  const drawerPc = resolveDesktopForVideo(drawerVideo?.device_machine_id)
   const canStreamDrawer = Boolean(
     drawerVideo &&
       drawerVideo.local_status !== 'REMOTE' &&
       drawerAssetId &&
-      isDesktopOnline &&
-      activePreviewToken &&
+      drawerPc.online &&
+      drawerPc.previewToken &&
       !drawerVideoFailed
   )
   const drawerStreamUrl = canStreamDrawer
-    ? buildLocalMediaUrl(drawerAssetId, activePreviewToken, activePreviewAddr)
+    ? buildLocalMediaUrl(drawerAssetId, drawerPc.previewToken, drawerPc.previewAddr)
     : ''
 
   return (
@@ -524,7 +547,7 @@ export default function LibraryPage() {
 
               <Select
                 aria-label="Lọc trạng thái ghép sản phẩm"
-                className="w-[175px]"
+                className="w-[185px]"
                 value={mapFilter}
                 onChange={(e) => {
                   setMapFilter(e.target.value as MappingFilter)
@@ -532,9 +555,9 @@ export default function LibraryPage() {
                 }}
               >
                 <option value="all">Mọi trạng thái ghép</option>
-                <option value="MAPPED">Đã ghép SP</option>
-                <option value="UNMAPPED">Chưa ghép SP</option>
-                <option value="NO_PRODUCTS">Không có SP</option>
+                <option value="mapped">Đã ghép SP</option>
+                <option value="unmapped">Chưa ghép SP</option>
+                <option value="has_products">Có sản phẩm gắn giỏ</option>
               </Select>
             </div>
 
@@ -743,7 +766,7 @@ export default function LibraryPage() {
                     <div className="absolute inset-x-3 bottom-3 rounded-lg bg-black/70 px-2.5 py-2 text-center text-[11.5px] text-white">
                       {drawerVideo.local_status === 'REMOTE'
                         ? 'Chưa tải MP4 về PC (0-byte VPS)'
-                        : !isDesktopOnline
+                        : !drawerPc.online
                           ? 'Bật ShopeeVideo.exe để phát MP4 cục bộ (:17890)'
                           : 'Không thể phát luồng cục bộ — hiển thị ảnh bìa'}
                     </div>

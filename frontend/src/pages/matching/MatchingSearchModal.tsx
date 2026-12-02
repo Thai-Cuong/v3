@@ -184,22 +184,23 @@ export function MatchingSearchModal({
 
   const toggleSelectCandidate = (cand: MatchedShopeeItem) => {
     const key = itemKey(cand)
-    setSelectedMap((prev) => {
-      if (prev[key]) {
+    if (selectedMap[key]) {
+      setSelectedMap((prev) => {
         const next = { ...prev }
         delete next[key]
-        setLimitWarning('')
         return next
-      }
-      if (Object.keys(prev).length >= MAX_SELECTED_SHOPEE) {
-        const msg = 'Tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok'
-        setLimitWarning(msg)
-        pushToast('warning', msg)
-        return prev
-      }
+      })
       setLimitWarning('')
-      return { ...prev, [key]: cand }
-    })
+      return
+    }
+    if (Object.keys(selectedMap).length >= MAX_SELECTED_SHOPEE) {
+      const msg = 'Tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok'
+      setLimitWarning(msg)
+      pushToast('warning', msg)
+      return
+    }
+    setLimitWarning('')
+    setSelectedMap((prev) => ({ ...prev, [key]: cand }))
   }
 
   const handleSaveMatches = async () => {
@@ -248,9 +249,14 @@ export function MatchingSearchModal({
               </span>{' '}
               SP Shopee
             </span>
-            {limitWarning && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-[12px] font-medium text-amber-800 border border-amber-200">
-                <AlertTriangle className="h-3.5 w-3.5" /> {limitWarning}
+            {(atLimit || Boolean(limitWarning)) && (
+              <span
+                role="alert"
+                data-testid="max-5-warning"
+                className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[12px] font-medium text-amber-800"
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />{' '}
+                {limitWarning || 'Tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok'}
               </span>
             )}
           </div>
@@ -424,7 +430,7 @@ export function MatchingSearchModal({
                     <button
                       key={key}
                       type="button"
-                      disabled={isDisabled}
+                      aria-disabled={isDisabled}
                       aria-pressed={isSelected}
                       data-testid={`candidate-${String(cand.item_id)}`}
                       onClick={() => toggleSelectCandidate(cand)}

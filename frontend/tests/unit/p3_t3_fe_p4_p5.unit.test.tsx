@@ -365,12 +365,17 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
       expect(within(dialog).getByTestId('redis-cache-badge')).toBeInTheDocument()
     })
 
-    // Select 5 candidates -> 6th candidate must be disabled!
+    // Select 5 candidates -> 6th candidate has aria-disabled=true, clicking it shows Vietnamese max-5 warning & blocks selection!
     for (let i = 0; i < 5; i++) {
       fireEvent.click(within(dialog).getByTestId(`candidate-${bigIds[i]}`))
     }
     const sixthBtn = within(dialog).getByTestId(`candidate-${bigIds[5]}`)
-    expect(sixthBtn).toBeDisabled()
+    expect(sixthBtn).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(sixthBtn)
+    expect(within(dialog).getByTestId('max-5-warning')).toHaveTextContent(
+      'Tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok'
+    )
+    expect(sixthBtn).toHaveAttribute('aria-pressed', 'false')
 
     // Save matches -> verify 64-bit string IDs preserved verbatim
     fireEvent.click(within(dialog).getByRole('button', { name: /Lưu ghép \(5\/5\)/i }))
@@ -426,7 +431,7 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
           page: 1,
           page_size: 20,
           total_pages: 1,
-          counts: { ALL: 2, NOT_DOWNLOADED: 1, UNMIXED: 0, MIXED: 1, FAILED: 0 },
+          counts: { NOT_DOWNLOADED: 1, UNMIXED: 0, MIXED: 1, FAILED: 0 },
         })
       }
       if (url.endsWith('/api/v3/studio/presets')) {
@@ -437,7 +442,16 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
               name: 'Android Clean',
               description: 'Default clean preset',
               is_default: true,
-              params: { speed: 1.03, crop_zoom: 3, width: 1080, height: 1920, strip_metadata: true },
+              params: {
+                speed: 1.03,
+                crop_zoom: 3,
+                width: 1080,
+                height: 1920,
+                android_clean: true,
+                volume: 1.0,
+                encoder: 'libx264',
+                preset: 'veryfast',
+              },
               created_at: '2026-12-01T00:00:00Z',
               updated_at: '2026-12-01T00:00:00Z',
             },
@@ -448,6 +462,16 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
       if (url.startsWith('/api/v3/desktop/devices')) {
         return jsonResp({
           items: [
+            {
+              machine_id: 'pc-02',
+              hostname: 'OTHER-PC',
+              os_version: 'Windows 11',
+              app_version: '3.0.0',
+              online: true,
+              preview_addr: 'http://127.0.0.1:17899',
+              preview_token: 'tok_wrong_pc',
+              last_seen_at: '2026-12-02T03:00:00Z',
+            },
             {
               machine_id: 'pc-01',
               hostname: 'WORKSTATION',
