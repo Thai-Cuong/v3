@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 import jwt
@@ -44,7 +46,7 @@ from app.core.quota import quota_guard, vn_today
 from app.main import create_app
 from app.models.publishing import PublishJob, UserSetting
 from app.models.quota import ApiUsageLedger, UsageDaily
-from app.models.shopee import PrewarmedProfile, ShopeeDeviceProfile
+from app.models.shopee import PrewarmedProfile, ShopeeDeviceProfile, ShopeeUidRegistry
 from app.routers import accounts as accounts_router_mod
 from app.services.egress_client import EgressClient, EgressResponse, ProxySSRFError, validate_proxy_url
 from app.services.shopee_gateway import VALID_NOTIF_CATEGORIES, ShopeeGateway
@@ -113,13 +115,15 @@ class R1ReplaySigner:
         self,
         *,
         profile_name: str,
-        seed_id: str,
+        seed_id: int | str,
         hw_key: str = "auto",
         spc_f: str = "",
     ) -> dict[str, Any]:
         self.provision_calls.append(
             {"profile_name": profile_name, "seed_id": seed_id, "hw_key": hw_key, "spc_f": spc_f}
         )
+        if isinstance(seed_id, bool) or not isinstance(seed_id, int) or not (1 <= seed_id <= 2_147_483_647):
+            raise RuntimeError("invalid_seed_id")
         if self.fail_provision:
             raise RuntimeError("signer_timeout: Signer pool provision timed out")
         return {
@@ -1045,3 +1049,258 @@ async def test_r1_proxy_ssrf_rls_mcn_and_one_click_mark_all_notifications_read(
 
     vdel = await client.delete(f"/api/v3/accounts/{acc_id}/videos/bcIwcaMhBQDuw0gFAAAAAA==", headers=hdr_a)
     assert vdel.status_code == 200 and vdel.json()["ok"] is True
+
+
+def _load_real_pool_server_module() -> Any:
+    pool_path = Path(__file__).resolve().parents[3] / "signer-pool" / "pool_server.py"
+    spec = importlib.util.spec_from_file_location("svs_real_pool_server_r1", pool_path)
+    assert spec is not None and spec.loader is not None, f"Cannot load {pool_path}"
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _OfflinePoolHolder:
+    """Offline worker pool adapter plugged into real `pool_server.handle_client` (zero external network traffic)."""
+
+    def __init__(self) -> None:
+        self.max_workers: int = 1
+        self.validated_provisions: list[dict[str, Any]] = []
+        self.force_b1_len: int = 76
+
+    def is_alive(self) -> bool:
+        return True
+
+    async def run(
+        self,
+        _fn: Callable[..., dict[str, Any]],
+        inp: dict[str, Any],
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        self.validated_provisions.append(dict(inp))
+        prof_name = str(inp["profile_name"])
+        seed_val = int(inp["seed_id"])
+        return {
+            "ok": True,
+            "profile_name": prof_name,
+            "seed_id": seed_val,
+            "hw_key": str(inp.get("hw_key") or "auto"),
+            "b1_len": self.force_b1_len,
+            "device_model": "SM-S918B",
+            "android_id": f"aid76_{seed_val:08x}"[:16],
+            "profile_dir": "/opt/svs/native/profiles/should_be_stripped",
+        }
+
+
+class _LiveTcpPoolSignerClient:
+    """Real TCP NDJSON client speaking wire JSON-RPC directly to ephemeral `pool_server.handle_client`."""
+
+    def __init__(self, host: str, port: int, secret: str) -> None:
+        self.host = host
+        self.port = port
+        self.secret = secret
+        self.wire_frames_sent: list[dict[str, Any]] = []
+
+    async def _send_rpc(self, frame: dict[str, Any]) -> dict[str, Any]:
+        self.wire_frames_sent.append(json.loads(json.dumps(frame)))
+        reader, writer = await asyncio.open_connection(self.host, self.port)
+        try:
+            writer.write((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            resp: dict[str, Any] = json.loads(raw_line.decode("utf-8"))
+            return resp
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def sign_request(
+        self,
+        *,
+        profile_name: str,
+        url: str,
+        body_b64: str = "",
+    ) -> dict[str, Any]:
+        return await self._send_rpc(
+            {
+                "action": "sign_request",
+                "secret": self.secret,
+                "input": {"profile_name": profile_name, "url": url, "body_b64": body_b64},
+            }
+        )
+
+    async def provision_profile(
+        self,
+        *,
+        profile_name: str,
+        seed_id: int | str,
+        hw_key: str = "auto",
+        spc_f: str = "",
+    ) -> dict[str, Any]:
+        resp = await self._send_rpc(
+            {
+                "action": "provision_profile",
+                "secret": self.secret,
+                "input": {
+                    "profile_name": profile_name,
+                    "seed_id": seed_id,
+                    "hw_key": hw_key,
+                    "spc_f": spc_f,
+                },
+            }
+        )
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("error") or "provision_failed"))
+        return resp
+
+
+async def test_r1_empty_prewarmed_fallback_64bit_uids_over_real_pool_server_tcp_rpc(
+    db_session: AsyncSession,
+    create_verified_user: UserFactory,
+) -> None:
+    """Verify R2 Finding #1 remediation end-to-end against real `signer-pool/pool_server.py` TCP JSON-RPC:
+    when `prewarmed_profiles` is completely empty, `POST /api/v3/accounts` and `POST /api/v3/accounts/bulk-import`
+    with 64-bit Shopee UIDs (`6638062355`, `15483421273`, `9223372036854775807`) derive a deterministic positive
+    32-bit int `1 <= seed_id <= 2_147_483_647` accepted by `pool_server._validate_seed_id` without `invalid_seed_id`."""
+    pool_mod = _load_real_pool_server_module()
+    test_secret = "r1-ephemeral-tcp-pool-" + ("z" * 16)
+    pool_mod.SIGNER_SECRET = test_secret
+
+    # 1. Deterministic 32-bit seed derivation & direct `pool_server._validate_seed_id` contract verification
+    derived_seeds: dict[str, int] = {}
+    for uid_str in ("6638062355", "15483421273", "9223372036854775807", "1"):
+        s1 = accounts_router_mod._derive_signer_seed_id(uid_str)
+        s2 = accounts_router_mod._derive_signer_seed_id(uid_str)
+        assert s1 == s2, "Seed derivation must be deterministic"
+        assert isinstance(s1, int) and not isinstance(s1, bool)
+        assert 1 <= s1 <= 2_147_483_647
+        validated_val, validated_err = pool_mod._validate_seed_id(s1)
+        assert validated_err is None and validated_val == s1
+        derived_seeds[uid_str] = s1
+    assert len(set(derived_seeds.values())) == 4
+
+    for bad_seed in (True, False, 0, -1, -999999, "not_a_numeric_seed"):
+        bad_val, bad_err = pool_mod._validate_seed_id(bad_seed)
+        assert bad_val is None and bad_err == "invalid_seed_id"
+
+    # 2. Confirm `prewarmed_profiles` is 100% empty before test
+    existing_pw = (await db_session.execute(select(PrewarmedProfile))).scalars().all()
+    assert existing_pw == [], f"Expected empty prewarmed_profiles, found {len(existing_pw)}"
+
+    # 3. Start real `pool_server.handle_client` TCP NDJSON server on ephemeral loopback port
+    sign_holder = _OfflinePoolHolder()
+    prov_holder = _OfflinePoolHolder()
+    conn_sem = asyncio.Semaphore(16)
+    server = await asyncio.start_server(
+        lambda r, w: pool_mod.handle_client(r, w, sign_holder, prov_holder, conn_sem),
+        host="127.0.0.1",
+        port=0,
+        limit=2 * 1024 * 1024,
+    )
+    assert server.sockets, "Ephemeral TCP server failed to bind socket"
+    bound_port = int(server.sockets[0].getsockname()[1])
+
+    try:
+        tcp_signer = _LiveTcpPoolSignerClient("127.0.0.1", bound_port, test_secret)
+        hub = R1ReplayTunnelHub()
+        egress = EgressClient(
+            tunnel_hub=hub,
+            dns_resolver=lambda _host, _port: ["203.113.148.22"],
+            tls_executor=_fake_tls_executor,
+        )
+        gateway = ShopeeGateway(egress_client=egress, signer_client=tcp_signer)
+
+        test_app: FastAPI = create_app()
+        if not any(getattr(r, "path", "").startswith("/api/v3/accounts") for r in test_app.routes):
+            test_app.include_router(accounts_router_mod.router)
+        test_app.state.tunnel_hub = hub
+        test_app.state.egress_client = egress
+        test_app.state.shopee_gateway = gateway
+
+        user_a, token_a, _ = await create_verified_user(email="r1_tcp_seed@test.local", plan_code="vip3")
+        hdr_a = {"Authorization": f"Bearer {token_a}"}
+
+        cookie_max64 = (
+            f"SPC_U=9223372036854775807; SPC_ST={RAW_SPC_ST_1}; SPC_F=spcf_dev_max64; "
+            "SPC_CLIENTID=cid_max64; SPC_EC=spcec_secret_max64; csrftoken=csrf_max64"
+        )
+        cookie_non76 = (
+            f"SPC_U=188899977766; SPC_ST={RAW_SPC_ST_2}; SPC_F=spcf_dev_83b; "
+            "SPC_CLIENTID=cid_83b; SPC_EC=spcec_secret_83b; csrftoken=csrf_83b"
+        )
+
+        transport = ASGITransport(app=test_app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            # 3a. Single create with real 64-bit UID `6638062355` (> 2_147_483_647) on empty prewarmed pool
+            res_single = await client.post(
+                "/api/v3/accounts",
+                headers=hdr_a,
+                json={"name": "Live64 Single 6638062355", "cookie": COOKIE_ACC_1},
+            )
+            assert res_single.status_code == 201, f"Expected 201 Created, got {res_single.status_code}: {res_single.text}"
+            single_body = res_single.json()
+            assert single_body["spc_u"] == "6638062355"
+            assert single_body["device_profile"].startswith("pw_live_")
+            assert single_body["device_android_id"].startswith("aid76_")
+
+            detail_single = await client.get(f"/api/v3/accounts/{single_body['id']}/detail", headers=hdr_a)
+            assert detail_single.status_code == 200
+            assert detail_single.json()["device"]["b1_len"] == 76
+            assert detail_single.json()["device"]["is_3layer_76b"] is True
+
+            # 3b. Bulk-import with real 64-bit UID `15483421273` + max signed 64-bit UID `9223372036854775807`
+            res_bulk = await client.post(
+                "/api/v3/accounts/bulk-import",
+                headers=hdr_a,
+                json={
+                    "items": [
+                        {"name": "Live64 Bulk 15483421273", "cookie": COOKIE_ACC_2},
+                        {"name": "Live64 Bulk Max64", "cookie": cookie_max64},
+                    ]
+                },
+            )
+            assert res_bulk.status_code == 200, res_bulk.text
+            bulk_body = res_bulk.json()
+            assert bulk_body["created_count"] == 2
+            assert bulk_body["failed_count"] == 0
+            assert [it["spc_u"] for it in bulk_body["results"]] == ["15483421273", "9223372036854775807"]
+            assert all(it["ok"] is True for it in bulk_body["results"])
+
+            # 3c. Verify exact TCP wire frames & real `pool_server` sanitized output
+            assert len(tcp_signer.wire_frames_sent) == 3
+            assert len(prov_holder.validated_provisions) == 3
+            expected_order = [
+                ("6638062355", "spcf_dev_001"),
+                ("15483421273", "spcf_dev_002"),
+                ("9223372036854775807", "spcf_dev_max64"),
+            ]
+            for idx, (uid_str, exp_spcf) in enumerate(expected_order):
+                wire_inp = tcp_signer.wire_frames_sent[idx]["input"]
+                wire_seed = wire_inp["seed_id"]
+                assert isinstance(wire_seed, int) and not isinstance(wire_seed, bool)
+                assert 1 <= wire_seed <= 2_147_483_647
+                assert wire_seed == derived_seeds[uid_str]
+                assert wire_inp["hw_key"] == "auto"
+                assert wire_inp["spc_f"] == exp_spcf
+                assert prov_holder.validated_provisions[idx]["seed_id"] == wire_seed
+
+            # 3d. Non-76B (`b1_len=83`) rejected by real `pool_server._sanitize_provision_response` -> clean HTTP 503 & atomic rollback
+            prov_holder.force_b1_len = 83
+            res_83b = await client.post(
+                "/api/v3/accounts",
+                headers=hdr_a,
+                json={"name": "Reject 83B Template", "cookie": cookie_non76},
+            )
+            assert res_83b.status_code == 503
+            assert "profile_not_3layer_76b" in res_83b.json()["error"]["message"]
+
+        reg_83b = await db_session.get(ShopeeUidRegistry, "188899977766")
+        assert reg_83b is None, "Failed 83B provision must roll back ShopeeUidRegistry cleanly"
+        assigned_pws = (
+            await db_session.execute(select(PrewarmedProfile).where(PrewarmedProfile.status == "ASSIGNED"))
+        ).scalars().all()
+        assert len(assigned_pws) == 3
+        _ = user_a
+    finally:
+        server.close()
+        await server.wait_closed()
