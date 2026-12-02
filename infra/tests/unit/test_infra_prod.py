@@ -14,6 +14,7 @@ Verifies all deliverables for P4_T2_infra_prod:
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -25,8 +26,11 @@ import yaml
 
 V3_ROOT = Path(__file__).resolve().parents[3]
 COMPOSE_PATH = V3_ROOT / "docker-compose.yml"
+COMPOSE_DEV_PATH = V3_ROOT / "docker-compose.dev.yml"
 CADDYFILE_PATH = V3_ROOT / "infra" / "caddy" / "Caddyfile"
 PG_CONF_PATH = V3_ROOT / "infra" / "postgres" / "postgresql.conf"
+PG_INIT_ROLES_SH = V3_ROOT / "infra" / "postgres" / "init_roles.sh"
+PG_INIT_ROLES_SQL = V3_ROOT / "infra" / "postgres" / "init_roles.sql"
 BACKUP_SCRIPT_PATH = V3_ROOT / "infra" / "scripts" / "backup_pg.sh"
 START_BAT_PATH = V3_ROOT / "START_V3_LOCAL.bat"
 ENV_EXAMPLE_PATH = V3_ROOT / ".env.example"
@@ -189,10 +193,14 @@ def test_compose_signer_pool_postgres_and_dual_redis() -> None:
     assert str(pg.get("cpus")) == "1.0"
     assert pg.get("mem_limit") == "4g"
     assert "config_file=/etc/postgresql/postgresql.conf" in _command_to_str(pg.get("command"))
+    pg_env = _env_to_map(pg.get("environment"))
+    assert "SVS_MIGRATOR_PASSWORD" in pg_env
+    assert "SVS_APP_PASSWORD" in pg_env
+    assert "pg_isready" in _command_to_str(pg.get("healthcheck", {}).get("test"))
     pg_vols = "\n".join(str(v) for v in pg.get("volumes", []))
     assert "./infra/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro" in pg_vols
-    assert "./infra/postgres/init_roles.sql:/docker-entrypoint-initdb.d/01_init_roles.sql:ro" in pg_vols
-    assert "pg_isready" in _command_to_str(pg.get("healthcheck", {}).get("test"))
+    assert "./infra/postgres/init_roles.sh:/docker-entrypoint-initdb.d/01_init_roles.sh:ro" in pg_vols
+    assert "init_roles.sql" not in pg_vols
 
     rq = compose["services"]["redis-queue"]
     assert rq.get("image") == "redis:7-alpine"
@@ -244,6 +252,39 @@ def test_caddyfile_blocks_internal_with_404_before_proxy_and_spa() -> None:
     assert "X-Content-Type-Options" in text
     assert "X-Frame-Options" in text
     assert "Referrer-Policy" in text
+    # AUD-011: trusted_proxies & authentic client IP forwarding
+    assert "trusted_proxies static private_ranges" in text
+    assert "header_up X-Real-IP {remote_host}" in text
+    assert "header_up X-Forwarded-For {remote_host}" in text
+
+
+def test_init_roles_sh_strict_lf_env_passwords_and_extensions() -> None:
+    assert PG_INIT_ROLES_SH.is_file(), "infra/postgres/init_roles.sh must exist (AUD-001)"
+    assert not PG_INIT_ROLES_SQL.exists(), "legacy hardcoded init_roles.sql must be removed (AUD-001)"
+
+    raw = PG_INIT_ROLES_SH.read_bytes()
+    assert b"\r\n" not in raw, "init_roles.sh MUST use strict LF line endings"
+    text = raw.decode("utf-8")
+    assert text.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in text
+    assert "SVS_MIGRATOR_PASSWORD" in text
+    assert "SVS_APP_PASSWORD" in text
+    assert "PASSWORD 'dev'" not in text
+    assert "NOSUPERUSER" in text
+    assert "NOBYPASSRLS" in text
+    assert "CREATE ON DATABASE" in text
+    assert "GRANT USAGE, CREATE ON SCHEMA public TO svs_migrator" in text
+    assert "CREATE EXTENSION IF NOT EXISTS unaccent" in text
+    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm" in text
+    assert "CREATE EXTENSION IF NOT EXISTS pgcrypto" in text
+
+    dev_compose = yaml.safe_load(COMPOSE_DEV_PATH.read_text(encoding="utf-8"))
+    dev_pg = dev_compose["services"]["postgres"]
+    dev_vols = "\n".join(str(v) for v in dev_pg.get("volumes", []))
+    assert "./infra/postgres/init_roles.sh:/docker-entrypoint-initdb.d/01_init_roles.sh:ro" in dev_vols
+    dev_env = _env_to_map(dev_pg.get("environment"))
+    assert "svs_migrator_local_dev" in str(dev_env.get("SVS_MIGRATOR_PASSWORD"))
+    assert "svs_app_local_dev" in str(dev_env.get("SVS_APP_PASSWORD"))
 
 
 def test_postgresql_conf_oracle_arm64_tuning() -> None:
@@ -314,6 +355,117 @@ def test_start_v3_local_bat_strict_crlf_and_security() -> None:
     assert "pool_server.py" in text
     assert "--port 5176" in text
     assert "ShopeeVideo.exe" in text
+    # AUD-031 & AUD-025: aligned local dev PG passwords, auto-generated local dev secrets, SVS_DEV_MODE=true
+    assert "svs_app_local_dev" in text
+    assert "svs_migrator_local_dev" in text
+    assert ":gen_secret32" in text
+    assert ":persist_local_secrets" in text
+    assert "JWT_SECRET_KEY" in text
+    assert "SVS_MASTER_KEY" in text
+    assert "INTERNAL_SECRET" in text
+    assert 'set "SVS_DEV_MODE=true"' in text
+    assert "python -c" not in text.lower()
+
+
+def test_start_v3_local_bat_live_secret_generation_and_persistence(tmp_path: Path) -> None:
+    """Execute START_V3_LOCAL.bat's :gen_secret32 & :persist_local_secrets via cmd.exe on:
+    1) missing .env, 2) 0-byte .env, and 3) copied .env.example (AUD-031).
+    """
+    bat_text = START_BAT_PATH.read_text(encoding="utf-8")
+    gen_idx = bat_text.find("\n:gen_secret32")
+    assert gen_idx != -1
+    subroutines = bat_text[gen_idx + 1 :]
+    secret_keys = (
+        "SVS_MASTER_KEY",
+        "JWT_SECRET",
+        "JWT_SECRET_KEY",
+        "INTERNAL_SECRET",
+        "SIGNER_POOL_SECRET",
+    )
+
+    def _run_case(case_dir: Path) -> dict[str, str]:
+        harness = (
+            "@echo off\r\n"
+            "setlocal EnableExtensions\r\n"
+            f'set "V3_ROOT={case_dir}"\r\n'
+            'if exist "%V3_ROOT%\\.env" (\r\n'
+            '    for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%V3_ROOT%\\.env") do (\r\n'
+            '        if not "%%A"=="" if not defined %%A set "%%A=%%B"\r\n'
+            "    )\r\n"
+            ")\r\n"
+            'if defined JWT_SECRET if not defined JWT_SECRET_KEY set "JWT_SECRET_KEY=%JWT_SECRET%"\r\n'
+            'if defined JWT_SECRET_KEY if not defined JWT_SECRET set "JWT_SECRET=%JWT_SECRET_KEY%"\r\n'
+            'if not defined SVS_MASTER_KEY call :gen_secret32 SVS_MASTER_KEY\r\n'
+            'if not defined JWT_SECRET (\r\n'
+            "    call :gen_secret32 JWT_SECRET\r\n"
+            '    set "JWT_SECRET_KEY=%JWT_SECRET%"\r\n'
+            ")\r\n"
+            'if not defined JWT_SECRET_KEY set "JWT_SECRET_KEY=%JWT_SECRET%"\r\n'
+            'if not defined INTERNAL_SECRET call :gen_secret32 INTERNAL_SECRET\r\n'
+            'if not defined SIGNER_POOL_SECRET call :gen_secret32 SIGNER_POOL_SECRET\r\n'
+            "call :persist_local_secrets\r\n"
+            "exit /b 0\r\n\r\n"
+            + subroutines.replace("\r\n", "\n").replace("\n", "\r\n")
+        )
+        harness_path = case_dir / "test_harness.bat"
+        harness_path.write_bytes(harness.encode("utf-8"))
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in set(secret_keys)
+        }
+        proc = subprocess.run(
+            ["cmd.exe", "/c", str(harness_path)],
+            cwd=str(case_dir),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"cmd harness failed: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert proc.stderr.strip() == "", f"Expected 0 stderr, got: {proc.stderr!r}"
+
+        env_file = case_dir / ".env"
+        assert env_file.is_file()
+        parsed: dict[str, str] = {}
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            parsed[k.strip()] = v.strip()
+        for key in secret_keys:
+            val = parsed.get(key, "")
+            assert re.fullmatch(r"[0-9a-f]{64}", val), f"{key} invalid in {case_dir.name}: {val!r}"
+        assert parsed["JWT_SECRET"] == parsed["JWT_SECRET_KEY"]
+        return parsed
+
+    # Case 1: Missing .env (AUD-031 Branch #2)
+    missing_dir = tmp_path / "missing_env"
+    missing_dir.mkdir()
+    missing_vals = _run_case(missing_dir)
+
+    # Case 2: 0-byte .env
+    empty_dir = tmp_path / "empty_env"
+    empty_dir.mkdir()
+    (empty_dir / ".env").write_bytes(b"")
+    _run_case(empty_dir)
+
+    # Case 3: Copied .env.example (AUD-031 Branch #1) + idempotent re-run preserves keys
+    example_dir = tmp_path / "example_env"
+    example_dir.mkdir()
+    (example_dir / ".env").write_text(ENV_EXAMPLE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    first_vals = _run_case(example_dir)
+    assert "svs_app:svs_app_local_dev@" in first_vals["DATABASE_URL"]
+    assert "svs_migrator:svs_migrator_local_dev@" in first_vals["MIGRATION_DATABASE_URL"]
+    second_vals = _run_case(example_dir)
+    for key in secret_keys:
+        assert second_vals[key] == first_vals[key], f"{key} changed across restart!"
+    assert missing_vals["SVS_MASTER_KEY"] != first_vals["SVS_MASTER_KEY"]
 
 
 def test_cors_origins_parses_cleanly_in_pydantic_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -365,6 +517,8 @@ def test_env_example_covers_config_py_and_has_no_real_secrets() -> None:
     # Secret fields MUST remain empty placeholders in .env.example
     for secret_key in (
         "POSTGRES_PASSWORD",
+        "SVS_MIGRATOR_PASSWORD",
+        "SVS_APP_PASSWORD",
         "SVS_MASTER_KEY",
         "JWT_SECRET",
         "INTERNAL_SECRET",
@@ -372,6 +526,10 @@ def test_env_example_covers_config_py_and_has_no_real_secrets() -> None:
         "SMTP_PASSWORD",
     ):
         assert env_keys.get(secret_key, "") == "", f"{secret_key} must be empty in .env.example"
+
+    # AUD-031: local dev URLs aligned with setup_local_env.py
+    assert "svs_app:svs_app_local_dev@" in env_keys.get("DATABASE_URL", "")
+    assert "svs_migrator:svs_migrator_local_dev@" in env_keys.get("MIGRATION_DATABASE_URL", "")
 
 
 def test_readme_covers_architecture_local_and_oracle_prod() -> None:

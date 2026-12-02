@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from app.core.errors import AppError, ErrorCode
 from app.services.shopee_headers import TlsProfile
 
-ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+ALLOWED_PROXY_SCHEMES = frozenset({"http", "https"})
 DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
@@ -129,7 +129,7 @@ def validate_proxy_url(
     scheme = (parsed.scheme or "").lower()
     if scheme not in ALLOWED_PROXY_SCHEMES:
         raise ProxySSRFError(
-            f"Giao thức proxy '{scheme}' không được hỗ trợ. Chỉ chấp nhận http, https, socks5, socks5h.",
+            f"Giao thức proxy '{scheme}' không được hỗ trợ. Chỉ chấp nhận http hoặc https.",
             details={"scheme": scheme},
         )
 
@@ -157,7 +157,7 @@ def validate_proxy_url(
             details={"host": host, "port": raw_port},
         )
 
-    port = raw_port or (1080 if scheme.startswith("socks5") else (443 if scheme == "https" else 80))
+    port = raw_port or (443 if scheme == "https" else 80)
 
     # Direct IP literal check
     try:
@@ -352,6 +352,7 @@ class EgressClient:
                 tls_profile=tls_profile,
                 follow_redirects=follow_redirects,
                 timeout_sec=timeout_sec,
+                max_response_bytes=max_response_bytes,
             )
 
         raise EgressInternalError(f"Chế độ egress không hợp lệ: {egress_mode}")
@@ -448,13 +449,16 @@ class EgressClient:
         tls_profile: TlsProfile,
         follow_redirects: bool,
         timeout_sec: float,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> EgressResponse:
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive")
         validated_proxy = await asyncio.to_thread(
             validate_proxy_url,
             proxy_url,
             dns_resolver=self._dns_resolver,
         )
-        return await asyncio.to_thread(
+        resp = await asyncio.to_thread(
             self._tls_executor,
             method=method,
             url=url,
@@ -465,6 +469,13 @@ class EgressClient:
             follow_redirects=follow_redirects,
             timeout_sec=timeout_sec,
         )
+        if len(resp.body_bytes) > max_response_bytes:
+            raise EgressInternalError(
+                f"Phản hồi qua proxy ({len(resp.body_bytes)} bytes) vượt quá giới hạn tối đa ({max_response_bytes} bytes).",
+                code=ErrorCode.BAD_REQUEST,
+                status_code=502,
+            )
+        return resp
 
     async def test_proxy(
         self,

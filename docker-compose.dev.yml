@@ -9,12 +9,14 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-svs_v3_dev}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_local_dev}
+      SVS_MIGRATOR_PASSWORD: ${SVS_MIGRATOR_PASSWORD:-svs_migrator_local_dev}
+      SVS_APP_PASSWORD: ${SVS_APP_PASSWORD:-svs_app_local_dev}
     ports:
       - "${SVS_TEST_PG_PORT:-5432}:5432"
     volumes:
       - svs_v3_dev_pgdata:/var/lib/postgresql/data
-      - ./infra/postgres/init_roles.sql:/docker-entrypoint-initdb.d/01_init_roles.sql:ro
+      - ./infra/postgres/init_roles.sh:/docker-entrypoint-initdb.d/01_init_roles.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-svs_v3_dev}"]
       interval: 5s
