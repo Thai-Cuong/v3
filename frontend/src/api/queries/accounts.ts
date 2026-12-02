@@ -228,6 +228,7 @@ export function useCheckLiveAccount() {
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
 }
@@ -241,6 +242,7 @@ export function useFullPrecheckAccount() {
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
 }
@@ -254,6 +256,7 @@ export function useSyncAccount() {
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
 }
@@ -268,6 +271,7 @@ export function useBulkCheckAccounts() {
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
 }
