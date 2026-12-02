@@ -131,6 +131,36 @@ def _is_port_open(port: int, host: str = "127.0.0.1") -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def _generate_valid_mp4_file(out_path: Path) -> Path:
+    """Generate a minimal genuine MP4 file via ffmpeg for live local import checks."""
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=240x320:d=0.4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0 or not out_path.is_file():
+        raise RuntimeError(f"ffmpeg failed to generate sample MP4:\n{proc.stdout}")
+    return out_path
+
+
 def _assert_ports_released(ports: list[int], timeout_sec: float = 12.0) -> None:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
@@ -203,6 +233,7 @@ class NetworkAndConsoleRecorder:
         self.expected_http_notices: list[dict[str, Any]] = []
         self._last_seen: dict[tuple[str, str, str, str, str], float] = {}
         self._allowed_statuses: dict[int, str | None] = {}
+        self._allow_network_blip: bool = False
         self._tasks: set[asyncio.Task[Any]] = set()
 
     async def reset_burst_window(self) -> None:
@@ -220,6 +251,16 @@ class NetworkAndConsoleRecorder:
             yield
         finally:
             self._allowed_statuses = prev
+
+    @contextmanager
+    def allow_network_blip(self):
+        """Allow Chromium offline/disconnect console notices during deliberate AUD-037 blip test."""
+        prev = self._allow_network_blip
+        self._allow_network_blip = True
+        try:
+            yield
+        finally:
+            self._allow_network_blip = prev
 
     def attach(self, page: Page, context_tag: str = "default") -> None:
         page.on("response", lambda resp: self._on_response_sync(resp, context_tag))
@@ -303,6 +344,16 @@ class NetworkAndConsoleRecorder:
                 ):
                     self.expected_http_notices.append({"text": text, "url": loc_url, "status": st})
                     return
+
+        if self._allow_network_blip and (
+            "ERR_INTERNET_DISCONNECTED" in text
+            or "ERR_FAILED" in text
+            or "Failed to load resource" in text
+            or "status of 503" in text
+            or "WebSocket connection" in text
+        ):
+            self.expected_http_notices.append({"text": text, "url": loc_url, "network_blip": True})
+            return
 
         # External third-party image CDN failures (TikTok/Shopee avatars) are tracked separately.
         if loc_url and not any(loc_url.startswith(p) for p in self.localhost_prefixes):
@@ -706,6 +757,22 @@ async def _run_tc_7_3_audit(repo_root: Path, api_port: int, api_env: dict[str, s
         if required_line not in pg_conf:
             raise AssertionError(f"postgresql.conf missing {required_line}")
 
+    # AUD-001: init_roles.sh strict LF with env passwords & zero legacy init_roles.sql
+    init_roles_sh = repo_root / "infra" / "postgres" / "init_roles.sh"
+    init_roles_sql = repo_root / "infra" / "postgres" / "init_roles.sql"
+    if not init_roles_sh.is_file() or init_roles_sql.exists():
+        raise AssertionError("AUD-001 mismatch: init_roles.sh must exist and init_roles.sql must be removed")
+    init_raw = init_roles_sh.read_bytes()
+    if b"\r" in init_raw:
+        raise AssertionError("infra/postgres/init_roles.sh must use strict LF line endings")
+    init_txt = init_raw.decode("utf-8")
+    for req_tok in ("SVS_MIGRATOR_PASSWORD", "SVS_APP_PASSWORD", "NOSUPERUSER", "NOBYPASSRLS", "pgcrypto"):
+        if req_tok not in init_txt:
+            raise AssertionError(f"init_roles.sh missing {req_tok}")
+    pg_vols = [str(v) for v in (services["postgres"].get("volumes") or [])]
+    if not any("init_roles.sh" in v for v in pg_vols) or any("init_roles.sql" in v for v in pg_vols):
+        raise AssertionError(f"docker-compose.yml postgres volumes must mount init_roles.sh (AUD-001): {pg_vols}")
+
     # Verify live svs_app role in PG lacks superuser & bypassrls
     pg_conn = await asyncpg.connect(
         f"postgresql://{DEFAULT_PG_MIG_USER}:{DEFAULT_PG_MIG_PASS}@{DEFAULT_PG_HOST}:{DEFAULT_PG_PORT}/{DEFAULT_PG_DB}"
@@ -749,6 +816,7 @@ async def _run_tc_7_3_audit(repo_root: Path, api_port: int, api_env: dict[str, s
         "only_caddy_publishes_80_443": True,
         "api_worker_zero_migration_url": True,
         "caddy_internal_404_before_proxy": True,
+        "init_roles_sh_aud001_verified": True,
         "live_internal_401_probes": probe_results,
         "host_cli_docker_present": bool(docker_bin),
         "host_cli_caddy_present": bool(caddy_bin),
@@ -1370,6 +1438,103 @@ async def run_e2e(args: argparse.Namespace) -> int:
                             assert add2.status_code in (200, 201), add2.text
                             second_acc_bound = True
 
+                        # AUD-006: Live `GET /accounts/{id}/videos?refresh=true` MUST commit Shopee quota + ledger
+                        pg_before_ref = await _query_pg_usage_and_job_state(pg_mig_asyncpg, user_email)
+                        conn_led = await asyncpg.connect(pg_mig_asyncpg)
+                        try:
+                            led_before = int(
+                                await conn_led.fetchval(
+                                    "SELECT COUNT(*) FROM api_usage_ledger "
+                                    "WHERE user_id = $1::uuid AND action = 'shopee.video.timeline_me'",
+                                    pg_before_ref["user_id"],
+                                )
+                                or 0
+                            )
+                        finally:
+                            await conn_led.close()
+                        vid_ref_r = await api_client.get(
+                            f"http://127.0.0.1:{args.api_port}/api/v3/accounts/{acc1_id}/videos?refresh=true&limit=10",
+                            headers=auth_hdrs,
+                        )
+                        assert vid_ref_r.status_code == 200, vid_ref_r.text
+                        pg_after_ref = await _query_pg_usage_and_job_state(pg_mig_asyncpg, user_email)
+                        conn_led2 = await asyncpg.connect(pg_mig_asyncpg)
+                        try:
+                            led_after = int(
+                                await conn_led2.fetchval(
+                                    "SELECT COUNT(*) FROM api_usage_ledger "
+                                    "WHERE user_id = $1::uuid AND action = 'shopee.video.timeline_me'",
+                                    pg_before_ref["user_id"],
+                                )
+                                or 0
+                            )
+                        finally:
+                            await conn_led2.close()
+                        assert pg_after_ref["shopee_requests_used"] == pg_before_ref["shopee_requests_used"] + 1, (
+                            f"AUD-006 failed: shopee_requests_used did not commit on GET ?refresh=true: "
+                            f"{pg_before_ref['shopee_requests_used']} -> {pg_after_ref['shopee_requests_used']}"
+                        )
+                        assert pg_after_ref["shopee_signs_used"] == pg_before_ref["shopee_signs_used"] + 1, (
+                            f"AUD-006 failed: shopee_signs_used did not commit: "
+                            f"{pg_before_ref['shopee_signs_used']} -> {pg_after_ref['shopee_signs_used']}"
+                        )
+                        assert led_after == led_before + 1, (
+                            f"AUD-006 failed: api_usage_ledger did not commit timeline_me row ({led_before} -> {led_after})"
+                        )
+
+                        # AUD-012 + AUD-032: Masked proxy `***:***` preservation & no SOCKS5 in AccountFormModal
+                        px_set = await api_client.patch(
+                            f"http://127.0.0.1:{args.api_port}/api/v3/accounts/{acc1_id}",
+                            headers=auth_hdrs,
+                            json={"egress_mode": "proxy", "proxy_url": "http://u55:s55@1.2.3.4:8080"},
+                        )
+                        assert px_set.status_code == 200, px_set.text
+
+                    await recorder.reset_burst_window()
+                    await page.reload(wait_until="domcontentloaded")
+                    await _click_nav(page, "Tài khoản Shopee")
+                    row_acc1 = page.locator("tr", has_text=spc_u1).first
+                    await row_acc1.wait_for(state="visible", timeout=15000)
+                    await row_acc1.get_by_role("button", name="Thao tác khác").click()
+                    await page.get_by_role("button", name="Chỉnh sửa").click()
+                    await page.get_by_test_id("account-form-modal").wait_for(state="visible")
+                    egress_txt = (await page.get_by_test_id("account-egress-select").text_content() or "").lower()
+                    modal_txt = (await page.get_by_test_id("account-form-modal").inner_text()).lower()
+                    assert "socks5" not in egress_txt and "socks5" not in modal_txt, (
+                        f"AUD-032 failed: socks5 still shown in {egress_txt!r} / {modal_txt!r}"
+                    )
+                    proxy_disp = await page.get_by_test_id("account-proxy-input").input_value()
+                    assert proxy_disp == "http://***:***@1.2.3.4:8080", f"Unexpected masked proxy display: {proxy_disp!r}"
+                    await page.get_by_test_id("account-name-input").fill("Shopee R2 Chính (AUD012)")
+                    await page.get_by_test_id("account-form-submit").click()
+                    await page.get_by_test_id("account-form-modal").wait_for(state="hidden", timeout=15000)
+
+                    backend_dir_str = str(repo_root / "backend")
+                    if backend_dir_str not in sys.path:
+                        sys.path.insert(0, backend_dir_str)
+                    from app.core.security import decrypt_secret
+
+                    conn_px = await asyncpg.connect(pg_mig_asyncpg)
+                    try:
+                        await conn_px.execute("SELECT set_config('app.current_user_id', $1, false)", pg_after_ref["user_id"])
+                        px_enc = await conn_px.fetchval(
+                            "SELECT proxy_url_enc FROM shopee_accounts WHERE id = $1::uuid",
+                            acc1_id,
+                        )
+                        assert px_enc is not None and decrypt_secret(bytes(px_enc)) == "http://u55:s55@1.2.3.4:8080", (
+                            "AUD-012 failed: masked proxy overwrote stored proxy_url_enc!"
+                        )
+                    finally:
+                        await conn_px.close()
+
+                    async with httpx.AsyncClient(timeout=20.0) as api_client:
+                        px_rst = await api_client.patch(
+                            f"http://127.0.0.1:{args.api_port}/api/v3/accounts/{acc1_id}",
+                            headers=auth_hdrs,
+                            json={"egress_mode": "pc_tunnel", "proxy_url": "", "name": "Shopee R2 Chính"},
+                        )
+                        assert px_rst.status_code == 200, px_rst.text
+
                     # TikTok Crawl via UI + API fallback check across public handles
                     await _click_nav(page, "Kênh TikTok")
                     selected_handle = ""
@@ -1572,9 +1737,47 @@ async def run_e2e(args: argparse.Namespace) -> int:
                             await asyncio.sleep(0.5)
                         assert render_asset_id, f"Studio Mix did not finish for {ec_video_id}"
 
-                    # Publishing: Create Job 1 -> DRYRUN_OK (+ 409 /outcome-review) -> Stale OUTCOME_UNKNOWN -> UI review
+                    # AUD-032 + AUD-029: Settings publish template/hashtags -> PublishingPage local .mp4 upload (:17890/local/import)
+                    local_mp4_path = _generate_valid_mp4_file(tmp_dir / "w55_local_upload.mp4")
+                    async with httpx.AsyncClient(timeout=15.0) as api_client:
+                        st_get = (
+                            await api_client.get(
+                                f"http://127.0.0.1:{args.api_port}/api/v3/settings",
+                                headers=auth_hdrs,
+                            )
+                        ).json()
+                        st_patch = await api_client.patch(
+                            f"http://127.0.0.1:{args.api_port}/api/v3/settings",
+                            headers=auth_hdrs,
+                            json={
+                                "base_revision": st_get["revision"],
+                                "changes": {
+                                    "publish.default_hashtags": "#w55live #qa",
+                                    "publish.caption_template": "{video_caption} — {hashtags}",
+                                },
+                            },
+                        )
+                        assert st_patch.status_code == 200, st_patch.text
+
+                    # Publishing: Create Job 1 -> DRYRUN_OK (+ 409 /outcome-review & AUD-018 422) -> Stale OUTCOME_UNKNOWN -> UI review
                     await _click_nav(page, "Đăng & Lịch")
                     await page.wait_for_timeout(400)
+                    await page.get_by_role("button", name="Tạo bài đăng").first.click()
+                    pub_dlg = page.get_by_role("dialog")
+                    await pub_dlg.wait_for(state="visible", timeout=10000)
+                    tpl_val = await pub_dlg.locator("textarea").first.input_value()
+                    assert tpl_val == "{video_caption} — {hashtags}", (
+                        f"AUD-032 failed: expected Settings publish.caption_template, got {tpl_val!r}"
+                    )
+                    await pub_dlg.get_by_test_id("publishing-local-mp4-input").set_input_files(str(local_mp4_path))
+                    await pub_dlg.get_by_test_id("publishing-local-mp4-info").wait_for(state="visible", timeout=20000)
+                    mp4_info_txt = await pub_dlg.get_by_test_id("publishing-local-mp4-info").inner_text()
+                    assert "w55_local_upload.mp4" in mp4_info_txt and "Đã nạp" in mp4_info_txt, mp4_info_txt
+                    local_aid_val = await pub_dlg.get_by_placeholder("asset_...").input_value()
+                    assert local_aid_val.strip(), "AUD-029 failed: local_asset_id input remained empty after upload"
+                    await page.keyboard.press("Escape")
+                    await pub_dlg.wait_for(state="hidden", timeout=8000)
+
                     async with httpx.AsyncClient(timeout=45.0) as api_client:
                         j1 = await api_client.post(
                             f"http://127.0.0.1:{args.api_port}/api/v3/publishing/jobs",
@@ -1601,6 +1804,20 @@ async def run_e2e(args: argparse.Namespace) -> int:
                             json={"decision": "FAILED"},
                         )
                         assert bad_rev.status_code == 409, f"Expected 409 on DRYRUN_OK outcome-review, got {bad_rev.status_code}"
+
+                        # AUD-018: outcome-review MUST reject javascript: scheme with HTTP 422
+                        xss_rev = await api_client.post(
+                            f"http://127.0.0.1:{args.api_port}/api/v3/publishing/jobs/{dry_job_id}/outcome-review",
+                            headers=auth_hdrs,
+                            json={
+                                "decision": "PUBLISHED",
+                                "published_post_id": "xss_probe_r2",
+                                "published_post_url": "javascript:alert(1)",
+                            },
+                        )
+                        assert xss_rev.status_code == 422, (
+                            f"AUD-018 failed: expected 422 for javascript: URL, got {xss_rev.status_code} {xss_rev.text}"
+                        )
 
                     # Seed stale RUNNING+UPLOAD_RECEIPTED -> OUTCOME_UNKNOWN via run_stale_recovery_tick -> review in UI
                     pg_state_mid = await _query_pg_usage_and_job_state(pg_mig_asyncpg, user_email)
@@ -1853,6 +2070,98 @@ async def run_e2e(args: argparse.Namespace) -> int:
                         access_token=user_token,
                         redis_db=DEFAULT_REDIS_DB,
                     )
+
+                    # ==================== TC-W55: AUD-018 DOM XSS + AUD-037 OFFLINE BLIP ====================
+                    # 1. AUD-018 DOM XSS sink guard (`safeExternalHttpUrl` strips legacy `javascript:` URL in Sheet)
+                    conn_xss = await asyncpg.connect(pg_mig_asyncpg)
+                    orig_post_url = ""
+                    try:
+                        await conn_xss.execute("SELECT set_config('app.current_user_id', $1, false)", pg_final["user_id"])
+                        orig_post_url = str(
+                            await conn_xss.fetchval(
+                                "SELECT published_post_url FROM publish_jobs WHERE id = $1::uuid",
+                                _unk_job_id,
+                            )
+                            or ""
+                        )
+                        await conn_xss.execute(
+                            "UPDATE publish_jobs SET published_post_url = 'javascript:alert(1)' WHERE id = $1::uuid",
+                            _unk_job_id,
+                        )
+                    finally:
+                        await conn_xss.close()
+
+                    await recorder.reset_burst_window()
+                    await page.reload(wait_until="domcontentloaded")
+                    await _click_nav(page, "Đăng & Lịch")
+                    pub_row = page.locator("tbody tr", has_text="Đã đăng").first
+                    await pub_row.wait_for(state="visible", timeout=10000)
+                    await pub_row.get_by_label("Xem chi tiết bài đăng").first.click()
+                    await page.locator("text=Chi tiết bài đăng #").wait_for(state="visible", timeout=8000)
+                    assert await page.locator('a[href^="javascript:"]').count() == 0, "AUD-018 failed: javascript: href rendered!"
+                    ext_link = page.get_by_role("link", name="Mở xem trên Shopee")
+                    if await ext_link.count() > 0:
+                        href_val = str(await ext_link.first.get_attribute("href") or "")
+                        assert href_val.startswith("https://"), f"AUD-018 failed: unsafe href {href_val!r}"
+                    await page.keyboard.press("Escape")
+                    await page.locator("text=Chi tiết bài đăng #").wait_for(state="hidden", timeout=8000)
+
+                    conn_xss_rst = await asyncpg.connect(pg_mig_asyncpg)
+                    try:
+                        await conn_xss_rst.execute("SELECT set_config('app.current_user_id', $1, false)", pg_final["user_id"])
+                        await conn_xss_rst.execute(
+                            "UPDATE publish_jobs SET published_post_url = $2 WHERE id = $1::uuid",
+                            _unk_job_id,
+                            orig_post_url,
+                        )
+                    finally:
+                        await conn_xss_rst.close()
+
+                    # 2. AUD-037: Transient network blip + 503 on `/api/v3/auth/refresh` MUST NOT log user out
+                    await recorder.reset_burst_window()
+                    await _click_nav(page, "Tổng quan")
+                    await page.wait_for_timeout(300)
+
+                    with recorder.allow_network_blip():
+                        async def _fulfill_503(route: Any) -> None:
+                            await route.fulfill(
+                                status=503,
+                                content_type="application/json",
+                                body='{"detail":"temporary 503"}',
+                            )
+
+                        await page.route("**/api/v3/auth/refresh", _fulfill_503)
+                        await ctx_user.set_offline(True)
+                        await page.wait_for_timeout(2400)
+                        assert await page.get_by_test_id("login-form").count() == 0, (
+                            "AUD-037 failed: user logged out during offline blip!"
+                        )
+                        assert await page.locator('aside[aria-label="Điều hướng chính"]').is_visible()
+
+                        await ctx_user.set_offline(False)
+                        await page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                        await page.wait_for_timeout(600)
+                        assert await page.get_by_test_id("login-form").count() == 0, (
+                            "AUD-037 failed: user logged out on /auth/refresh HTTP 503!"
+                        )
+                        await page.unroute("**/api/v3/auth/refresh")
+                        await page.wait_for_timeout(1200)
+
+                    await recorder.reset_burst_window()
+                    await _click_nav(page, "Cài đặt")
+                    await page.locator('[role="tablist"][aria-label="Nhóm cài đặt"]').wait_for(state="visible", timeout=10000)
+                    assert await page.get_by_test_id("login-form").count() == 0
+
+                    tc_results["TC-W55"] = {
+                        "status": "PASS",
+                        "aud_001_init_roles_sh": True,
+                        "aud_006_refresh_videos_quota_committed": True,
+                        "aud_012_masked_proxy_preserved": True,
+                        "aud_018_xss_blocked_422_and_dom": True,
+                        "aud_029_local_mp4_upload_live": True,
+                        "aud_032_settings_wired_and_no_socks5": True,
+                        "aud_037_offline_and_503_kept_session": True,
+                    }
 
                     await ctx_other.close()
                     await ctx_adm.close()
