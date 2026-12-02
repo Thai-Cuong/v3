@@ -1,4 +1,4 @@
-"""ARQ worker configuration wired to `REDIS_QUEUE_URL` with dynamic optional job & cron discovery."""
+"""ARQ worker configuration wired to `REDIS_QUEUE_URL` with scheduler, stale recovery, cleanup & prewarmer."""
 
 from __future__ import annotations
 
@@ -20,6 +20,13 @@ from app.core.database import (
     init_db,
 )
 from app.core.redis_client import close_redis, init_redis
+from app.workers.scheduler import (
+    SCHEDULER_CRON_JOBS,
+    SCHEDULER_FUNCTIONS,
+    execute_publish_job,
+    run_publish_scheduler_tick,
+    run_stale_recovery_tick,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +75,11 @@ async def on_worker_startup(ctx: dict[str, Any]) -> None:
     init_db(cfg)
     init_redis(cfg)
     ctx["settings"] = cfg
+    try:
+        recovery = await run_stale_recovery_tick(ctx)
+        logger.info("Worker startup stale recovery complete: %s", recovery)
+    except Exception as exc:
+        logger.warning("Worker startup stale recovery skipped: %s", exc)
 
 
 async def on_worker_shutdown(ctx: dict[str, Any]) -> None:
@@ -77,48 +89,25 @@ async def on_worker_shutdown(ctx: dict[str, Any]) -> None:
 
 
 def build_worker_jobs() -> tuple[list[Callable[..., Any]], list[CronJob]]:
-    """Build ARQ `functions` and `cron_jobs`, auto-registering optional Wave 2/3 worker modules when present."""
-    functions: list[Callable[..., Any]] = [run_cleanup_expired_records]
+    """Build ARQ `functions` and `cron_jobs` including scheduler, stale recovery, cleanup & prewarmer."""
+    functions: list[Callable[..., Any]] = [
+        run_cleanup_expired_records,
+        *SCHEDULER_FUNCTIONS,
+    ]
     cron_jobs: list[CronJob] = [
         # 03:30 GMT+7 == 20:30 UTC
         cron(run_cleanup_expired_records, hour=20, minute=30),
+        *SCHEDULER_CRON_JOBS,
     ]
 
     # Wave 2: Profile Pre-warmer (every 5 minutes)
     prewarmer_mod = _try_import_optional_worker_module("app.workers.profile_prewarmer")
     if prewarmer_mod is not None:
         prewarm_fn = getattr(prewarmer_mod, "run_profile_prewarmer", None)
-        if callable(prewarm_fn):
+        if callable(prewarm_fn) and prewarm_fn not in functions:
             functions.append(prewarm_fn)
             cron_jobs.append(cron(prewarm_fn, minute=EVERY_5_MINUTES))
             logger.info("Registered ARQ job & 5-minute cron: app.workers.profile_prewarmer.run_profile_prewarmer")
-
-    # Wave 3: Publishing Scheduler & Stale Recovery
-    scheduler_mod = _try_import_optional_worker_module("app.workers.scheduler")
-    if scheduler_mod is not None:
-        extra_funcs = getattr(scheduler_mod, "SCHEDULER_FUNCTIONS", None)
-        if isinstance(extra_funcs, (list, tuple)):
-            for fn in extra_funcs:
-                if callable(fn) and fn not in functions:
-                    functions.append(fn)
-        else:
-            for attr_name in ("run_publish_scheduler", "run_stale_job_recovery", "execute_publish_job"):
-                fn = getattr(scheduler_mod, attr_name, None)
-                if callable(fn) and fn not in functions:
-                    functions.append(fn)
-
-        extra_crons = getattr(scheduler_mod, "SCHEDULER_CRON_JOBS", None)
-        if isinstance(extra_crons, (list, tuple)):
-            for cj in extra_crons:
-                if isinstance(cj, CronJob):
-                    cron_jobs.append(cj)
-        else:
-            sched_fn = getattr(scheduler_mod, "run_publish_scheduler", None)
-            if callable(sched_fn):
-                cron_jobs.append(cron(sched_fn, minute=set(range(60))))
-            recov_fn = getattr(scheduler_mod, "run_stale_job_recovery", None)
-            if callable(recov_fn):
-                cron_jobs.append(cron(recov_fn, minute=EVERY_5_MINUTES))
 
     return functions, cron_jobs
 
@@ -136,3 +125,16 @@ class WorkerSettings:
     job_timeout = 360
     keep_result = 300
     health_check_interval = 30
+
+
+__all__ = [
+    "WorkerSettings",
+    "build_worker_jobs",
+    "execute_publish_job",
+    "on_worker_shutdown",
+    "on_worker_startup",
+    "parse_arq_redis_settings",
+    "run_cleanup_expired_records",
+    "run_publish_scheduler_tick",
+    "run_stale_recovery_tick",
+]
