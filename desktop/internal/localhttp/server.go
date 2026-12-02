@@ -27,12 +27,13 @@ var frameSem = make(chan struct{}, 2)
 type PairHandlerFunc func(code, serverURL string) error
 
 type Config struct {
-	Store      *media.AssetStore
-	StoreFunc  func() *media.AssetStore
-	TokenFunc  func() string
-	OriginFunc func() string
-	IPCSecret  string
-	OnPair     PairHandlerFunc
+	Store       *media.AssetStore
+	StoreFunc   func() *media.AssetStore
+	TokenFunc   func() string
+	OriginFunc  func() string
+	OriginsFunc func() []string
+	IPCSecret   string
+	OnPair      PairHandlerFunc
 }
 
 // NewHandler maintains backwards compatibility for unit tests and static setups.
@@ -62,9 +63,17 @@ func NewServerHandler(cfg Config) http.Handler {
 	if getToken == nil {
 		getToken = func() string { return "" }
 	}
-	getOrigin := cfg.OriginFunc
-	if getOrigin == nil {
-		getOrigin = func() string { return "" }
+	getOrigins := func() []string {
+		var origins []string
+		if cfg.OriginsFunc != nil {
+			origins = append(origins, cfg.OriginsFunc()...)
+		}
+		if cfg.OriginFunc != nil {
+			if o := strings.TrimSpace(cfg.OriginFunc()); o != "" {
+				origins = append(origins, o)
+			}
+		}
+		return origins
 	}
 
 	checkAuth := func(r *http.Request) bool {
@@ -82,7 +91,7 @@ func NewServerHandler(cfg Config) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w, r, getOrigin())
+		setCORS(w, r, getOrigins()...)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -139,7 +148,7 @@ func NewServerHandler(cfg Config) http.Handler {
 	})
 
 	mux.HandleFunc("/media/", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w, r, getOrigin())
+		setCORS(w, r, getOrigins()...)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -163,7 +172,7 @@ func NewServerHandler(cfg Config) http.Handler {
 	})
 
 	mux.HandleFunc("/thumb/", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w, r, getOrigin())
+		setCORS(w, r, getOrigins()...)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -211,7 +220,7 @@ func NewServerHandler(cfg Config) http.Handler {
 	})
 
 	mux.HandleFunc("/frame/", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w, r, getOrigin())
+		setCORS(w, r, getOrigins()...)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -275,7 +284,7 @@ func NewServerHandler(cfg Config) http.Handler {
 
 	// Local MP4 import (0 bytes through VPS) for local-video / Excel sheet workflow.
 	mux.HandleFunc("/local/import", func(w http.ResponseWriter, r *http.Request) {
-		setCORS(w, r, getOrigin())
+		setCORS(w, r, getOrigins()...)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -387,13 +396,15 @@ func normalizeOrigin(raw string) string {
 	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 }
 
-func isAllowedLocalCORSOrigin(reqOrigin, configuredOrigin string) bool {
+func isAllowedLocalCORSOrigin(reqOrigin string, configuredOrigins ...string) bool {
 	reqNorm := normalizeOrigin(reqOrigin)
 	if reqNorm == "" {
 		return false
 	}
-	if cfgNorm := normalizeOrigin(configuredOrigin); cfgNorm != "" && reqNorm == cfgNorm {
-		return true
+	for _, cfgOrigin := range configuredOrigins {
+		if cfgNorm := normalizeOrigin(cfgOrigin); cfgNorm != "" && reqNorm == cfgNorm {
+			return true
+		}
 	}
 	// Allow local PC dev/QA Vite & API origins ONLY when dev mode is explicitly enabled.
 	if config.IsDevMode() {
@@ -431,13 +442,13 @@ func isAllowedLocalCORSOrigin(reqOrigin, configuredOrigin string) bool {
 	return false
 }
 
-func setCORS(w http.ResponseWriter, r *http.Request, configuredOrigin string) {
+func setCORS(w http.ResponseWriter, r *http.Request, configuredOrigins ...string) {
 	reqOrigin := strings.TrimSpace(r.Header.Get("Origin"))
 	if reqOrigin == "" {
 		return
 	}
 	w.Header().Add("Vary", "Origin")
-	if !isAllowedLocalCORSOrigin(reqOrigin, configuredOrigin) {
+	if !isAllowedLocalCORSOrigin(reqOrigin, configuredOrigins...) {
 		return
 	}
 	w.Header().Set("Access-Control-Allow-Origin", reqOrigin)
