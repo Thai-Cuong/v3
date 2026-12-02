@@ -173,3 +173,14 @@ class SaveProductMatchesResponse(BaseModel):
     product_id: str
     confirmed_count: int = 0
     matches: list[MatchedShopeeItem] = Field(default_factory=list)
+
+
+class RefreshProductMediaRequest(BaseModel):
+    target_machine_id: str | None = Field(default=None, max_length=128)
+
+
+class RefreshProductMediaResponse(BaseModel):
+    product_id: str
+    cover_url: str = ""
+    images: list[str] = Field(default_factory=list)
+    refreshed_from_video_id: str = ""

@@ -54,6 +54,7 @@ from app.schemas.system import (
     TestWebhookRequest,
     TestWebhookResponse,
 )
+from app.services.media_gc import get_protected_asset_ids, trigger_missing_asset_sync
 
 router = APIRouter(prefix="/api/v3", tags=["system"])
 
@@ -1743,13 +1744,27 @@ async def cleanup_storage(
             retention_days=resolved_days,
         )
 
+    protected_ids = sorted(await get_protected_asset_ids(session, current_user.id))
+    effective_machine_id = (target_machine_id or "").strip()
+    if not effective_machine_id:
+        ordered_devices = sorted(
+            (d for d in online_devices if isinstance(d, dict) and d.get("machine_id")),
+            key=lambda d: str(d.get("connected_at") or ""),
+        )
+        if ordered_devices:
+            effective_machine_id = str(ordered_devices[0]["machine_id"]).strip()
+
     try:
         rpc_res = await _dispatch_tunnel_action(
             hub,
             user_id=str(current_user.id),
             action="cleanup_storage",
-            payload={"retention_days": resolved_days, "clean_parts": True},
-            target_machine_id=target_machine_id,
+            payload={
+                "retention_days": resolved_days,
+                "clean_parts": True,
+                "protected_asset_ids": protected_ids,
+            },
+            target_machine_id=effective_machine_id or target_machine_id,
             timeout_sec=20.0,
         )
     except Exception as exc:
@@ -1773,7 +1788,7 @@ async def cleanup_storage(
             retention_days=resolved_days,
         )
 
-    if not rpc_res.get("ok", False):
+    if rpc_res.get("ok") is False:
         err_msg = str(rpc_res.get("error") or "Dọn bộ nhớ trên PC thất bại.")
         async with with_tenant_tx(session, current_user.id):
             session.add(
@@ -1795,10 +1810,13 @@ async def cleanup_storage(
             retention_days=resolved_days,
         )
 
-    data = rpc_res.get("data", {}) if isinstance(rpc_res.get("data"), dict) else {}
+    raw_data = rpc_res.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else rpc_res
     parts_removed = int(data.get("parts_removed", 0) or 0)
     renders_removed = int(data.get("renders_removed", 0) or 0)
     freed_bytes = int(data.get("freed_bytes", 0) or 0)
+    raw_removed_ids = data.get("removed_asset_ids")
+    removed_asset_ids = [str(aid) for aid in raw_removed_ids] if isinstance(raw_removed_ids, list) else []
     freed_mb = freed_bytes / (1024 * 1024)
 
     async with with_tenant_tx(session, current_user.id):
@@ -1813,6 +1831,15 @@ async def cleanup_storage(
         )
     if session.in_transaction():
         await session.commit()
+
+    # M5: Auto-sync media_assets + video status + emit WS `library.synced` when renders were removed
+    if (renders_removed > 0 or len(removed_asset_ids) > 0) and effective_machine_id:
+        await trigger_missing_asset_sync(
+            hub,
+            user_id=current_user.id,
+            machine_id=effective_machine_id,
+            realtime_hub=getattr(request.app.state, "realtime_hub", None),
+        )
 
     return CleanupStorageResponse(
         ok=True,

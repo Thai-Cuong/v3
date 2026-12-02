@@ -76,6 +76,8 @@ from app.services.caption_builder import (
     DEFAULT_HASHTAGS,
     build_publish_caption,
 )
+from app.services.egress_client import TunnelHubProtocol
+from app.services.media_gc import prune_superseded_renders_for_completed_job
 from app.services.publish_executor import MAX_CART_PRODUCTS, PublishExecutor
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.sheet_importer import (
@@ -900,13 +902,25 @@ async def reschedule_publish_job(
         return _serialize_job(job, account_name=account.name, transitions=[transition])
 
 
+def _resolve_tunnel_for_gc(request: Request) -> TunnelHubProtocol:
+    custom = getattr(request.app.state, "tunnel_hub", None)
+    if custom is not None and isinstance(custom, TunnelHubProtocol):
+        return custom
+    return get_tunnel_hub()
+
+
 @router.delete("/jobs/{job_id}", response_model=DeletePublishJobResponse)
 async def delete_or_cancel_publish_job(
     job_id: str,
+    request: Request,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> DeletePublishJobResponse:
     job_uuid = _parse_uuid(job_id, "job_id")
+    job_video_id = ""
+    job_asset_id = ""
+    resp: DeletePublishJobResponse
+
     async with _tenant_commit_tx(session, current_user.id):
         job = await session.get(PublishJob, job_uuid)
         if job is None:
@@ -917,6 +931,9 @@ async def delete_or_cancel_publish_job(
                 code=ErrorCode.CONFLICT,
                 message="Không thể xóa hoặc hủy bài đăng đang chạy (RUNNING).",
             )
+
+        job_video_id = str(job.tiktok_video_id or "").strip()
+        job_asset_id = str(job.local_asset_id or "").strip()
 
         if job.status in CANCELLABLE_STATUSES:
             prev_status = job.status
@@ -933,28 +950,38 @@ async def delete_or_cancel_publish_job(
                 )
             )
             await session.flush()
-            return DeletePublishJobResponse(
+            resp = DeletePublishJobResponse(
                 ok=True,
                 job_id=str(job.id),
                 action="CANCELLED",
                 status="CANCELLED",
             )
-
-        # History deletion (PUBLISHED / FAILED / DRYRUN_OK / CANCELLED / OUTCOME_UNKNOWN):
-        # NEVER decrements `usage_daily_accounts.publish_count` (anti-delete-bypass).
-        await session.execute(
-            delete(PublishJob).where(
-                PublishJob.user_id == current_user.id,
-                PublishJob.id == job.id,
+        else:
+            # History deletion (PUBLISHED / FAILED / DRYRUN_OK / CANCELLED / OUTCOME_UNKNOWN):
+            # NEVER decrements `usage_daily_accounts.publish_count` (anti-delete-bypass).
+            await session.execute(
+                delete(PublishJob).where(
+                    PublishJob.user_id == current_user.id,
+                    PublishJob.id == job.id,
+                )
             )
+            await session.flush()
+            resp = DeletePublishJobResponse(
+                ok=True,
+                job_id=str(job_uuid),
+                action="DELETED",
+                status="DELETED",
+            )
+
+    if job_video_id:
+        await prune_superseded_renders_for_completed_job(
+            session,
+            current_user.id,
+            tiktok_video_id=job_video_id,
+            job_local_asset_id=job_asset_id,
+            tunnel=_resolve_tunnel_for_gc(request),
         )
-        await session.flush()
-        return DeletePublishJobResponse(
-            ok=True,
-            job_id=str(job_uuid),
-            action="DELETED",
-            status="DELETED",
-        )
+    return resp
 
 
 @router.post("/jobs/{job_id}/execute", response_model=ExecutePublishJobResponse)
@@ -1004,12 +1031,15 @@ async def execute_publish_job_endpoint(
 async def outcome_review_publish_job(
     job_id: str,
     payload: OutcomeReviewRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> PublishJobResponse:
     job_uuid = _parse_uuid(job_id, "job_id")
     target_account_id: uuid.UUID | None = None
     target_day: date | None = None
+    job_video_id = ""
+    job_asset_id = ""
 
     async with _tenant_commit_tx(session, current_user.id):
         job = await session.get(PublishJob, job_uuid)
@@ -1021,6 +1051,8 @@ async def outcome_review_publish_job(
                 code=ErrorCode.CONFLICT,
                 message="Chỉ cho phép đối soát thủ công bài đăng ở trạng thái OUTCOME_UNKNOWN.",
             )
+        job_video_id = str(job.tiktok_video_id or "").strip()
+        job_asset_id = str(job.local_asset_id or "").strip()
 
         acc = await session.get(ShopeeAccount, job.account_id)
         now_utc = datetime.now(UTC)
@@ -1088,6 +1120,15 @@ async def outcome_review_publish_job(
             current_user.id,
             target_account_id,
             target_date=target_day,
+        )
+
+    if job_video_id:
+        await prune_superseded_renders_for_completed_job(
+            session,
+            current_user.id,
+            tiktok_video_id=job_video_id,
+            job_local_asset_id=job_asset_id,
+            tunnel=_resolve_tunnel_for_gc(request),
         )
 
     return resp
