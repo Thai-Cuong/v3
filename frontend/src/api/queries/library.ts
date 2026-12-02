@@ -155,7 +155,7 @@ export function useCreateDownloads() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: DOWNLOADS_QUERY_KEYS.root })
       void qc.invalidateQueries({ queryKey: LIBRARY_QUERY_KEYS.root })
-      void qc.invalidateQueries({ queryKey: ['studio'] })
+      void qc.invalidateQueries({ queryKey: ['studio', 'videos'] })
     },
   })
 }
@@ -170,7 +170,7 @@ export function useRetryDownload() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: DOWNLOADS_QUERY_KEYS.root })
       void qc.invalidateQueries({ queryKey: LIBRARY_QUERY_KEYS.root })
-      void qc.invalidateQueries({ queryKey: ['studio'] })
+      void qc.invalidateQueries({ queryKey: ['studio', 'videos'] })
     },
   })
 }
@@ -186,7 +186,7 @@ export function useQuickRunPipeline() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: LIBRARY_QUERY_KEYS.root })
       void qc.invalidateQueries({ queryKey: DOWNLOADS_QUERY_KEYS.root })
-      void qc.invalidateQueries({ queryKey: ['studio'] })
+      void qc.invalidateQueries({ queryKey: ['studio', 'videos'] })
       void qc.invalidateQueries({ queryKey: ['publishing'] })
     },
   })

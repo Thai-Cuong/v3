@@ -23,6 +23,7 @@ export interface StudioVideosParams {
 
 export const STUDIO_QUERY_KEYS = {
   root: ['studio'] as const,
+  videosRoot: ['studio', 'videos'] as const,
   videos: (params: StudioVideosParams) =>
     [
       'studio',
@@ -154,7 +155,7 @@ export function useApplyMixBulk() {
         body,
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.videosRoot })
       void qc.invalidateQueries({ queryKey: ['library'] })
       void qc.invalidateQueries({ queryKey: ['publishing'] })
     },
@@ -170,7 +171,7 @@ export function useTestMixPreset() {
         body,
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.videosRoot })
       void qc.invalidateQueries({ queryKey: ['library'] })
     },
   })

@@ -24,6 +24,7 @@ export interface ChannelsListParams {
 
 export const CHANNELS_QUERY_KEYS = {
   root: ['channels'] as const,
+  listRoot: ['channels', 'list'] as const,
   list: (includeArchived = false, search = '') =>
     ['channels', 'list', includeArchived, search] as const,
   fallbackCookie: ['channels', 'fallback-cookie'] as const,
@@ -99,7 +100,7 @@ export function useCreateChannel() {
         body,
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.listRoot })
       void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
@@ -118,7 +119,7 @@ export function useBulkImportChannels() {
         body,
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.listRoot })
       void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
@@ -133,7 +134,7 @@ export function useUpdateChannel() {
         body,
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.listRoot })
     },
   })
 }
@@ -157,7 +158,7 @@ export function useDeleteChannel() {
       )
     },
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.listRoot })
       void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
@@ -172,7 +173,7 @@ export function useBulkArchiveChannels() {
         body,
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.listRoot })
       void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
@@ -191,7 +192,7 @@ export function useCrawlChannel() {
         body: body ?? {},
       }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: CHANNELS_QUERY_KEYS.listRoot })
       void qc.invalidateQueries({ queryKey: ['library'] })
       void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },

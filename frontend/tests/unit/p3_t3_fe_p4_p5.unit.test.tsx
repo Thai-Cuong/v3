@@ -1,13 +1,17 @@
 import React from 'react'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { resetApiClientState, setAccessToken } from '@/api/client'
 import { createQueryClient } from '@/api/queryClient'
+import { CHANNELS_QUERY_KEYS } from '@/api/queries/channels'
+import { STUDIO_QUERY_KEYS } from '@/api/queries/studio'
 import ChannelsPage from '@/pages/ChannelsPage'
 import LibraryPage from '@/pages/LibraryPage'
 import MatchingPage from '@/pages/MatchingPage'
 import StudioPage from '@/pages/StudioPage'
 import { AuthProvider } from '@/shared/authContext'
+import { REALTIME_INVALIDATE_DEBOUNCE_MS, useRealtime } from '@/shared/realtime'
 import type { AuthUser, QuotaStatus } from '@/shared/types'
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -519,5 +523,186 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
         'http://127.0.0.1:17890/media/mixed_asset_02?token=tok_studio_888'
       )
     })
+  })
+
+  it('Realtime WS: ignores intermediate progress statuses, scopes list/video keys (never fallback-cookie/presets), and guards <1500ms recent refetches', async () => {
+    vi.useFakeTimers()
+    const OriginalWebSocket = globalThis.WebSocket
+    try {
+      resetApiClientState()
+      setAccessToken('jwt-realtime-test')
+
+      let channelsListFetches = 0
+      let fallbackCookieFetches = 0
+      let studioVideosFetches = 0
+      let studioPresetsFetches = 0
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === '/api/v3/auth/ws-ticket') {
+          return jsonResp({ ticket: 'ws_tkt_r2' }, 200)
+        }
+        return jsonResp({}, 200)
+      }) as typeof fetch
+
+      const sockets: FakeWS[] = []
+      class FakeWS {
+        static OPEN = 1
+        static CONNECTING = 0
+        static CLOSING = 2
+        static CLOSED = 3
+        readyState = FakeWS.OPEN
+        url: string
+        onopen: (() => void) | null = null
+        onmessage: ((e: { data: string }) => void) | null = null
+        onclose: (() => void) | null = null
+        constructor(url: string) {
+          this.url = url
+          sockets.push(this)
+        }
+        close() {
+          this.readyState = FakeWS.CLOSED
+        }
+      }
+      globalThis.WebSocket = FakeWS as unknown as typeof WebSocket
+
+      const qc = createQueryClient()
+
+      // Seed active queries (simulating just-completed mutation onSuccess refetch)
+      await qc.fetchQuery({
+        queryKey: CHANNELS_QUERY_KEYS.list(false, ''),
+        queryFn: async () => {
+          channelsListFetches += 1
+          return { items: [] }
+        },
+      })
+      await qc.fetchQuery({
+        queryKey: CHANNELS_QUERY_KEYS.fallbackCookie,
+        queryFn: async () => {
+          fallbackCookieFetches += 1
+          return { has_cookie: false }
+        },
+      })
+      await qc.fetchQuery({
+        queryKey: STUDIO_QUERY_KEYS.videos({ page: 1, page_size: 20 }),
+        queryFn: async () => {
+          studioVideosFetches += 1
+          return { items: [] }
+        },
+      })
+      await qc.fetchQuery({
+        queryKey: STUDIO_QUERY_KEYS.presets,
+        queryFn: async () => {
+          studioPresetsFetches += 1
+          return { items: [] }
+        },
+      })
+
+      function Harness() {
+        useRealtime(true)
+        return <div>realtime-r2-guard</div>
+      }
+
+      render(
+        <QueryClientProvider client={qc}>
+          <Harness />
+        </QueryClientProvider>
+      )
+
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(sockets).toHaveLength(1)
+
+      // 1. Intermediate statuses CRAWLING / DOWNLOADING / RUNNING must NOT trigger any invalidation
+      act(() => {
+        sockets[0]?.onmessage?.({
+          data: JSON.stringify({ type: 'crawl.progress', payload: { status: 'CRAWLING' }, timestamp: '' }),
+        })
+        sockets[0]?.onmessage?.({
+          data: JSON.stringify({ type: 'download.progress', payload: { status: 'DOWNLOADING' }, timestamp: '' }),
+        })
+        sockets[0]?.onmessage?.({
+          data: JSON.stringify({ type: 'mix.progress', payload: { status: 'RUNNING' }, timestamp: '' }),
+        })
+      })
+      await act(async () => {
+        vi.advanceTimersByTime(REALTIME_INVALIDATE_DEBOUNCE_MS + 50)
+      })
+      expect(channelsListFetches).toBe(1)
+      expect(fallbackCookieFetches).toBe(1)
+      expect(studioVideosFetches).toBe(1)
+      expect(studioPresetsFetches).toBe(1)
+
+      // 2. COMPLETED frames right after recent fetch (<1500ms) must NOT trigger duplicate refetch
+      act(() => {
+        sockets[0]?.onmessage?.({
+          data: JSON.stringify({ type: 'crawl.progress', payload: { status: 'COMPLETED' }, timestamp: '' }),
+        })
+        sockets[0]?.onmessage?.({
+          data: JSON.stringify({ type: 'mix.progress', payload: { status: 'COMPLETED' }, timestamp: '' }),
+        })
+      })
+      await act(async () => {
+        vi.advanceTimersByTime(REALTIME_INVALIDATE_DEBOUNCE_MS + 50)
+      })
+      expect(channelsListFetches).toBe(1)
+      expect(fallbackCookieFetches).toBe(1)
+      expect(studioVideosFetches).toBe(1)
+      expect(studioPresetsFetches).toBe(1)
+
+      // Verify fallbackCookie and studio presets queries were NOT invalidated even after >1500ms
+      vi.advanceTimersByTime(2000)
+      act(() => {
+        sockets[0]?.onmessage?.({
+          data: JSON.stringify({ type: 'crawl.progress', payload: { status: 'COMPLETED' }, timestamp: '' }),
+        })
+        sockets[0]?.onmessage?.({
+          data: JSON.stringify({ type: 'mix.progress', payload: { status: 'COMPLETED' }, timestamp: '' }),
+        })
+      })
+      await act(async () => {
+        vi.advanceTimersByTime(REALTIME_INVALIDATE_DEBOUNCE_MS + 50)
+      })
+      expect(qc.getQueryState(CHANNELS_QUERY_KEYS.fallbackCookie)?.isInvalidated).toBe(false)
+      expect(qc.getQueryState(STUDIO_QUERY_KEYS.presets)?.isInvalidated).toBe(false)
+      expect(qc.getQueryState(CHANNELS_QUERY_KEYS.list(false, ''))?.isInvalidated).toBe(true)
+      expect(qc.getQueryState(STUDIO_QUERY_KEYS.videos({ page: 1, page_size: 20 }))?.isInvalidated).toBe(true)
+    } finally {
+      globalThis.WebSocket = OriginalWebSocket
+      vi.useRealTimers()
+    }
+  })
+
+  it('AuthProvider under <React.StrictMode>: coalesces rapid remount 401 refresh into exactly 1 POST /api/v3/auth/refresh', async () => {
+    resetApiClientState()
+    let refreshCalls = 0
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/v3/auth/refresh') {
+        refreshCalls += 1
+        return jsonResp({ error: { code: 'UNAUTHORIZED', message: 'No session' } }, 401)
+      }
+      return jsonResp({}, 200)
+    }) as typeof fetch
+
+    const qc = createQueryClient()
+    render(
+      <React.StrictMode>
+        <QueryClientProvider client={qc}>
+          <AuthProvider>
+            <div>strict-mode-child</div>
+          </AuthProvider>
+        </QueryClientProvider>
+      </React.StrictMode>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('strict-mode-child')).toBeInTheDocument()
+    })
+    // Allow any StrictMode second-mount effect microtasks to settle
+    await new Promise((r) => setTimeout(r, 50))
+    expect(refreshCalls).toBe(1)
   })
 })

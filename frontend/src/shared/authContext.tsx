@@ -1,6 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { apiRequest, getAccessToken, refreshSession, setAccessToken, setOnSessionExpired } from '@/api/client'
+import {
+  apiRequest,
+  bootstrapRefreshSession,
+  clearBootstrapRefreshCooldown,
+  getAccessToken,
+  setAccessToken,
+  setOnSessionExpired,
+} from '@/api/client'
 import { AUTH_ME_QUERY_KEY, useMeQuery, type MeResponse } from '@/api/queries/auth'
 import { useDesktopDevices } from '@/api/queries/desktop'
 import {
@@ -148,7 +155,7 @@ export function AuthProvider({
     const bootstrap = async () => {
       try {
         const existing = getAccessToken()
-        const token = existing || (await refreshSession())
+        const token = existing || (await bootstrapRefreshSession())
         if (!active) return
         if (token) {
           setMeEnabled(true)
@@ -170,6 +177,7 @@ export function AuthProvider({
 
   const setSession = useCallback(
     (nextUser: AuthUser | null, nextQuota?: QuotaStatus | null, token?: string) => {
+      clearBootstrapRefreshCooldown()
       if (token !== undefined) {
         setAccessToken(token)
       }
@@ -199,6 +207,7 @@ export function AuthProvider({
       // Clear local session even if server logout fails
     } finally {
       setAccessToken('')
+      clearBootstrapRefreshCooldown()
       setManualUser(null)
       setManualQuota(null)
       setMeEnabled(false)
