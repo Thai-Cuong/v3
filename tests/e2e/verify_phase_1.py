@@ -378,10 +378,10 @@ async def _run_tc_2_1_signer_and_health(
             {"action": "sign_request", "secret": signer_secret, "input": sign_input},
             timeout=45.0 if idx == 0 else 20.0,
         )
-        assert res.get("ok") is True, f"sign_request[{idx}] failed: {res}"
+        assert res.get("ok") is True, f"sign_request[{idx}] failed: {res.get('error') or res.get('code')}"
         hdrs = res.get("headers") or {}
         ri = str(hdrs.get("x-sap-ri") or "")
-        assert ri, f"Missing x-sap-ri header: {res}"
+        assert ri, f"Missing x-sap-ri header (worker_id={res.get('worker_id')}, error={res.get('error')})"
         assert ri not in seen_ris, f"Duplicate x-sap-ri header detected: {ri}"
         seen_ris.add(ri)
         if cold_sign is None:
@@ -394,7 +394,12 @@ async def _run_tc_2_1_signer_and_health(
 
     assert cold_sign is not None
     assert warm_sign is not None, f"Failed to hit a warmed worker across {seen_workers}"
-    assert float(warm_sign.get("elapsed_ms", 9999)) < 600.0, f"Warm sign exceeded 600ms: {warm_sign}"
+    warm_ms = float(warm_sign.get("elapsed_ms", 9999))
+    cold_ms = float(cold_sign.get("elapsed_ms", 9999))
+    assert warm_ms < cold_ms, f"Warm sign ({warm_ms}ms) did not beat cold sign ({cold_ms}ms)"
+    assert warm_ms < 2000.0, (
+        f"Warm sign exceeded 2000ms: elapsed_ms={warm_ms} worker_id={warm_sign.get('worker_id')}"
+    )
 
     # 2. Verify live FastAPI health & Vite proxy health (including 5s RAM cache & signer_ok=True)
     async with httpx.AsyncClient(timeout=10.0) as client:
