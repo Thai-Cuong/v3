@@ -8,21 +8,40 @@ export interface RealtimeEvent<TPayload = Record<string, unknown>> {
   timestamp: string
 }
 
-const EVENT_TO_QUERY_DOMAIN: Record<string, string[]> = {
-  'desktop.status': ['desktop'],
-  'library.synced': ['library', 'studio', 'dashboard'],
-  'crawl.progress': ['channels', 'library', 'dashboard'],
-  'download.progress': ['downloads', 'library', 'studio'],
-  'matching.updated': ['matching', 'dashboard'],
-  'mix.progress': ['studio', 'publishing'],
-  'pipeline.progress': ['library', 'studio', 'publishing'],
-  'publish.progress': ['publishing', 'accounts', 'dashboard'],
-  'account.updated': ['accounts', 'dashboard'],
-  'quota.updated': ['auth', 'dashboard'],
-  'event.logged': ['events'],
+const EVENT_TO_QUERY_KEYS: Record<string, readonly (readonly string[])[]> = {
+  'desktop.status': [['desktop']],
+  'library.synced': [['library'], ['studio', 'videos'], ['dashboard']],
+  'crawl.progress': [['channels', 'list'], ['library'], ['dashboard']],
+  'download.progress': [['downloads'], ['library'], ['studio', 'videos']],
+  'matching.updated': [['matching'], ['dashboard']],
+  'mix.progress': [['studio', 'videos'], ['publishing']],
+  'pipeline.progress': [['library'], ['studio', 'videos'], ['publishing']],
+  'publish.progress': [['publishing'], ['accounts'], ['dashboard']],
+  'account.updated': [['accounts'], ['dashboard']],
+  'quota.updated': [['auth'], ['dashboard']],
+  'event.logged': [['events']],
 }
 
+const PROGRESS_EVENTS_WITH_INTERMEDIATE_STATES = new Set([
+  'crawl.progress',
+  'download.progress',
+  'mix.progress',
+  'pipeline.progress',
+])
+
+const INTERMEDIATE_PROGRESS_STATUSES = new Set([
+  'CRAWLING',
+  'DOWNLOADING',
+  'RUNNING',
+  'QUEUED',
+  'STARTING',
+  'MIXING',
+])
+
+const IMMEDIATE_REALTIME_PREFIXES = new Set(['desktop'])
+
 export const REALTIME_INVALIDATE_DEBOUNCE_MS = 250
+export const REALTIME_RECENT_FETCH_GUARD_MS = 1500
 
 /**
  * Single WebSocket connection per logged-in tab (`/ws/web?ticket=...`) using short-lived
@@ -41,23 +60,46 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
     let ws: WebSocket | null = null
     let timer: number | undefined
     let backoffMs = 2000
-    const pendingDomains = new Set<string>()
+    const pendingKeys = new Map<string, readonly string[]>()
     let invalidateTimer: number | undefined
 
     const flushInvalidations = () => {
       invalidateTimer = undefined
-      if (stopped || pendingDomains.size === 0) return
-      const domains = Array.from(pendingDomains)
-      pendingDomains.clear()
-      for (const domain of domains) {
-        void queryClient.invalidateQueries({ queryKey: [domain] })
+      if (stopped || pendingKeys.size === 0) return
+      const keys = Array.from(pendingKeys.values())
+      pendingKeys.clear()
+      const now = Date.now()
+      for (const queryKey of keys) {
+        const useRecentGuard = !IMMEDIATE_REALTIME_PREFIXES.has(queryKey[0] ?? '')
+        void queryClient.invalidateQueries({
+          queryKey,
+          predicate: (q) => {
+            if (q.state.fetchStatus === 'fetching') return false
+            if (
+              useRecentGuard &&
+              q.state.dataUpdatedAt > 0 &&
+              now - q.state.dataUpdatedAt <= REALTIME_RECENT_FETCH_GUARD_MS
+            ) {
+              return false
+            }
+            return true
+          },
+        })
       }
     }
 
-    const scheduleInvalidation = (eventType: string) => {
-      const domains = EVENT_TO_QUERY_DOMAIN[eventType]
-      if (!domains || domains.length === 0) return
-      for (const d of domains) pendingDomains.add(d)
+    const scheduleInvalidation = (eventType: string, payload?: Record<string, unknown>) => {
+      if (PROGRESS_EVENTS_WITH_INTERMEDIATE_STATES.has(eventType)) {
+        const rawStatus = typeof payload?.status === 'string' ? payload.status.toUpperCase() : ''
+        if (INTERMEDIATE_PROGRESS_STATUSES.has(rawStatus)) {
+          return
+        }
+      }
+      const queryKeys = EVENT_TO_QUERY_KEYS[eventType]
+      if (!queryKeys || queryKeys.length === 0) return
+      for (const qk of queryKeys) {
+        pendingKeys.set(qk.join('\0'), qk)
+      }
       if (invalidateTimer !== undefined) {
         window.clearTimeout(invalidateTimer)
       }
@@ -119,7 +161,7 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
         sock.onmessage = (e) => {
           try {
             const parsed = JSON.parse(String(e.data)) as RealtimeEvent
-            scheduleInvalidation(parsed.type)
+            scheduleInvalidation(parsed.type, parsed.payload)
             cbRef.current?.(parsed)
           } catch {
             // ignore malformed frames
@@ -167,7 +209,7 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
         window.clearTimeout(invalidateTimer)
         invalidateTimer = undefined
       }
-      pendingDomains.clear()
+      pendingKeys.clear()
       const sock = ws
       ws = null
       sock?.close()

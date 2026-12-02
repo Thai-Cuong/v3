@@ -37,9 +37,15 @@ export interface ApiRequestOptions extends Omit<RequestInit, 'body'> {
 let accessToken = ''
 let onSessionExpiredCallback: (() => void) | null = null
 let refreshInFlight: Promise<string | null> | null = null
+let lastBootstrapRefreshFailAt = 0
+
+export const BOOTSTRAP_REFRESH_COOLDOWN_MS = 1500
 
 export function setAccessToken(token: string): void {
   accessToken = token || ''
+  if (accessToken) {
+    lastBootstrapRefreshFailAt = 0
+  }
 }
 
 export function getAccessToken(): string {
@@ -50,10 +56,15 @@ export function setOnSessionExpired(cb: (() => void) | null): void {
   onSessionExpiredCallback = cb
 }
 
+export function clearBootstrapRefreshCooldown(): void {
+  lastBootstrapRefreshFailAt = 0
+}
+
 export function resetApiClientState(): void {
   accessToken = ''
   onSessionExpiredCallback = null
   refreshInFlight = null
+  lastBootstrapRefreshFailAt = 0
 }
 
 function buildUrl(path: string): string {
@@ -141,6 +152,28 @@ export async function refreshSession(): Promise<string | null> {
   })()
 
   return refreshInFlight
+}
+
+/**
+ * StrictMode-safe cold bootstrap refresh: coalesces rapid remounts after an initial 401
+ * within `BOOTSTRAP_REFRESH_COOLDOWN_MS` (1500ms) so cold unauthenticated page loads emit
+ * at most 1 POST /api/v3/auth/refresh.
+ */
+export async function bootstrapRefreshSession(
+  cooldownMs = BOOTSTRAP_REFRESH_COOLDOWN_MS
+): Promise<string | null> {
+  if (accessToken) return accessToken
+  if (refreshInFlight) return refreshInFlight
+  if (lastBootstrapRefreshFailAt > 0 && Date.now() - lastBootstrapRefreshFailAt < cooldownMs) {
+    return null
+  }
+  const token = await refreshSession()
+  if (!token) {
+    lastBootstrapRefreshFailAt = Date.now()
+  } else {
+    lastBootstrapRefreshFailAt = 0
+  }
+  return token
 }
 
 export async function apiRequest<T = unknown>(
