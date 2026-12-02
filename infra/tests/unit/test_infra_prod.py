@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import ast
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 V3_ROOT = Path(__file__).resolve().parents[3]
@@ -284,10 +287,26 @@ def test_start_v3_local_bat_strict_crlf_and_security() -> None:
     assert b"\r\n" in raw, "START_V3_LOCAL.bat must contain CRLF line endings"
     assert b"\n" not in raw.replace(b"\r\n", b""), "START_V3_LOCAL.bat must have ZERO bare LF"
 
+    # Also verify Git index/HEAD blob preserves CRLF (guards against core.autocrlf=input stripping CR)
+    proc = subprocess.run(
+        ["git", "cat-file", "-p", "HEAD:START_V3_LOCAL.bat"],
+        cwd=str(V3_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if proc.returncode == 0:
+        blob = proc.stdout
+        assert b"\r\n" in blob, "Git HEAD blob for START_V3_LOCAL.bat must preserve CRLF"
+        assert b"\n" not in blob.replace(b"\r\n", b""), (
+            "Git HEAD blob for START_V3_LOCAL.bat must have ZERO bare LF"
+        )
+
     text = raw.decode("utf-8")
     forbidden_bypass = "DEV_AUTH_" + "BYPASS"
     assert forbidden_bypass not in text
     assert "chcp 65001" in text
+    assert 'for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%V3_ROOT%\\.env")' in text
     assert "setup_local_env.py" in text
     assert "alembic upgrade head" in text
     assert 'set "MIGRATION_DATABASE_URL="' in text
@@ -296,6 +315,30 @@ def test_start_v3_local_bat_strict_crlf_and_security() -> None:
     assert "pool_server.py" in text
     assert "--port 5176" in text
     assert "ShopeeVideo.exe" in text
+
+
+def test_cors_origins_parses_cleanly_in_pydantic_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    backend_dir = str(V3_ROOT / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    from app.core.config import Settings
+
+    # 1. Verify .env.example loads into Settings() with 0 SettingsError
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    env_settings = Settings(_env_file=str(ENV_EXAMPLE_PATH))
+    assert env_settings.cors_origins == ["http://127.0.0.1:5176", "http://localhost:5176"]
+
+    # 2. Verify docker-compose.yml api default CORS_ORIGINS loads into Settings() with 0 SettingsError
+    compose = _load_compose()
+    api_env = _env_to_map(compose["services"]["api"].get("environment"))
+    raw_compose_cors = api_env.get("CORS_ORIGINS") or ""
+    match = re.match(r"^\$\{CORS_ORIGINS:-(.+)\}$", raw_compose_cors)
+    assert match is not None, f"Unexpected compose CORS_ORIGINS expression: {raw_compose_cors!r}"
+    default_cors = match.group(1)
+
+    monkeypatch.setenv("CORS_ORIGINS", default_cors)
+    prod_settings = Settings(_env_file=None)
+    assert prod_settings.cors_origins == ["https://localhost"]
 
 
 def test_env_example_covers_config_py_and_has_no_real_secrets() -> None:

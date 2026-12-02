@@ -23,9 +23,8 @@ if not exist "%VENV_PY%" (
 rem --- Nap bien moi truong tu .env neu ton tai (khong bao gio in secret) ---
 if exist "%V3_ROOT%\.env" (
     echo [1/5] Dang nap cau hinh tu .env...
-    for /f "usebackq tokens=* delims=" %%L in ("%V3_ROOT%\.env") do (
-        set "LINE=%%L"
-        call :ParseEnvLine
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%V3_ROOT%\.env") do (
+        if not "%%A"=="" if not defined %%A set "%%A=%%B"
     )
 ) else (
     echo [1/5] Khong thay .env, su dung cau hinh local dev mac dinh (setup_local_env.py).
@@ -120,14 +119,4 @@ echo   - Signer Pool TCP  : 127.0.0.1:9091
 echo ========================================================================
 echo.
 pause
-exit /b 0
-
-:ParseEnvLine
-if not defined LINE exit /b 0
-if "%LINE:~0,1%"=="#" exit /b 0
-for /f "tokens=1,* delims==" %%A in ("%LINE%") do (
-    if not "%%~A"=="" (
-        if not defined %%~A set "%%~A=%%~B"
-    )
-)
 exit /b 0
