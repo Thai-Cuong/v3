@@ -291,8 +291,7 @@ def test_start_v3_local_bat_strict_crlf_and_security() -> None:
     proc = subprocess.run(
         ["git", "cat-file", "-p", "HEAD:START_V3_LOCAL.bat"],
         cwd=str(V3_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
         check=False,
     )
     if proc.returncode == 0:
