@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CheckCircle2,
   Clapperboard,
@@ -184,15 +184,20 @@ export default function LibraryPage() {
     }
   }, [items, drawerVideo])
 
-  // Honor deep link `/tiktok/videos/:videoId`
+  const consumedDeepLinkRef = useRef<string>('')
+
+  // Honor deep link `/tiktok/videos/:videoId` at most once so closing the SideSheet never re-opens it
   useEffect(() => {
-    if (!deepLinkedVideoId || drawerVideo || items.length === 0) return
+    if (!deepLinkedVideoId || consumedDeepLinkRef.current === deepLinkedVideoId || items.length === 0) {
+      return
+    }
     const found = items.find((v) => v.video_id === deepLinkedVideoId || v.id === deepLinkedVideoId)
     if (found) {
+      consumedDeepLinkRef.current = deepLinkedVideoId
       setDrawerVideo(found)
       setDrawerVideoFailed(false)
     }
-  }, [deepLinkedVideoId, drawerVideo, items])
+  }, [deepLinkedVideoId, items])
 
   const hasActiveFilters =
     channelFilter !== '' || dlFilter !== 'all' || mapFilter !== 'all' || search.trim() !== ''

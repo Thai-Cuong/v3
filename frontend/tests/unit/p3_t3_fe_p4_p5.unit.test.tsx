@@ -253,7 +253,7 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
       )
     })
 
-    // Click DOWNLOADED video row -> opens SideSheet with :17890 local video element
+    // Click DOWNLOADED video row -> opens SideSheet with :17890 local video element, and closing stays closed
     fireEvent.click(screen.getByText('Nồi chiên không dầu 6L'))
     await waitFor(() => {
       const dialog = screen.getByRole('dialog')
@@ -262,6 +262,10 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
       expect(videoEl?.getAttribute('src')).toBe(
         'http://127.0.0.1:17890/media/asset_local_444?token=tok_local_999'
       )
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Đóng hộp thoại' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
     })
   })
 
