@@ -393,11 +393,16 @@ class TunnelHub:
                             bool(vid.latest_render_asset_id) and vid.latest_render_asset_id in remaining_anywhere
                         )
 
+                        if source_missing and not source_still_exists:
+                            vid.asset_id = ""
+
                         if render_missing and not render_still_exists:
                             vid.latest_render_asset_id = ""
                             vid.latest_render_id = None
 
                         if not source_still_exists and not render_still_exists:
+                            if vid.asset_id:
+                                vid.asset_id = ""
                             if vid.local_status != "REMOTE":
                                 vid.local_status = "REMOTE"
                                 vid.mix_status = "NOT_DOWNLOADED"
@@ -408,6 +413,7 @@ class TunnelHub:
                             vid.mix_status = "UNMIXED"
                             vid.updated_at = now
                         elif source_missing and not source_still_exists and render_still_exists:
+                            vid.asset_id = ""
                             vid.updated_at = now
 
         summary = {

@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import Response
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session, with_tenant_tx
@@ -97,6 +97,40 @@ RESCHEDULABLE_STATUSES: frozenset[str] = frozenset(
     {"QUEUED", "SCHEDULED", "READY", "RETRY_WAIT", "FAILED"}
 )
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+MAX_SHEET_UPLOAD_BYTES = 10 * 1024 * 1024
+SHEET_READ_CHUNK_BYTES = 64 * 1024
+
+
+async def _acquire_publish_quota_lock(session: AsyncSession, account_id: uuid.UUID, target_day: date) -> None:
+    """Serialize concurrent publish quota checks/inserts for the same `(account_id, target_day)`."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+        {"lock_key": f"pub_quota:{account_id}:{target_day.isoformat()}"},
+    )
+
+
+async def _read_bounded_upload_bytes(file_item: Any, *, max_bytes: int = MAX_SHEET_UPLOAD_BYTES) -> bytes:
+    """Read an uploaded Sheet file in bounded chunks, raising HTTP 413 if `max_bytes` is exceeded."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file_item.read(SHEET_READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        total += len(chunk)
+        if total > max_bytes:
+            raise AppError(
+                status_code=413,
+                code="PAYLOAD_TOO_LARGE",
+                message=f"Tệp Sheet vượt quá giới hạn tối đa {max_bytes // (1024 * 1024)} MB.",
+                details={"max_bytes": max_bytes},
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @asynccontextmanager
@@ -680,7 +714,8 @@ async def create_publish_job(
         if sched_at.tzinfo is None:
             sched_at = sched_at.replace(tzinfo=VN_TZ)
 
-        # Future-day `target_date` D quota check (anti-delete-bypass)
+        # Future-day `target_date` D quota check (anti-delete-bypass, serialized per account/day)
+        await _acquire_publish_quota_lock(session, account.id, vn_date_of(sched_at))
         _, _, target_day = await quota_guard.check_publish_quota_for_date(
             session,
             current_user,
@@ -798,6 +833,7 @@ async def reschedule_publish_job(
                 )
 
         # Check target_date quota EXCLUDING this job itself to prevent self double-counting!
+        await _acquire_publish_quota_lock(session, account.id, new_target_day)
         published_count = int(
             (
                 await session.execute(
@@ -1241,6 +1277,7 @@ async def _schedule_single_campaign_tx(
     setting_daily_quota = _extract_setting_int(settings_map, "publish.default_daily_quota")
     eff_limit = _compute_effective_account_limit(effective_plan, account.daily_quota, setting_daily_quota)
 
+    await _acquire_publish_quota_lock(session, account.id, target_day)
     published_count = int(
         (
             await session.execute(
@@ -1564,7 +1601,7 @@ async def _parse_incoming_sheet_request(
             google_sheet_url = raw_url.strip()
         file_item = form.get("file")
         if file_item is not None and hasattr(file_item, "read"):
-            uploaded_bytes = await file_item.read()
+            uploaded_bytes = await _read_bounded_upload_bytes(file_item)
             uploaded_filename = str(getattr(file_item, "filename", "") or "upload.xlsx")
     elif "application/json" in content_type:
         try:
@@ -1824,6 +1861,7 @@ async def import_sheet_jobs(
 
             sched_dt = row.scheduled_at or datetime.now(UTC)
             try:
+                await _acquire_publish_quota_lock(session, acc.id, vn_date_of(sched_dt))
                 _, _, target_day = await quota_guard.check_publish_quota_for_date(
                     session,
                     current_user,

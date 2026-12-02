@@ -83,7 +83,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 
 def _normalize_price_vnd(raw_price: Any) -> int:
     val = _safe_int(raw_price, 0)
-    if val >= 100_000:
+    if val >= 100_000_000:
         return val // 100_000
     return max(0, val)
 
@@ -676,7 +676,7 @@ class MatcherEngine:
                 account_id=account.id,
                 device_profile_name=account.device_profile_name,
                 device_info=dev,
-                header_group=HeaderGroup.UNSIGNED_MOBILE,
+                header_group=HeaderGroup.SIGNED_MOBILE,
                 body_json={
                     "uid": uid_int,
                     "shop_item_ids": shop_item_ids,
@@ -745,6 +745,92 @@ class MatcherEngine:
 
         return updated_items
 
+    async def _upsert_candidates_and_matches(
+        self,
+        session: AsyncSession,
+        user: User,
+        candidates: list[MatchCandidate],
+        *,
+        tiktok_product: TiktokProduct | None = None,
+        image_index: int = 0,
+        crop_box: dict[str, Any] | None = None,
+    ) -> None:
+        if not candidates:
+            return
+        now = datetime.now(UTC)
+        async with with_tenant_tx(session, user.id):
+            for cand in candidates:
+                sp_stmt = (
+                    pg_insert(ShopeeProduct)
+                    .values(
+                        user_id=user.id,
+                        external_id=cand.external_id,
+                        item_id=cand.item_id,
+                        shop_id=cand.shop_id,
+                        shop_name=cand.shop_name,
+                        is_mall=cand.is_mall,
+                        title=cand.title,
+                        price_vnd=cand.price_vnd,
+                        sold_count=cand.sold_count,
+                        rating_star=Decimal(str(cand.rating_star)),
+                        comm_rate=Decimal(str(cand.comm_rate)),
+                        offer_link=cand.offer_link,
+                        image_url=cand.image_url,
+                        updated_at=now,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["user_id", "external_id"],
+                        set_={
+                            "title": cand.title,
+                            "price_vnd": cand.price_vnd,
+                            "sold_count": cand.sold_count,
+                            "rating_star": Decimal(str(cand.rating_star)),
+                            "comm_rate": Decimal(str(cand.comm_rate)),
+                            "offer_link": cand.offer_link,
+                            "image_url": cand.image_url,
+                            "updated_at": now,
+                        },
+                    )
+                    .returning(ShopeeProduct.id)
+                )
+                sp_id = (await session.execute(sp_stmt)).scalar_one()
+
+                if tiktok_product is not None:
+                    existing_match = (
+                        await session.execute(
+                            select(ProductMatch).where(
+                                ProductMatch.user_id == user.id,
+                                ProductMatch.tiktok_product_id == tiktok_product.id,
+                                ProductMatch.shopee_product_id == sp_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if existing_match is None:
+                        session.add(
+                            ProductMatch(
+                                user_id=user.id,
+                                tiktok_product_id=tiktok_product.id,
+                                shopee_product_id=sp_id,
+                                confidence=Decimal(str(cand.confidence)),
+                                image_score=Decimal(str(cand.image_score)),
+                                text_score=Decimal(str(cand.text_score)),
+                                status="REVIEW",
+                                source=cand.source,
+                                image_index=image_index,
+                                crop_box_json=crop_box,
+                            )
+                        )
+                    elif existing_match.status != "CONFIRMED":
+                        existing_match.confidence = Decimal(str(cand.confidence))
+                        existing_match.image_score = Decimal(str(cand.image_score))
+                        existing_match.text_score = Decimal(str(cand.text_score))
+                        existing_match.source = cand.source
+                        existing_match.image_index = image_index
+                        existing_match.crop_box_json = crop_box
+                        existing_match.updated_at = now
+            await session.flush()
+        await session.commit()
+
     async def search_and_rank(
         self,
         session: AsyncSession,
@@ -773,7 +859,7 @@ class MatcherEngine:
             limit=limit,
         )
 
-        # 1. Check redis-cache FIRST -> 0 quota on cache HIT (TC-5.1)
+        # 1. Check redis-cache FIRST -> 0 quota & 0 remote image fetches on cache HIT (TC-5.1)
         rc = get_redis_cache()
         cached_raw = await rc.get(cache_key)
         if isinstance(cached_raw, str) and cached_raw:
@@ -781,6 +867,14 @@ class MatcherEngine:
                 cached_list = json.loads(cached_raw)
                 if isinstance(cached_list, list):
                     candidates = [MatchCandidate(**item) for item in cached_list if isinstance(item, dict)]
+                    await self._upsert_candidates_and_matches(
+                        session,
+                        user,
+                        candidates,
+                        tiktok_product=tiktok_product,
+                        image_index=image_index,
+                        crop_box=crop_box,
+                    )
                     return SearchExecutionResult(
                         candidates=candidates,
                         cached=True,
@@ -790,7 +884,15 @@ class MatcherEngine:
             except Exception:
                 pass
 
-        # 2. Cache MISS -> run Pillow crop (if image bytes provided) & Group 4 SEARCH_H2 calls
+        # 2. Cache MISS -> fetch remote image_url only when needed, then run Pillow crop & Group 4 SEARCH_H2 calls
+        if mode in ("hybrid", "image") and image_bytes is None and image_url.strip():
+            image_bytes = await self.fetch_image_from_url(
+                user,
+                account,
+                image_url.strip(),
+                target_machine_id=target_machine_id,
+            )
+
         cropped_size: tuple[int, int] | None = None
         requests_made = 0
         merged: dict[str, MatchCandidate] = {}
@@ -860,80 +962,14 @@ class MatcherEngine:
         ranked = sorted(merged.values(), key=lambda x: (x.confidence, x.comm_rate, x.sold_count), reverse=True)[:limit]
 
         # 3. Upsert ShopeeProduct & ProductMatch (REVIEW) in PG if tiktok_product is linked
-        if ranked:
-            now = datetime.now(UTC)
-            async with with_tenant_tx(session, user.id):
-                for cand in ranked:
-                    sp_stmt = (
-                        pg_insert(ShopeeProduct)
-                        .values(
-                            user_id=user.id,
-                            external_id=cand.external_id,
-                            item_id=cand.item_id,
-                            shop_id=cand.shop_id,
-                            shop_name=cand.shop_name,
-                            is_mall=cand.is_mall,
-                            title=cand.title,
-                            price_vnd=cand.price_vnd,
-                            sold_count=cand.sold_count,
-                            rating_star=Decimal(str(cand.rating_star)),
-                            comm_rate=Decimal(str(cand.comm_rate)),
-                            offer_link=cand.offer_link,
-                            image_url=cand.image_url,
-                            updated_at=now,
-                        )
-                        .on_conflict_do_update(
-                            index_elements=["user_id", "external_id"],
-                            set_={
-                                "title": cand.title,
-                                "price_vnd": cand.price_vnd,
-                                "sold_count": cand.sold_count,
-                                "rating_star": Decimal(str(cand.rating_star)),
-                                "comm_rate": Decimal(str(cand.comm_rate)),
-                                "offer_link": cand.offer_link,
-                                "image_url": cand.image_url,
-                                "updated_at": now,
-                            },
-                        )
-                        .returning(ShopeeProduct.id)
-                    )
-                    sp_id = (await session.execute(sp_stmt)).scalar_one()
-
-                    if tiktok_product is not None:
-                        existing_match = (
-                            await session.execute(
-                                select(ProductMatch).where(
-                                    ProductMatch.user_id == user.id,
-                                    ProductMatch.tiktok_product_id == tiktok_product.id,
-                                    ProductMatch.shopee_product_id == sp_id,
-                                )
-                            )
-                        ).scalar_one_or_none()
-                        if existing_match is None:
-                            session.add(
-                                ProductMatch(
-                                    user_id=user.id,
-                                    tiktok_product_id=tiktok_product.id,
-                                    shopee_product_id=sp_id,
-                                    confidence=Decimal(str(cand.confidence)),
-                                    image_score=Decimal(str(cand.image_score)),
-                                    text_score=Decimal(str(cand.text_score)),
-                                    status="REVIEW",
-                                    source=cand.source,
-                                    image_index=image_index,
-                                    crop_box_json=crop_box,
-                                )
-                            )
-                        elif existing_match.status != "CONFIRMED":
-                            existing_match.confidence = Decimal(str(cand.confidence))
-                            existing_match.image_score = Decimal(str(cand.image_score))
-                            existing_match.text_score = Decimal(str(cand.text_score))
-                            existing_match.source = cand.source
-                            existing_match.image_index = image_index
-                            existing_match.crop_box_json = crop_box
-                            existing_match.updated_at = now
-                await session.flush()
-            await session.commit()
+        await self._upsert_candidates_and_matches(
+            session,
+            user,
+            ranked,
+            tiktok_product=tiktok_product,
+            image_index=image_index,
+            crop_box=crop_box,
+        )
 
         # 4. Store in redis-cache (TTL 20 min = 1200s)
         await rc.set(cache_key, json.dumps([c.to_dict() for c in ranked], ensure_ascii=False), ex=MATCH_CACHE_TTL_SEC)

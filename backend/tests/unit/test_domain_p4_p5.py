@@ -787,7 +787,7 @@ async def test_tc_5_1_matching_table_lightweight_h2_search_and_redis_cache_zero_
     assert usage.shopee_requests_used == 1  # still 1, NOT 2!
     assert usage.shopee_signs_used == 1
 
-    # 4. Refresh commissions via Group 2 UNSIGNED_MOBILE (NEVER attaches af-ac-enc-dat)
+    # 4. Refresh commissions via Group 1 SIGNED_MOBILE (AUD-010: attaches Qiling af-ac-enc-dat)
     comm_res = await client.post(
         "/api/v3/matching/refresh-commissions",
         headers=headers,
@@ -805,7 +805,7 @@ async def test_tc_5_1_matching_table_lightweight_h2_search_and_redis_cache_zero_
     ]
     assert len(comm_dispatches) == 1
     sent_header_names = {pair[0].lower() for pair in comm_dispatches[0]["payload"]["headers"]}
-    assert "af-ac-enc-dat" not in sent_header_names
+    assert "af-ac-enc-dat" in sent_header_names
 
 
 @pytest.mark.asyncio

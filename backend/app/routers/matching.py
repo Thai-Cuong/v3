@@ -17,7 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.core.database import get_db_session, with_tenant_tx
+from app.core.database import get_db_session, get_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.core.redis_client import get_redis_cache
 from app.models.auth import User
@@ -367,15 +367,7 @@ async def search_matching_products(
                 code=ErrorCode.VALIDATION_ERROR,
                 message="Chuỗi image_b64 không hợp lệ.",
             ) from exc
-    elif eff_mode in ("hybrid", "image") and image_url:
-        image_bytes = await matcher.fetch_image_from_url(
-            user,
-            account,
-            image_url,
-            target_machine_id=body.target_machine_id,
-        )
-
-    if not keyword and not image_bytes:
+    if not keyword and not image_bytes and not (eff_mode in ("hybrid", "image") and image_url):
         raise AppError(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
@@ -474,8 +466,10 @@ async def bulk_auto_match(
 
     for tp in targets:
         try:
-            kw = tp.title or tp.anchor_keyword
-            if not kw:
+            kw = (tp.title or tp.anchor_keyword or "").strip()
+            imgs = tp.images_json or []
+            tp_image_url = (str(imgs[0]).strip() if imgs else "") or (tp.cover_url or "").strip()
+            if not kw and not (body.mode in ("hybrid", "image") and tp_image_url):
                 processed += 1
                 continue
             res = await matcher.search_and_rank(
@@ -484,6 +478,7 @@ async def bulk_auto_match(
                 account,
                 mode=body.mode,
                 keyword=kw,
+                image_url=tp_image_url if body.mode in ("hybrid", "image") else "",
                 limit=5,
                 tiktok_product=tp,
                 target_machine_id=body.target_machine_id,
@@ -491,6 +486,7 @@ async def bulk_auto_match(
             async with with_tenant_tx(session, user.id):
                 db_tp = await session.get(TiktokProduct, tp.id)
                 top = res.candidates[0] if res.candidates else None
+                did_confirm_or_matched = False
                 if top is not None and top.confidence >= threshold:
                     confirmed_now = int(
                         (
@@ -539,8 +535,15 @@ async def bulk_auto_match(
                                     )
                                 )
                                 auto_confirmed += 1
+                                did_confirm_or_matched = True
+                            elif pm is not None and pm.status == "CONFIRMED":
+                                did_confirm_or_matched = True
                     if db_tp is not None:
-                        db_tp.auto_match_status = "MATCHED"
+                        if did_confirm_or_matched:
+                            db_tp.auto_match_status = "MATCHED"
+                        else:
+                            review_needed += 1
+                            db_tp.auto_match_status = "REVIEW"
                 else:
                     review_needed += 1
                     if db_tp is not None:
@@ -634,18 +637,20 @@ async def confirm_match(
         )
 
         if pm.status != "CONFIRMED" and confirmed_count >= MAX_CONFIRMED_MATCHES:
-            session.add(
-                MatchAudit(
-                    user_id=user.id,
-                    tiktok_product_id=pm.tiktok_product_id,
-                    shopee_product_id=pm.shopee_product_id,
-                    action="CONFIRM_BLOCKED_MAX_5",
-                    old_status=pm.status,
-                    new_status=pm.status,
-                    meta_json={"max_matches": MAX_CONFIRMED_MATCHES, "current_confirmed": confirmed_count},
+            # Persist audit in an independent short session so raising 409 never rolls back MatchAudit!
+            audit_factory = get_session_factory()
+            async with audit_factory() as audit_session, with_tenant_tx(audit_session, user.id):
+                audit_session.add(
+                    MatchAudit(
+                        user_id=user.id,
+                        tiktok_product_id=pm.tiktok_product_id,
+                        shopee_product_id=pm.shopee_product_id,
+                        action="CONFIRM_BLOCKED_MAX_5",
+                        old_status=pm.status,
+                        new_status=pm.status,
+                        meta_json={"max_matches": MAX_CONFIRMED_MATCHES, "current_confirmed": confirmed_count},
+                    )
                 )
-            )
-            await session.flush()
             raise AppError(
                 status_code=409,
                 code=MATCH_LIMIT_ERROR_CODE,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -230,6 +231,20 @@ class OutcomeReviewRequest(BaseModel):
     published_post_id: str = Field(default="", max_length=128)
     published_post_url: str = Field(default="", max_length=512)
     note: str = Field(default="", max_length=500)
+
+    @field_validator("published_post_url", mode="before")
+    @classmethod
+    def _validate_published_post_url(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        raw = str(value).strip()
+        if not raw:
+            return ""
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("https", "http") or not parsed.netloc:
+            raise ValueError("published_post_url chỉ chấp nhận URL hợp lệ bắt đầu bằng https:// hoặc http://.")
+        return raw
 
 
 class CreateCampaignRequest(BaseModel):

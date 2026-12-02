@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import uuid
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,7 +19,7 @@ from app.core.errors import AppError, ErrorCode
 from app.core.quota import quota_guard, vn_date_of, vn_today
 from app.models.auth import User
 from app.models.matching import ProductMatch, ShopeeProduct
-from app.models.publishing import PublishJob
+from app.models.publishing import PublishJob, PublishJobTransition, UserSetting
 from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset, MixPreset, RenderJob
 from app.models.tiktok import DownloadJob, TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
@@ -773,6 +774,7 @@ async def retry_download(
 @router.post("/pipeline/quick-run", response_model=QuickRunResponse)
 async def pipeline_quick_run(
     body: QuickRunRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     crawler: TiktokCrawlerService = Depends(get_crawler_dep),
@@ -985,8 +987,13 @@ async def pipeline_quick_run(
     # Step 3: Create / Schedule PublishJob if account_id provided
     if body.account_id:
         acc_id = _parse_uuid(body.account_id, "account_id")
-        target_date = vn_date_of(body.scheduled_at) if body.scheduled_at else vn_today()
-        await quota_guard.check_publish_quota_for_date(session, user, acc_id, target_date)
+        now_utc = datetime.now(UTC)
+        sched_at = body.scheduled_at or now_utc
+        target_date = vn_date_of(sched_at) if body.scheduled_at else vn_today()
+        enqueue_immediate = body.scheduled_at is None
+
+        if session.in_transaction():
+            await session.commit()
 
         async with with_tenant_tx(session, user.id):
             acc = (
@@ -1000,6 +1007,31 @@ async def pipeline_quick_run(
             ).scalar_one_or_none()
             if acc is None:
                 raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy tài khoản Shopee.")
+
+            setting_quota_raw = (
+                await session.execute(
+                    select(UserSetting.value_json).where(
+                        UserSetting.user_id == user.id,
+                        UserSetting.key == "publish.default_daily_quota",
+                    )
+                )
+            ).scalar_one_or_none()
+            user_setting_quota = (
+                int(setting_quota_raw) if isinstance(setting_quota_raw, int) and setting_quota_raw > 0 else None
+            )
+
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": f"pub_quota:{acc.id}:{target_date.isoformat()}"},
+            )
+            _, _, target_date = await quota_guard.check_publish_quota_for_date(
+                session,
+                user,
+                acc.id,
+                sched_at,
+                account_daily_quota=acc.daily_quota,
+                user_setting_daily_quota=user_setting_quota,
+            )
 
             # Gather confirmed matched Shopee products for this video
             matched_rows = (
@@ -1039,15 +1071,39 @@ async def pipeline_quick_run(
                 local_asset_id=video.latest_render_asset_id or video.asset_id,
                 caption=(body.caption.strip() or video.description[:150]),
                 shopee_products_json=products_json,
-                status="SCHEDULED" if body.scheduled_at else "QUEUED",
+                status="SCHEDULED",
+                checkpoint="QUEUED",
                 target_date=target_date,
-                scheduled_at=body.scheduled_at,
+                scheduled_at=sched_at,
             )
             session.add(pjob)
+            await session.flush()
+            session.add(
+                PublishJobTransition(
+                    user_id=user.id,
+                    job_id=pjob.id,
+                    from_status="",
+                    to_status="SCHEDULED",
+                    checkpoint="QUEUED",
+                    note=f"Created via pipeline/quick-run (target_date={target_date.isoformat()})",
+                )
+            )
             await session.flush()
             await session.refresh(pjob)
             publish_job_id = str(pjob.id)
         await session.commit()
+
+        if enqueue_immediate and publish_job_id:
+            arq_pool = getattr(request.app.state, "arq_pool", None)
+            enqueue_fn = getattr(arq_pool, "enqueue_job", None)
+            if arq_pool is not None and callable(enqueue_fn):
+                with contextlib.suppress(Exception):
+                    await enqueue_fn(
+                        "execute_publish_job",
+                        publish_job_id,
+                        str(user.id),
+                        _job_id=f"pub:{publish_job_id}",
+                    )
         steps_completed.append("publish")
 
     await realtime.emit(
