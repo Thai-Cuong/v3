@@ -59,9 +59,7 @@ var allowedSuffixes = []string{
 var (
 	specialPrefixes []netip.Prefix
 	proxySem        = make(chan struct{}, 64)
-	mixSem          = make(chan struct{}, 2)
-	dlSem           = make(chan struct{}, 3)
-	uploadSem       = make(chan struct{}, 2)
+	mediaLimiter    = newConcurrencyLimiter()
 )
 
 // ConnectionState reports high-level desktop tunnel connectivity to Tray/Main.
@@ -493,7 +491,7 @@ func dispatchRPC(ctx context.Context, cmd rpcRequest, store *media.AssetStore, j
 		cmd.Payload = map[string]any{}
 	}
 
-	useJournal := cmd.MessageID != "" && cmd.Action != "http_proxy"
+	useJournal := cmd.MessageID != "" && cmd.Action != "http_proxy" && cmd.Action != "set_concurrency"
 	if useJournal {
 		if prior, exists, err := journal.begin(cmd.MessageID, cmd.Action); err != nil {
 			return rpcResponse{ID: cmd.ID, OK: false, Error: "task_journal_write_failed"}
@@ -563,13 +561,23 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 			"elapsed_ms":  presp.ElapsedMS,
 		}
 
+	case "set_concurrency":
+		dl := parseOptionalInt(payload, "download")
+		mix := parseOptionalInt(payload, "mix")
+		up := parseOptionalInt(payload, "upload")
+		mediaLimiter.ApplyLimits(dl, mix, up)
+		snap := mediaLimiter.Snapshot()
+		return true, "", map[string]any{
+			"download": snap["download"],
+			"mix":      snap["mix"],
+			"upload":   snap["upload"],
+		}
+
 	case "download":
-		select {
-		case dlSem <- struct{}{}:
-			defer func() { <-dlSem }()
-		case <-ctx.Done():
+		if err := mediaLimiter.download.Acquire(ctx); err != nil {
 			return false, "cancelled", nil
 		}
+		defer mediaLimiter.download.Release()
 		assetID, _ := payload["asset_id"].(string)
 		cdnURL, _ := payload["cdn_url"].(string)
 		ttToken, _ := payload["tt_chain_token"].(string)
@@ -588,12 +596,10 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		}
 
 	case "mix":
-		select {
-		case mixSem <- struct{}{}:
-			defer func() { <-mixSem }()
-		case <-ctx.Done():
+		if err := mediaLimiter.mix.Acquire(ctx); err != nil {
 			return false, "cancelled", nil
 		}
+		defer mediaLimiter.mix.Release()
 		srcAsset, _ := payload["src_asset_id"].(string)
 		dstAsset, _ := payload["dst_asset_id"].(string)
 		if err := media.ValidateAssetID(dstAsset); err != nil {
@@ -766,12 +772,10 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		}
 
 	case "upload_cdn":
-		select {
-		case uploadSem <- struct{}{}:
-			defer func() { <-uploadSem }()
-		case <-ctx.Done():
+		if err := mediaLimiter.upload.Acquire(ctx); err != nil {
 			return false, "cancelled", nil
 		}
+		defer mediaLimiter.upload.Release()
 		uploadCtx, uploadCancel := context.WithTimeout(ctx, 15*time.Minute)
 		defer uploadCancel()
 
