@@ -239,8 +239,8 @@ HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
         "kernel_ver": "#1 SMP PREEMPT Thu Aug 13 11:36:23 UTC 2026",
         "gpu_vendor": "ARM",
         "gpu_renderer": "Mali-G68 MP5",
-        "gl_version": "OpenGL ES 3.2 v1.r44p0-01eac0 (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)",
-        "vk_driver_info": "Driver Build: 0c393b63cf, I94e2bd5684, 1746191168\nDate: 05/02/25\nCompiler Version: EV031.36.08.33\nDriver Branch: \n",
+        "gl_version": "OpenGL ES 3.2 v1.r44p0-01eac0.1072a7691b99313a43b24782f6215c2d",
+        "vk_driver_info": "ARM Mali-G68 Vulkan 1.3.264 r44p0-01eac0",
         "screen_res": "2340,1080,450",
         "screen_modes": '["1080,2340", "720,1560"]',
         "ram_str": "8GB,7571587072B,3822512640B",
@@ -270,8 +270,8 @@ HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
         "kernel_ver": "#1 SMP PREEMPT Thu Aug 13 11:36:23 UTC 2026",
         "gpu_vendor": "Samsung",
         "gpu_renderer": "ANGLE (Samsung Xclipse 530) on Vulkan 1.3.264",
-        "gl_version": "OpenGL ES 3.2 ANGLE (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)",
-        "vk_driver_info": "Driver Build: 0c393b63cf, I94e2bd5684, 1746191168\nDate: 05/02/25\nCompiler Version: EV031.36.08.33\nDriver Branch: \n",
+        "gl_version": "OpenGL ES 3.2 ANGLE 2.1.21912",
+        "vk_driver_info": "Samsung Xclipse 530 Vulkan 1.3.264",
         "screen_res": "2340,1080,450",
         "screen_modes": '["1080,2340", "720,1560"]',
         "ram_str": "8GB,7571587072B,4122512640B",
@@ -456,8 +456,8 @@ HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
         "kernel_ver": "#1 SMP PREEMPT Thu Aug 13 11:36:23 UTC 2026",
         "gpu_vendor": "ARM",
         "gpu_renderer": "Immortalis-G720 MC12",
-        "gl_version": "OpenGL ES 3.2 v1.r47p0-01eac0 (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)",
-        "vk_driver_info": "Driver Build: 0c393b63cf, I94e2bd5684, 1746191168\nDate: 05/02/25\nCompiler Version: EV031.36.08.33\nDriver Branch: \n",
+        "gl_version": "OpenGL ES 3.2 v1.r47p0-01eac0.4a8f12c9d0e1b3a5f7c2184e90b34c11",
+        "vk_driver_info": "ARM Immortalis-G720 Vulkan 1.3.264 r47p0-01eac0",
         "screen_res": "2800,1260,480",
         "screen_modes": '["1260,2800", "1080,2400"]',
         "ram_str": "16GB,15811160064B,9112481792B",
@@ -487,8 +487,8 @@ HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
         "kernel_ver": "#1 SMP PREEMPT Thu Aug 13 11:36:23 UTC 2026",
         "gpu_vendor": "ARM",
         "gpu_renderer": "Mali-G715",
-        "gl_version": "OpenGL ES 3.2 v1.r46p0-01eac0 (GIT@0c393b63cf, I94e2bd5684, 1746191168) (Date:05/02/25)",
-        "vk_driver_info": "Driver Build: 0c393b63cf, I94e2bd5684, 1746191168\nDate: 05/02/25\nCompiler Version: EV031.36.08.33\nDriver Branch: \n",
+        "gl_version": "OpenGL ES 3.2 v1.r46p0-01eac0.7d2e91f0a4b8c3d5e6f1298a47c30b19",
+        "vk_driver_info": "ARM Mali-G715 Vulkan 1.3.264 r46p0-01eac0",
         "screen_res": "2992,1344,480",
         "screen_modes": '["1344,2992", "1008,2244"]',
         "ram_str": "12GB,11811160064B,6012481792B",
@@ -501,10 +501,25 @@ HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
 }
 
 
+# Qualcomm Adreno templates verified 100% live b1_len == 76 against Shopee /v3/shpsec/report
+# (matching the Qualcomm S22 Ultra libshpssdk_s22_live.so / s22_z.bin capture).
+LIVE_VERIFIED_76B_HW_KEYS: tuple[str, ...] = (
+    "samsung_s23_ultra_SM_S918B",
+    "samsung_s22_ultra_SM_S908U1",
+    "samsung_s24_ultra_SM_S928B",
+    "xiaomi_13_pro_2210132G",
+    "xiaomi_14_23127PN0CG",
+    "redmi_note13_pro_2312DRA50G",
+    "oppo_find_x6_pro_PGEM10",
+    "oppo_reno10_pro_CPH2525",
+)
+
+
 def allocate_hw_for_seed(seed_id: int) -> str:
-    """Deterministically picks one of the 12 templates according to market share weights."""
+    """Deterministically picks one of the live-verified 76B Qualcomm templates by market share weights."""
     weighted_keys: list[str] = []
-    for hw_key, meta in HARDWARE_TEMPLATES.items():
+    for hw_key in LIVE_VERIFIED_76B_HW_KEYS:
+        meta = HARDWARE_TEMPLATES[hw_key]
         weighted_keys.extend([hw_key] * int(meta.get("weight_pct", 8)))
     idx = int(hashlib.sha256(f"slot_assign_{seed_id}".encode()).hexdigest()[:8], 16) % len(weighted_keys)
     return weighted_keys[idx]

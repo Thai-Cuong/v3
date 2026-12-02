@@ -80,15 +80,29 @@ func TestLocalPreviewAuthRangePNAAndPair(t *testing.T) {
 		t.Fatalf("expected Private Network Access header")
 	}
 
-	// Explicit dev mode -> allows Vite origin 127.0.0.1:5174
+	// Explicit dev mode -> allows V2 and V3 dev/QA Vite & API origins
 	t.Setenv("SVS_DEV_MODE", "true")
-	req2 := httptest.NewRequest(http.MethodGet, "/media/vid_test_1?token=secret_local_tok", nil)
-	req2.Header.Set("Range", "bytes=0-3")
-	req2.Header.Set("Origin", "http://127.0.0.1:5174")
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusPartialContent || rec2.Header().Get("Access-Control-Allow-Origin") != "http://127.0.0.1:5174" {
-		t.Fatalf("expected dev mode CORS allow dev origin, got code=%d origin=%q", rec2.Code, rec2.Header().Get("Access-Control-Allow-Origin"))
+	for _, devOrigin := range []string{
+		"http://127.0.0.1:5174",
+		"http://127.0.0.1:5176",
+		"http://localhost:5176",
+		"http://127.0.0.1:5177",
+		"http://127.0.0.1:5181",
+		"http://127.0.0.1:5182",
+		"http://localhost:5182",
+		"http://127.0.0.1:8000",
+		"http://127.0.0.1:8101",
+		"http://127.0.0.1:8102",
+		"http://127.0.0.1:8103",
+	} {
+		req2 := httptest.NewRequest(http.MethodGet, "/media/vid_test_1?token=secret_local_tok", nil)
+		req2.Header.Set("Range", "bytes=0-3")
+		req2.Header.Set("Origin", devOrigin)
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusPartialContent || rec2.Header().Get("Access-Control-Allow-Origin") != devOrigin {
+			t.Fatalf("expected dev mode CORS allow %q, got code=%d origin=%q", devOrigin, rec2.Code, rec2.Header().Get("Access-Control-Allow-Origin"))
+		}
 	}
 
 	// /pair without IPC secret -> 403

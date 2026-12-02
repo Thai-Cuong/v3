@@ -395,17 +395,33 @@ func isAllowedLocalCORSOrigin(reqOrigin, configuredOrigin string) bool {
 	if cfgNorm := normalizeOrigin(configuredOrigin); cfgNorm != "" && reqNorm == cfgNorm {
 		return true
 	}
-	// Allow local PC dev Vite/API origins ONLY when dev mode is explicitly enabled.
+	// Allow local PC dev/QA Vite & API origins ONLY when dev mode is explicitly enabled.
 	if config.IsDevMode() {
 		for _, dev := range []string{
-			"http://127.0.0.1:5175",
-			"http://localhost:5175",
-			"http://127.0.0.1:5174",
-			"http://localhost:5174",
 			"http://127.0.0.1:5173",
 			"http://localhost:5173",
+			"http://127.0.0.1:5174",
+			"http://localhost:5174",
+			"http://127.0.0.1:5175",
+			"http://localhost:5175",
+			"http://127.0.0.1:5176",
+			"http://localhost:5176",
+			"http://127.0.0.1:5177",
+			"http://localhost:5177",
+			"http://127.0.0.1:5181",
+			"http://localhost:5181",
+			"http://127.0.0.1:5182",
+			"http://localhost:5182",
+			"http://127.0.0.1:8000",
+			"http://localhost:8000",
 			"http://127.0.0.1:8080",
 			"http://localhost:8080",
+			"http://127.0.0.1:8101",
+			"http://localhost:8101",
+			"http://127.0.0.1:8102",
+			"http://localhost:8102",
+			"http://127.0.0.1:8103",
+			"http://localhost:8103",
 		} {
 			if reqNorm == dev {
 				return true

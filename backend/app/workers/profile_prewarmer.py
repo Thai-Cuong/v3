@@ -37,8 +37,21 @@ HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
 }
 
 
+# Qualcomm Adreno templates verified 100% live b1_len == 76 against Shopee /v3/shpsec/report
+LIVE_VERIFIED_76B_HW_KEYS: tuple[str, ...] = (
+    "samsung_s23_ultra_SM_S918B",
+    "samsung_s22_ultra_SM_S908U1",
+    "samsung_s24_ultra_SM_S928B",
+    "xiaomi_13_pro_2210132G",
+    "xiaomi_14_23127PN0CG",
+    "redmi_note13_pro_2312DRA50G",
+    "oppo_find_x6_pro_PGEM10",
+    "oppo_reno10_pro_CPH2525",
+)
+
+
 def pick_weighted_hw_key(rng: random.Random | None = None) -> str:
-    keys = list(HARDWARE_TEMPLATES.keys())
+    keys = list(LIVE_VERIFIED_76B_HW_KEYS)
     weights = [int(HARDWARE_TEMPLATES[k]["weight_pct"]) for k in keys]
     chooser = rng or random
     return chooser.choices(keys, weights=weights, k=1)[0]
