@@ -177,7 +177,7 @@ export default function LogsPage() {
           {
             label: 'Đang xử lý Mix',
             value: fmtInt(activeTasks?.mix_active ?? 0),
-            sub: 'Render FFmpeg Android-Clean',
+            sub: 'Xử lý Mix video trên máy tính',
             tone: (activeTasks?.mix_active ?? 0) > 0 ? 'info' : 'neutral',
           },
           {

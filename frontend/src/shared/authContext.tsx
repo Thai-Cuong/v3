@@ -16,7 +16,7 @@ import {
   DEFAULT_LOCAL_PREVIEW_BASE,
   syncLocalPreviewSession,
 } from '@/shared/localPreview'
-import { useRealtime } from '@/shared/realtime'
+import { useRealtime, type RealtimeEvent } from '@/shared/realtime'
 import { pathForRoute, routeFromLocation, type RouteQueryParams } from '@/shared/router'
 import type {
   AuthUser,
@@ -26,6 +26,260 @@ import type {
   ToastItem,
   VideoPreviewRequest,
 } from '@/shared/types'
+
+export const PRIVACY_MODE_STORAGE_KEY = 'svs_privacy_mode'
+
+export type BackgroundJobStatus = 'running' | 'done' | 'error'
+
+export interface BackgroundJobItem {
+  id: string
+  kind: 'pipeline' | 'download' | 'mix' | 'publish' | 'crawl' | 'matching'
+  label: string
+  detail: string
+  status: BackgroundJobStatus
+  progress: number
+  updatedAt: string
+}
+
+export interface AutoPrepareState {
+  videoId: string
+  stage: 'queued' | 'downloading' | 'mixing' | 'done' | 'error' | 'skipped_offline'
+  progress: number
+  message: string
+  updatedAt: string
+}
+
+function readInitialPrivacyMode(): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    return window.localStorage.getItem(PRIVACY_MODE_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function normalizeJobFromEvent(ev: RealtimeEvent): {
+  job: BackgroundJobItem | null
+  autoPrep?: AutoPrepareState
+} {
+  const p = (ev.payload || {}) as Record<string, unknown>
+  const nowIso =
+    typeof p.updated_at === 'string' && p.updated_at
+      ? p.updated_at
+      : ev.timestamp || new Date().toISOString()
+
+  if (ev.type === 'pipeline.progress') {
+    const videoId = String(p.video_id ?? '').trim()
+    const rawStage = String(p.stage ?? p.status ?? 'queued').toLowerCase()
+    const stage: AutoPrepareState['stage'] =
+      rawStage === 'downloading' ||
+      rawStage === 'mixing' ||
+      rawStage === 'done' ||
+      rawStage === 'error' ||
+      rawStage === 'skipped_offline'
+        ? rawStage
+        : 'queued'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : stage === 'done'
+          ? 100
+          : stage === 'mixing'
+            ? 65
+            : stage === 'downloading'
+              ? 30
+              : 10
+    const defaultMsg =
+      stage === 'downloading'
+        ? 'Đang tải video MP4...'
+        : stage === 'mixing'
+          ? 'Đang Mix video...'
+          : stage === 'done'
+            ? 'Đã chuẩn bị xong (Đã Mix)'
+            : stage === 'skipped_offline'
+              ? 'Mở ứng dụng máy tính để tự tải & Mix video'
+              : stage === 'error'
+                ? 'Tự chuẩn bị video thất bại'
+                : 'Đang chờ tự chuẩn bị...'
+    const message = typeof p.message === 'string' && p.message.trim() ? p.message.trim() : defaultMsg
+    const status: BackgroundJobStatus =
+      stage === 'done' ? 'done' : stage === 'error' ? 'error' : stage === 'skipped_offline' ? 'done' : 'running'
+
+    return {
+      job: {
+        id: `pipeline_${videoId || nowIso}`,
+        kind: 'pipeline',
+        label: videoId ? `Tự chuẩn bị video #${videoId.slice(-6)}` : 'Tự chuẩn bị video',
+        detail: message,
+        status,
+        progress,
+        updatedAt: nowIso,
+      },
+      autoPrep: videoId
+        ? { videoId, stage, progress, message, updatedAt: nowIso }
+        : undefined,
+    }
+  }
+
+  if (ev.type === 'download.progress') {
+    const videoId = String(p.video_id ?? p.job_id ?? '').trim()
+    const st = String(p.status ?? '').toUpperCase()
+    const status: BackgroundJobStatus =
+      st === 'COMPLETED' || st === 'DONE' || st === 'DOWNLOADED'
+        ? 'done'
+        : st === 'FAILED' || st === 'ERROR'
+          ? 'error'
+          : 'running'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : status === 'done'
+          ? 100
+          : 40
+    return {
+      job: {
+        id: `download_${videoId || nowIso}`,
+        kind: 'download',
+        label: videoId ? `Tải MP4 #${videoId.slice(-6)}` : 'Tải video MP4',
+        detail:
+          typeof p.message === 'string' && p.message
+            ? p.message
+            : status === 'done'
+              ? 'Đã tải xong video MP4'
+              : status === 'error'
+                ? 'Tải video MP4 thất bại'
+                : 'Đang tải video MP4 về máy tính...',
+        status,
+        progress,
+        updatedAt: nowIso,
+      },
+    }
+  }
+
+  if (ev.type === 'mix.progress') {
+    const videoId = String(p.video_id ?? p.job_id ?? '').trim()
+    const st = String(p.status ?? '').toUpperCase()
+    const status: BackgroundJobStatus =
+      st === 'DONE' || st === 'COMPLETED' || st === 'MIXED'
+        ? 'done'
+        : st === 'FAILED' || st === 'ERROR'
+          ? 'error'
+          : 'running'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : status === 'done'
+          ? 100
+          : 55
+    return {
+      job: {
+        id: `mix_${videoId || nowIso}`,
+        kind: 'mix',
+        label: videoId ? `Mix video #${videoId.slice(-6)}` : 'Mix video',
+        detail:
+          typeof p.message === 'string' && p.message
+            ? p.message
+            : status === 'done'
+              ? 'Đã Mix hoàn tất'
+              : status === 'error'
+                ? 'Mix video thất bại'
+                : 'Đang xử lý Mix trên máy tính...',
+        status,
+        progress,
+        updatedAt: nowIso,
+      },
+    }
+  }
+
+  if (ev.type === 'publish.progress') {
+    const jobId = String(p.job_id ?? p.video_id ?? '').trim()
+    const st = String(p.status ?? '').toUpperCase()
+    const status: BackgroundJobStatus =
+      st === 'PUBLISHED' || st === 'DRYRUN_OK' || st === 'DONE'
+        ? 'done'
+        : st === 'FAILED' || st === 'ERROR'
+          ? 'error'
+          : 'running'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : status === 'done'
+          ? 100
+          : 50
+    return {
+      job: {
+        id: `publish_${jobId || nowIso}`,
+        kind: 'publish',
+        label: jobId ? `Đăng bài #${jobId.slice(0, 8)}` : 'Đăng video Shopee',
+        detail:
+          typeof p.message === 'string' && p.message
+            ? p.message
+            : status === 'done'
+              ? 'Đăng video hoàn tất'
+              : status === 'error'
+                ? 'Đăng bài gặp lỗi'
+                : 'Đang tải lên & đăng Shopee Video...',
+        status,
+        progress,
+        updatedAt: nowIso,
+      },
+    }
+  }
+
+  if (ev.type === 'crawl.progress') {
+    const handle = String(p.handle ?? p.channel_id ?? '').trim()
+    const st = String(p.status ?? '').toUpperCase()
+    const status: BackgroundJobStatus =
+      st === 'DONE' || st === 'COMPLETED'
+        ? 'done'
+        : st === 'FAILED' || st === 'ERROR'
+          ? 'error'
+          : 'running'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : status === 'done'
+          ? 100
+          : 45
+    return {
+      job: {
+        id: `crawl_${handle || nowIso}`,
+        kind: 'crawl',
+        label: handle ? `Quét kênh @${handle}` : 'Quét kênh TikTok',
+        detail:
+          typeof p.message === 'string' && p.message
+            ? p.message
+            : status === 'done'
+              ? 'Quét kênh hoàn tất'
+              : status === 'error'
+                ? 'Quét kênh gặp lỗi'
+                : 'Đang quét danh sách video TikTok...',
+        status,
+        progress,
+        updatedAt: nowIso,
+      },
+    }
+  }
+
+  if (ev.type === 'matching.updated') {
+    return {
+      job: {
+        id: `matching_${String(p.product_id ?? 'batch')}`,
+        kind: 'matching',
+        label: 'Ghép sản phẩm Shopee',
+        detail:
+          typeof p.message === 'string' && p.message
+            ? p.message
+            : 'Đã cập nhật kết quả ghép sản phẩm',
+        status: 'done',
+        progress: 100,
+        updatedAt: nowIso,
+      },
+    }
+  }
+
+  return { job: null }
+}
 
 export interface AuthContextValue {
   booting: boolean
@@ -58,6 +312,13 @@ export interface AuthContextValue {
   changePasswordModalOpen: boolean
   openChangePasswordModal: () => void
   closeChangePasswordModal: () => void
+  privacyMode: boolean
+  setPrivacyMode: (next: boolean) => void
+  togglePrivacyMode: () => void
+  backgroundJobs: BackgroundJobItem[]
+  autoPrepareByVideo: Record<string, AutoPrepareState>
+  clearFinishedJobs: () => void
+  ingestRealtimeEvent: (ev: RealtimeEvent) => void
   setSession: (user: AuthUser | null, quota?: QuotaStatus | null, token?: string) => void
   logout: () => Promise<void>
 }
@@ -94,6 +355,9 @@ export function AuthProvider({
   const [desktopModalOpen, setDesktopModalOpen] = useState(false)
   const [quotaModalOpen, setQuotaModalOpen] = useState(false)
   const [changePasswordModalOpen, setChangePasswordModalOpen] = useState(false)
+  const [privacyMode, setPrivacyModeState] = useState<boolean>(readInitialPrivacyMode)
+  const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJobItem[]>([])
+  const [autoPrepareByVideo, setAutoPrepareByVideo] = useState<Record<string, AutoPrepareState>>({})
 
   const meQuery = useMeQuery(meEnabled)
 
@@ -108,7 +372,74 @@ export function AuthProvider({
   )
   const maxDesktopDevices = desktopDevicesQuery.data?.max_desktop_devices ?? 1
 
-  useRealtime(Boolean(user) && Boolean(getAccessToken()))
+  const setPrivacyMode = useCallback((next: boolean) => {
+    setPrivacyModeState(next)
+    try {
+      window.localStorage.setItem(PRIVACY_MODE_STORAGE_KEY, next ? '1' : '0')
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [])
+
+  const togglePrivacyMode = useCallback(() => {
+    setPrivacyModeState((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem(PRIVACY_MODE_STORAGE_KEY, next ? '1' : '0')
+      } catch {
+        // ignore storage quota errors
+      }
+      return next
+    })
+  }, [])
+
+  const ingestRealtimeEvent = useCallback((ev: RealtimeEvent) => {
+    const { job, autoPrep } = normalizeJobFromEvent(ev)
+    if (job) {
+      setBackgroundJobs((prev) => {
+        const idx = prev.findIndex((item) => item.id === job.id)
+        if (idx >= 0) {
+          const next = [...prev]
+          next[idx] = job
+          return next
+        }
+        return [job, ...prev].slice(0, 30)
+      })
+    }
+    if (autoPrep) {
+      setAutoPrepareByVideo((prev) => ({
+        ...prev,
+        [autoPrep.videoId]: autoPrep,
+      }))
+    }
+  }, [])
+
+  const clearFinishedJobs = useCallback(() => {
+    setBackgroundJobs((prev) => prev.filter((item) => item.status === 'running'))
+  }, [])
+
+  useRealtime(Boolean(user) && Boolean(getAccessToken()), ingestRealtimeEvent)
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault()
+        togglePrivacyMode()
+      }
+    }
+    const onCustomRealtime = (e: Event) => {
+      const custom = e as CustomEvent<RealtimeEvent>
+      if (custom.detail && typeof custom.detail.type === 'string') {
+        ingestRealtimeEvent(custom.detail)
+      }
+    }
+    window.addEventListener('keydown', onGlobalKey)
+    window.addEventListener('svs:realtime-event', onCustomRealtime)
+    return () => {
+      window.removeEventListener('keydown', onGlobalKey)
+      window.removeEventListener('svs:realtime-event', onCustomRealtime)
+    }
+  }, [togglePrivacyMode, ingestRealtimeEvent])
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -271,6 +602,13 @@ export function AuthProvider({
       changePasswordModalOpen,
       openChangePasswordModal: () => setChangePasswordModalOpen(true),
       closeChangePasswordModal: () => setChangePasswordModalOpen(false),
+      privacyMode,
+      setPrivacyMode,
+      togglePrivacyMode,
+      backgroundJobs,
+      autoPrepareByVideo,
+      clearFinishedJobs,
+      ingestRealtimeEvent,
       setSession,
       logout,
     }),
@@ -296,6 +634,13 @@ export function AuthProvider({
       desktopModalOpen,
       quotaModalOpen,
       changePasswordModalOpen,
+      privacyMode,
+      setPrivacyMode,
+      togglePrivacyMode,
+      backgroundJobs,
+      autoPrepareByVideo,
+      clearFinishedJobs,
+      ingestRealtimeEvent,
       setSession,
       logout,
     ]

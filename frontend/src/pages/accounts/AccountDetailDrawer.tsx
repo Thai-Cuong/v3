@@ -3,6 +3,8 @@ import {
   Bell,
   CheckCheck,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Film,
   Lock,
@@ -14,11 +16,13 @@ import {
   XCircle,
 } from 'lucide-react'
 import {
+  fetchAccountVideosPage,
   useAccountCookie,
   useAccountDetail,
   useAccountNotifications,
   useAccountPerformance,
   useAccountVideos,
+  useBulkDeleteAccountVideos,
   useDeleteAccountVideo,
   useFullPrecheckAccount,
   useMarkNotificationsRead,
@@ -26,6 +30,7 @@ import {
   useRefreshAccountNotifications,
   useSyncAccount,
   type AccountPerfRange,
+  type AccountVideosResponse,
 } from '@/api/queries/accounts'
 import { useAuth } from '@/shared/authContext'
 import { cn, fmtCompact, fmtInt, fmtShortDateTime, fmtVndFull } from '@/shared/format'
@@ -130,22 +135,43 @@ export default function AccountDetailDrawer({
   open: boolean
   onOpenChange: (open: boolean) => void
 }) {
-  const { pushToast } = useAuth()
+  const { pushToast, privacyMode } = useAuth()
   const [tab, setTab] = useState<DrawerTab>('overview')
   const [range, setRange] = useState<AccountPerfRange>('30d')
   const [deletePostId, setDeletePostId] = useState<string | null>(null)
+  const [selectedPostIds, setSelectedPostIds] = useState<string[]>([])
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false)
+  const [videoPageStack, setVideoPageStack] = useState<AccountVideosResponse[]>([])
+  const [loadingVideoPage, setLoadingVideoPage] = useState(false)
 
   useEffect(() => {
     if (open && accountId) {
       setTab('overview')
       setDeletePostId(null)
+      setSelectedPostIds([])
+      setBulkDeleteConfirmOpen(false)
+      setVideoPageStack([])
     }
   }, [open, accountId])
 
+  useEffect(() => {
+    if (privacyMode && (tab === 'performance' || tab === 'videos')) {
+      setTab('overview')
+    }
+  }, [privacyMode, tab])
+
   const detailQuery = useAccountDetail(accountId, open)
-  const perfQuery = useAccountPerformance(accountId, range, open && tab === 'performance')
+  const perfQuery = useAccountPerformance(
+    accountId,
+    range,
+    open && tab === 'performance' && !privacyMode
+  )
   const notificationsQuery = useAccountNotifications(accountId, open && tab === 'notifications')
-  const videosQuery = useAccountVideos(accountId, '', open && tab === 'videos')
+  const videosQuery = useAccountVideos(
+    accountId,
+    { pageContext: '', limit: 50, refresh: false },
+    open && tab === 'videos' && !privacyMode
+  )
 
   const copyCookieMutation = useAccountCookie()
   const fullPrecheckMutation = useFullPrecheckAccount()
@@ -154,6 +180,13 @@ export default function AccountDetailDrawer({
   const refreshNotificationsMutation = useRefreshAccountNotifications()
   const markReadMutation = useMarkNotificationsRead()
   const deleteVideoMutation = useDeleteAccountVideo()
+  const bulkDeleteVideosMutation = useBulkDeleteAccountVideos()
+
+  const activeVideosPage: AccountVideosResponse | undefined =
+    videoPageStack.length > 0 ? videoPageStack[videoPageStack.length - 1] : videosQuery.data
+  const videoItems = activeVideosPage?.items ?? []
+  const currentVideoPageNum = Math.max(1, videoPageStack.length > 0 ? videoPageStack.length : 1)
+  const hasMoreVideos = Boolean(activeVideosPage?.has_more && activeVideosPage?.page_context)
 
   const detail = detailQuery.data
   const acc = detail?.account
@@ -262,6 +295,13 @@ export default function AccountDetailDrawer({
     if (!accountId || !deletePostId) return
     try {
       await deleteVideoMutation.mutateAsync({ accountId, postId: deletePostId })
+      setVideoPageStack((prev) =>
+        prev.map((pg) => ({
+          ...pg,
+          items: (pg.items ?? []).filter((it) => it.post_id !== deletePostId),
+        }))
+      )
+      setSelectedPostIds((prev) => prev.filter((id) => id !== deletePostId))
       pushToast('success', 'Đã xóa video khỏi kênh Shopee.')
       setDeletePostId(null)
     } catch (err) {
@@ -269,13 +309,113 @@ export default function AccountDetailDrawer({
     }
   }
 
-  const tabs: { id: DrawerTab; label: string; icon: typeof ShieldCheck }[] = [
-    { id: 'overview', label: 'Tổng quan & Quyền', icon: ShieldCheck },
-    { id: 'performance', label: 'Hiệu suất', icon: TrendingUp },
-    { id: 'notifications', label: 'Thông báo', icon: Bell },
-    { id: 'videos', label: 'Video trên kênh', icon: Film },
-    { id: 'device', label: 'Thiết bị', icon: Smartphone },
-  ]
+  const handleRefreshVideos = async () => {
+    if (!accountId) return
+    setLoadingVideoPage(true)
+    try {
+      const fresh = await fetchAccountVideosPage(accountId, {
+        limit: 50,
+        refresh: true,
+        pageContext: '',
+      })
+      setVideoPageStack([fresh])
+      setSelectedPostIds([])
+      pushToast('success', `Đã làm mới ${fresh.items?.length ?? 0} video từ kênh Shopee.`)
+    } catch (err) {
+      pushToast('error', formatAccountApiError(err))
+    } finally {
+      setLoadingVideoPage(false)
+    }
+  }
+
+  const handleNextVideosPage = async () => {
+    if (!accountId || !activeVideosPage?.page_context) return
+    setLoadingVideoPage(true)
+    try {
+      const nextPage = await fetchAccountVideosPage(accountId, {
+        limit: 50,
+        refresh: true,
+        pageContext: activeVideosPage.page_context,
+      })
+      setVideoPageStack((prev) => {
+        const base = prev.length > 0 ? prev : videosQuery.data ? [videosQuery.data] : []
+        return [...base, nextPage]
+      })
+      setSelectedPostIds([])
+    } catch (err) {
+      pushToast('error', formatAccountApiError(err))
+    } finally {
+      setLoadingVideoPage(false)
+    }
+  }
+
+  const handlePrevVideosPage = () => {
+    if (videoPageStack.length <= 1) return
+    setVideoPageStack((prev) => prev.slice(0, -1))
+    setSelectedPostIds([])
+  }
+
+  const toggleSelectVideo = (postId: string) => {
+    setSelectedPostIds((prev) =>
+      prev.includes(postId) ? prev.filter((id) => id !== postId) : [...prev, postId]
+    )
+  }
+
+  const allOnPageSelected =
+    videoItems.length > 0 && videoItems.every((v) => selectedPostIds.includes(v.post_id))
+
+  const toggleSelectAllOnPage = () => {
+    if (allOnPageSelected) {
+      setSelectedPostIds([])
+    } else {
+      setSelectedPostIds(videoItems.map((v) => v.post_id))
+    }
+  }
+
+  const handleConfirmBulkDeleteVideos = async () => {
+    if (!accountId || selectedPostIds.length === 0) return
+    try {
+      const res = await bulkDeleteVideosMutation.mutateAsync({
+        accountId,
+        body: { post_ids: selectedPostIds },
+      })
+      const deletedSet = new Set(res.deleted)
+      if (deletedSet.size > 0) {
+        setVideoPageStack((prev) =>
+          prev.map((pg) => ({
+            ...pg,
+            items: (pg.items ?? []).filter((it) => !deletedSet.has(it.post_id)),
+          }))
+        )
+      }
+      setSelectedPostIds([])
+      setBulkDeleteConfirmOpen(false)
+      if (res.failed_count > 0) {
+        pushToast(
+          'warning',
+          `Đã xóa ${res.deleted_count} video, ${res.failed_count} video xóa thất bại.`
+        )
+      } else {
+        pushToast('success', `Đã xóa ${res.deleted_count} video khỏi kênh Shopee.`)
+      }
+    } catch (err) {
+      pushToast('error', formatAccountApiError(err))
+    }
+  }
+
+  const tabs = useMemo<{ id: DrawerTab; label: string; icon: typeof ShieldCheck }[]>(() => {
+    const allTabs: { id: DrawerTab; label: string; icon: typeof ShieldCheck }[] = [
+      { id: 'overview', label: 'Tổng quan & Quyền', icon: ShieldCheck },
+      { id: 'performance', label: 'Hiệu suất', icon: TrendingUp },
+      { id: 'notifications', label: 'Thông báo', icon: Bell },
+      { id: 'videos', label: 'Video trên kênh', icon: Film },
+      { id: 'device', label: 'Thiết bị', icon: Smartphone },
+    ]
+    if (privacyMode) {
+      return allTabs.filter((t) => t.id !== 'performance' && t.id !== 'videos')
+    }
+    return allTabs
+  }, [privacyMode])
 
   const cookieInfo = cookieStatusLabel(acc?.cookie_status)
 
@@ -605,54 +745,154 @@ export default function AccountDetailDrawer({
               )}
 
               {/* TAB 4: Video trên kênh */}
-              {tab === 'videos' && (
+              {tab === 'videos' && !privacyMode && (
                 <div className="flex flex-col gap-3" data-testid="drawer-panel-videos">
-                  <div className="text-[13px] font-semibold text-ink">
-                    Video đã đăng trên kênh ({(videosQuery.data?.items ?? []).length})
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] font-medium text-ink-secondary">
+                        <input
+                          type="checkbox"
+                          data-testid="drawer-videos-select-all"
+                          checked={allOnPageSelected}
+                          onChange={toggleSelectAllOnPage}
+                          disabled={videoItems.length === 0}
+                          className="h-4 w-4 rounded border-line text-brand focus:ring-brand"
+                        />
+                        <span>Chọn tất cả trên trang này</span>
+                      </label>
+                      <span className="text-[13px] font-semibold text-ink">
+                        ({videoItems.length} video · Trang {currentVideoPageNum})
+                      </span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="drawer-videos-refresh"
+                      loading={loadingVideoPage || videosQuery.isFetching}
+                      onClick={() => void handleRefreshVideos()}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Làm mới
+                    </Button>
                   </div>
 
-                  {videosQuery.isPending ? (
+                  {selectedPostIds.length > 0 && (
+                    <div
+                      data-testid="drawer-videos-bulk-bar"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50/80 px-3.5 py-2.5"
+                    >
+                      <span className="text-[12.5px] font-semibold text-red-900">
+                        Đã chọn {selectedPostIds.length} video
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setSelectedPostIds([])}
+                        >
+                          Bỏ chọn
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          data-testid="drawer-videos-bulk-delete-btn"
+                          loading={bulkDeleteVideosMutation.isPending}
+                          onClick={() => setBulkDeleteConfirmOpen(true)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Xóa {selectedPostIds.length} video đã chọn
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {videosQuery.isPending && videoItems.length === 0 ? (
                     <div className="h-24 rounded-xl svs-skeleton" />
-                  ) : (videosQuery.data?.items ?? []).length === 0 ? (
+                  ) : videoItems.length === 0 ? (
                     <div className="rounded-xl border border-line bg-surface-subtle/50 py-10 text-center text-[13px] text-ink-muted">
                       Chưa có video nào trên kênh Shopee này.
                     </div>
                   ) : (
                     <div className="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line">
-                      {(videosQuery.data?.items ?? []).map((v) => (
-                        <div
-                          key={v.post_id}
-                          data-testid={`drawer-video-row-${v.post_id}`}
-                          className="flex items-center justify-between gap-3 bg-surface px-3.5 py-3"
-                        >
-                          <div className="flex min-w-0 items-center gap-3">
-                            <MediaThumb src={v.cover_url} alt={v.caption || v.post_id} />
-                            <div className="min-w-0">
-                              <div className="line-clamp-2 text-[13px] font-medium text-ink">
-                                {v.caption || `Post #${v.post_id}`}
-                              </div>
-                              <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-ink-muted">
-                                <span>{fmtCompact(v.views)} xem</span>
-                                <span>· {fmtCompact(v.likes)} thích</span>
-                                <span>· {fmtInt(v.products_count)} SP</span>
-                                {v.create_time > 0 && <span>· {fmtShortDateTime(v.create_time)}</span>}
+                      {videoItems.map((v) => {
+                        const checked = selectedPostIds.includes(v.post_id)
+                        return (
+                          <div
+                            key={v.post_id}
+                            data-testid={`drawer-video-row-${v.post_id}`}
+                            className={cn(
+                              'flex items-center justify-between gap-3 px-3.5 py-3 transition-colors',
+                              checked ? 'bg-brand-soft/25' : 'bg-surface'
+                            )}
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <input
+                                type="checkbox"
+                                aria-label={`Chọn video ${v.post_id}`}
+                                data-testid={`select-video-${v.post_id}`}
+                                checked={checked}
+                                onChange={() => toggleSelectVideo(v.post_id)}
+                                className="h-4 w-4 shrink-0 rounded border-line text-brand focus:ring-brand"
+                              />
+                              <MediaThumb src={v.cover_url} alt={v.caption || v.post_id} />
+                              <div className="min-w-0">
+                                <div className="line-clamp-2 text-[13px] font-medium text-ink">
+                                  {v.caption || `Video #${v.post_id}`}
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-ink-muted">
+                                  <span>{fmtCompact(v.views)} xem</span>
+                                  <span>· {fmtCompact(v.likes)} thích</span>
+                                  <span>· {fmtInt(v.products_count)} SP</span>
+                                  {v.create_time > 0 && <span>· {fmtShortDateTime(v.create_time)}</span>}
+                                </div>
                               </div>
                             </div>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`delete-video-${v.post_id}`}
+                              onClick={() => setDeletePostId(v.post_id)}
+                              className="text-red-600 hover:bg-red-50 hover:text-red-700"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Xóa
+                            </Button>
                           </div>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            data-testid={`delete-video-${v.post_id}`}
-                            onClick={() => setDeletePostId(v.post_id)}
-                            className="text-red-600 hover:bg-red-50 hover:text-red-700"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Xóa
-                          </Button>
-                        </div>
-                      ))}
+                        )
+                      })}
                     </div>
                   )}
+
+                  {/* Pagination Footer */}
+                  <div
+                    data-testid="drawer-videos-pagination"
+                    className="flex items-center justify-between border-t border-line pt-3"
+                  >
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="drawer-videos-prev-page"
+                      disabled={videoPageStack.length <= 1 || loadingVideoPage}
+                      onClick={handlePrevVideosPage}
+                    >
+                      <ChevronLeft className="h-3.5 w-3.5" />
+                      Trang trước
+                    </Button>
+                    <span className="font-mono text-[12px] font-medium text-ink-secondary">
+                      Trang {currentVideoPageNum}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="drawer-videos-next-page"
+                      disabled={!hasMoreVideos || loadingVideoPage}
+                      loading={loadingVideoPage}
+                      onClick={() => void handleNextVideosPage()}
+                    >
+                      Trang sau
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 </div>
               )}
 
@@ -712,11 +952,22 @@ export default function AccountDetailDrawer({
           if (!openState) setDeletePostId(null)
         }}
         title="Xóa video khỏi kênh Shopee?"
-        description={`Video "${deletePostId || ''}" sẽ bị xóa vĩnh viễn khỏi kênh Shopee của tài khoản này.`}
+        description="Video đã xóa khỏi kênh Shopee sẽ không thể khôi phục."
         confirmLabel="Xóa video"
         danger
         loading={deleteVideoMutation.isPending}
         onConfirm={handleConfirmDeleteVideo}
+      />
+
+      <ConfirmDialog
+        open={bulkDeleteConfirmOpen}
+        onOpenChange={setBulkDeleteConfirmOpen}
+        title={`Xóa ${selectedPostIds.length} video khỏi kênh Shopee?`}
+        description="Video đã xóa khỏi kênh Shopee sẽ không thể khôi phục."
+        confirmLabel={`Xóa ${selectedPostIds.length} video`}
+        danger
+        loading={bulkDeleteVideosMutation.isPending}
+        onConfirm={handleConfirmBulkDeleteVideos}
       />
     </>
   )

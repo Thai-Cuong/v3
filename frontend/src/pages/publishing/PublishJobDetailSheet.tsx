@@ -34,11 +34,11 @@ export function publishStatusMeta(
     case 'PUBLISHED':
       return { label: 'Đã đăng', tone: 'success' }
     case 'DRYRUN_OK':
-      return { label: 'Chạy thử hợp lệ (DRYRUN_OK)', tone: 'info' }
+      return { label: 'Chạy thử hợp lệ', tone: 'info' }
     case 'FAILED':
       return { label: 'Thất bại', tone: 'danger' }
     case 'OUTCOME_UNKNOWN':
-      return { label: 'Chưa rõ kết quả', tone: 'warning' }
+      return { label: 'Cần kiểm tra kết quả', tone: 'warning' }
     case 'RUNNING':
       return { label: 'Đang đăng', tone: 'info' }
     case 'RETRY_WAIT':
@@ -204,7 +204,7 @@ export default function PublishJobDetailSheet({
                     disabled={busy}
                     onClick={() => onExecute(job, true)}
                   >
-                    <ShieldCheck className="h-3.5 w-3.5" /> Chạy thử (Dry-run)
+                    <ShieldCheck className="h-3.5 w-3.5" /> Chạy thử
                   </Button>
                   <Button
                     variant="primary"
@@ -256,8 +256,8 @@ export default function PublishJobDetailSheet({
                   </span>
                 )}
                 {job.local_asset_id && (
-                  <span className="font-mono text-[11.5px] text-ink-secondary">
-                    Asset: {job.local_asset_id}
+                  <span className="text-[11.5px] text-ink-secondary">
+                    Tệp video trên máy
                   </span>
                 )}
               </div>
@@ -305,7 +305,7 @@ export default function PublishJobDetailSheet({
             <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4">
               <div className="flex items-center gap-2 text-[13px] font-semibold text-blue-900">
                 <CheckCircle2 className="h-4 w-4 text-blue-600" />
-                Báo cáo Chạy thử (Dry-run)
+                Báo cáo Chạy thử
               </div>
               <ul className="mt-2 space-y-1 text-[12.5px] text-blue-800">
                 {lastDryRunSteps.map((step, idx) => (

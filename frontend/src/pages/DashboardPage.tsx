@@ -204,7 +204,7 @@ export default function DashboardPage() {
       const res = await scheduleAllMut.mutateAsync({})
       pushToast(
         'success',
-        `Đã rải lịch ${res.total_created} bài đăng từ ${res.campaigns_processed} chiến dịch.`
+        `Đã rải lịch ${res.total_created} bài đăng từ ${res.campaigns_processed} lịch tự động.`
       )
     } catch (err) {
       pushToast('error', err instanceof ApiError ? err.message : String(err))
@@ -516,7 +516,7 @@ export default function DashboardPage() {
             <EmptyState
               icon={<Laptop className="h-5 w-5" />}
               title="Chưa có bài đăng nào gần đây"
-              detail="Tạo bài đăng mới hoặc chạy chiến dịch rải lịch để xem tiến độ tại đây."
+              detail="Tạo bài đăng mới hoặc chạy lịch tự động để xem tiến độ tại đây."
             />
           ) : (
             <div className="divide-y divide-line-subtle">

@@ -67,6 +67,10 @@ interface PresetParamsDraft {
   brightness: number
   contrast: number
   saturation: number
+  trim_start: number
+  trim_end: number
+  sharpen: number
+  mute: boolean
   android_clean: boolean
   fps: number
   crf: number
@@ -82,9 +86,18 @@ const DEFAULT_PRESET_PARAMS: PresetParamsDraft = {
   brightness: 0.02,
   contrast: 1.05,
   saturation: 1.05,
+  trim_start: 0,
+  trim_end: 0,
+  sharpen: 0.0,
+  mute: false,
   android_clean: true,
   fps: 30,
   crf: 22,
+}
+
+function clampFloat(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback
+  return Math.max(min, Math.min(max, Number(val.toFixed(2))))
 }
 
 function parsePresetParams(raw?: Record<string, unknown>): PresetParamsDraft {
@@ -95,6 +108,12 @@ function parsePresetParams(raw?: Record<string, unknown>): PresetParamsDraft {
       : r.strip_metadata !== undefined
         ? Boolean(r.strip_metadata)
         : true
+  const rawSharpen =
+    typeof r.sharpen === 'number'
+      ? r.sharpen
+      : typeof r.sharpen === 'string'
+        ? parseFloat(r.sharpen)
+        : DEFAULT_PRESET_PARAMS.sharpen
   return {
     speed: Number(r.speed ?? DEFAULT_PRESET_PARAMS.speed),
     audio_pitch: Number(r.audio_pitch ?? DEFAULT_PRESET_PARAMS.audio_pitch),
@@ -105,6 +124,10 @@ function parsePresetParams(raw?: Record<string, unknown>): PresetParamsDraft {
     brightness: Number(r.brightness ?? DEFAULT_PRESET_PARAMS.brightness),
     contrast: Number(r.contrast ?? DEFAULT_PRESET_PARAMS.contrast),
     saturation: Number(r.saturation ?? DEFAULT_PRESET_PARAMS.saturation),
+    trim_start: clampFloat(Number(r.trim_start ?? r.start ?? 0), 0, 30, 0),
+    trim_end: clampFloat(Number(r.trim_end ?? 0), 0, 30, 0),
+    sharpen: clampFloat(rawSharpen, 0, 1.5, 0.0),
+    mute: Boolean(r.mute ?? r.mute_audio ?? false),
     android_clean: androidClean,
     fps: Number(r.fps ?? DEFAULT_PRESET_PARAMS.fps),
     crf: Number(r.crf ?? DEFAULT_PRESET_PARAMS.crf),
@@ -118,13 +141,13 @@ function isRemoteVideo(v: StudioVideoItem): boolean {
 function formatStudioError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.code === 'ASSET_NOT_DOWNLOADED' || (err.status === 409 && err.code.includes('DOWNLOAD'))) {
-      return 'Cần tải MP4 về PC trước khi Mix (409 ASSET_NOT_DOWNLOADED).'
+      return 'Video chưa được tải về máy tính. Vui lòng tải MP4 trước khi Mix.'
     }
     if (err.status === 409 || err.code === 'CONFLICT') {
-      return `Tên preset đã tồn tại (409). Vui lòng chọn tên khác. ${err.message}`
+      return `Tên preset đã tồn tại. Vui lòng chọn tên khác. ${err.message}`
     }
     if (err.code === 'DESKTOP_OFFLINE' || err.status === 503) {
-      return 'ShopeeVideo.exe trên PC đang ngoại tuyến. Hãy bật ứng dụng PC để Mix video cục bộ.'
+      return 'Ứng dụng máy tính ShopeeVideo đang ngoại tuyến. Hãy mở ứng dụng để Mix video.'
     }
     return err.message || `Thao tác thất bại (HTTP ${err.status})`
   }
@@ -264,8 +287,15 @@ export default function StudioPage() {
     const payloadParams: Record<string, unknown> = {
       ...(editingPreset?.params ?? {}),
       ...draftParams,
+      trim_start: clampFloat(draftParams.trim_start, 0, 30, 0),
+      trim_end: clampFloat(draftParams.trim_end, 0, 30, 0),
+      sharpen: clampFloat(draftParams.sharpen, 0, 1.5, 0.0),
+      mute: Boolean(draftParams.mute),
+      mute_audio: Boolean(draftParams.mute),
     }
     delete payloadParams.strip_metadata
+    delete payloadParams.text
+    delete payloadParams.text_position
     try {
       if (editingPreset) {
         await updatePresetMut.mutateAsync({
@@ -310,7 +340,7 @@ export default function StudioPage() {
   const handleResetDefaults = async () => {
     try {
       await resetPresetsMut.mutateAsync()
-      pushToast('success', 'Đã khôi phục bộ Preset Android-Clean mặc định.')
+      pushToast('success', 'Đã khôi phục bộ Preset mặc định.')
       setResetDefaultsOpen(false)
     } catch (err) {
       pushToast('error', formatStudioError(err))
@@ -453,13 +483,13 @@ export default function StudioPage() {
     },
     {
       id: 'assets',
-      header: 'Asset cục bộ (:17890)',
+      header: 'Tệp video trên máy',
       width: '20%',
       cell: (v) => (
         <div className="font-mono text-[11px] text-ink-muted">
-          <div className="truncate">Gốc: {v.asset_id || '—'}</div>
+          <div className="truncate">Video gốc: {v.asset_id ? 'Đã tải' : 'Chưa tải'}</div>
           <div className="truncate text-ink-secondary">
-            Mix: {v.latest_render_asset_id || 'Chưa có'}
+            Video đã Mix: {v.latest_render_asset_id ? 'Sẵn sàng' : 'Chưa có'}
           </div>
         </div>
       ),
@@ -520,7 +550,7 @@ export default function StudioPage() {
                 <Button
                   size="icon-sm"
                   variant="ghost"
-                  title="Xem trước A/B cục bộ (:17890)"
+                  title="So sánh Video gốc và Video đã Mix"
                   onClick={() => {
                     setAbVideo(v)
                     setAbFailed({})
@@ -555,7 +585,7 @@ export default function StudioPage() {
       <PageHeader
         title="Video Mix Studio"
         count={total}
-        subtitle="Biến đổi video Android-Clean cục bộ trên máy tính (FFmpeg via ShopeeVideo.exe) và đối chiếu trực tiếp A/B trên cổng 127.0.0.1:17890."
+        subtitle="Biến đổi chống trùng video trực tiếp trên máy tính và so sánh Video gốc với Video đã Mix."
         actions={
           <>
             <Button variant="secondary" onClick={() => setResetDefaultsOpen(true)}>
@@ -568,11 +598,11 @@ export default function StudioPage() {
         }
       />
 
-      <DesktopNoticeBanner contextText="Cần mở ShopeeVideo.exe để chạy FFmpeg Mix và phát xem trước A/B từ ổ đĩa cục bộ (:17890)." />
+      <DesktopNoticeBanner contextText="Cần mở ứng dụng máy tính ShopeeVideo để chạy Mix video và xem trước Video gốc / Video đã Mix." />
 
       {/* Preset Manager Strip */}
       <SectionPanel
-        title="Bộ Preset Android-Clean"
+        title="Bộ Preset Mix video"
         subtitle="Chọn preset đang kích hoạt để áp dụng Mix hàng loạt hoặc Thử Preset."
       >
         <div className="flex gap-3 overflow-x-auto p-4">
@@ -611,7 +641,7 @@ export default function StudioPage() {
                         )}
                       </div>
                       <p className="mt-0.5 line-clamp-1 text-[11.5px] text-ink-muted">
-                        {p.description || 'Android-Clean FFmpeg preset'}
+                        {p.description || 'Bộ thông số Mix video chuẩn Shopee'}
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
@@ -643,9 +673,24 @@ export default function StudioPage() {
                     <span className="rounded bg-surface-subtle px-1.5 py-0.5">
                       {params.width}x{params.height}
                     </span>
-                    {params.android_clean && (
-                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">
-                        Android-Clean
+                    {params.trim_start > 0 && (
+                      <span className="rounded bg-surface-subtle px-1.5 py-0.5">
+                        đầu -{params.trim_start}s
+                      </span>
+                    )}
+                    {params.trim_end > 0 && (
+                      <span className="rounded bg-surface-subtle px-1.5 py-0.5">
+                        đuôi -{params.trim_end}s
+                      </span>
+                    )}
+                    {params.sharpen > 0 && (
+                      <span className="rounded bg-surface-subtle px-1.5 py-0.5">
+                        nét {params.sharpen.toFixed(1)}
+                      </span>
+                    )}
+                    {params.mute && (
+                      <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-800">
+                        Tắt tiếng
                       </span>
                     )}
                   </div>
@@ -758,8 +803,8 @@ export default function StudioPage() {
       <SideSheet
         open={editorOpen}
         onOpenChange={setEditorOpen}
-        title={editingPreset ? `Chỉnh sửa Preset: ${editingPreset.name}` : 'Tạo Preset Android-Clean'}
-        subtitle="Cấu hình tham số FFmpeg đảm bảo chuẩn Android-Clean, sạch metadata và mượt trên Shopee Video."
+        title={editingPreset ? `Chỉnh sửa Preset: ${editingPreset.name}` : 'Tạo Preset Mix video'}
+        subtitle="Cấu hình thông số xử lý hình ảnh, cắt đầu/đuôi, độ nét và âm thanh chuẩn Shopee Video."
         width="lg"
         footer={
           <>
@@ -788,7 +833,7 @@ export default function StudioPage() {
               <Input
                 value={presetName}
                 onChange={(e) => setPresetName(e.target.value)}
-                placeholder="VD: Android Clean Nhẹ 1.03x"
+                placeholder="VD: Mix Nhẹ 1.03x chuẩn Shopee"
               />
             </FormField>
             <FormField label="Độ phân giải đầu ra">
@@ -814,8 +859,83 @@ export default function StudioPage() {
             />
           </FormField>
 
+          {/* 4 Practical FFmpeg Controls (W7-3) */}
+          <div className="grid grid-cols-1 gap-3 rounded-xl border border-brand-border/50 bg-brand-soft/15 p-3.5 sm:grid-cols-2">
+            <FormField label="Cắt đầu (giây)" hint="Bỏ đoạn mở đầu thừa (0 – 30 giây)">
+              <Input
+                type="number"
+                data-testid="studio-trim-start"
+                aria-label="Cắt đầu (giây)"
+                step="0.5"
+                min="0"
+                max="30"
+                value={draftParams.trim_start}
+                onChange={(e) =>
+                  setDraftParams((p) => ({
+                    ...p,
+                    trim_start: clampFloat(Number(e.target.value), 0, 30, 0),
+                  }))
+                }
+              />
+            </FormField>
+            <FormField label="Cắt đuôi (giây)" hint="Bỏ đoạn kết thúc / logo cuối (0 – 30 giây)">
+              <Input
+                type="number"
+                data-testid="studio-trim-end"
+                aria-label="Cắt đuôi (giây)"
+                step="0.5"
+                min="0"
+                max="30"
+                value={draftParams.trim_end}
+                onChange={(e) =>
+                  setDraftParams((p) => ({
+                    ...p,
+                    trim_end: clampFloat(Number(e.target.value), 0, 30, 0),
+                  }))
+                }
+              />
+            </FormField>
+            <FormField
+              label={`Tăng độ nét (${draftParams.sharpen.toFixed(1)})`}
+              hint="Mức 0.0 (tắt) → 1.5 (rõ nét tối đa)"
+            >
+              <div className="flex items-center gap-3 pt-1">
+                <input
+                  type="range"
+                  data-testid="studio-sharpen"
+                  aria-label="Tăng độ nét"
+                  min={0}
+                  max={1.5}
+                  step={0.1}
+                  value={draftParams.sharpen}
+                  onChange={(e) =>
+                    setDraftParams((p) => ({
+                      ...p,
+                      sharpen: clampFloat(parseFloat(e.target.value), 0, 1.5, 0),
+                    }))
+                  }
+                  className="h-2 flex-1 cursor-pointer accent-brand"
+                />
+                <span className="w-9 text-right font-mono text-[12.5px] font-semibold text-ink tabular-nums">
+                  {draftParams.sharpen.toFixed(1)}
+                </span>
+              </div>
+            </FormField>
+            <div className="flex items-center justify-between rounded-lg border border-line bg-surface px-3 py-2">
+              <div>
+                <div className="text-[13px] font-semibold text-ink">Tắt tiếng gốc</div>
+                <div className="text-[11.5px] text-ink-muted">Xóa toàn bộ âm thanh gốc của video</div>
+              </div>
+              <Switch
+                checked={draftParams.mute}
+                onChange={(v) => setDraftParams((p) => ({ ...p, mute: v }))}
+                label="Tắt tiếng gốc"
+              />
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <FormField label="Tốc độ (speed)">
+            <FormField label="Tốc độ phát">
               <Input
                 type="number"
                 step="0.01"
@@ -825,7 +945,7 @@ export default function StudioPage() {
                 onChange={(e) => setDraftParams((p) => ({ ...p, speed: Number(e.target.value) }))}
               />
             </FormField>
-            <FormField label="Cao độ âm thanh (pitch)">
+            <FormField label="Cao độ âm thanh">
               <Input
                 type="number"
                 step="0.01"
@@ -837,7 +957,7 @@ export default function StudioPage() {
                 }
               />
             </FormField>
-            <FormField label="Zoom / Crop (%)">
+            <FormField label="Phóng to / Cắt viền (%)">
               <Input
                 type="number"
                 step="1"
@@ -849,7 +969,7 @@ export default function StudioPage() {
                 }
               />
             </FormField>
-            <FormField label="Độ sáng (brightness)">
+            <FormField label="Độ sáng">
               <Input
                 type="number"
                 step="0.01"
@@ -861,7 +981,7 @@ export default function StudioPage() {
                 }
               />
             </FormField>
-            <FormField label="Tương phản (contrast)">
+            <FormField label="Tương phản">
               <Input
                 type="number"
                 step="0.01"
@@ -873,7 +993,7 @@ export default function StudioPage() {
                 }
               />
             </FormField>
-            <FormField label="Bão hòa màu (saturation)">
+            <FormField label="Bão hòa màu">
               <Input
                 type="number"
                 step="0.01"
@@ -889,7 +1009,7 @@ export default function StudioPage() {
 
           <div className="flex flex-col gap-2.5 rounded-xl border border-line bg-surface-subtle/50 p-3.5">
             <label className="flex cursor-pointer items-center justify-between text-[13px]">
-              <span>Lật ngang khung hình (flip_h)</span>
+              <span>Lật ngang khung hình</span>
               <Switch
                 checked={draftParams.flip_h}
                 onChange={(v) => setDraftParams((p) => ({ ...p, flip_h: v }))}
@@ -897,11 +1017,11 @@ export default function StudioPage() {
               />
             </label>
             <label className="flex cursor-pointer items-center justify-between text-[13px]">
-              <span>Chế độ Android-Clean (xóa metadata & chuẩn hóa luồng MP4)</span>
+              <span>Xóa thông tin tệp gốc &amp; chuẩn hóa luồng MP4</span>
               <Switch
                 checked={draftParams.android_clean}
                 onChange={(v) => setDraftParams((p) => ({ ...p, android_clean: v }))}
-                label="Android-Clean"
+                label="Chuẩn hóa luồng MP4"
               />
             </label>
             <label className="flex cursor-pointer items-center justify-between text-[13px]">
@@ -916,16 +1036,16 @@ export default function StudioPage() {
         </form>
       </SideSheet>
 
-      {/* A/B Local Preview Modal (:17890) */}
+      {/* A/B Local Preview Modal */}
       <Dialog
         open={Boolean(abVideo)}
         onOpenChange={(open) => {
           if (!open) setAbVideo(null)
         }}
-        title="So sánh A/B cục bộ (127.0.0.1:17890)"
+        title="So sánh Video gốc & Video đã Mix"
         description={
           abVideo
-            ? `Đối chiếu video gốc và bản đã Mix cho ${abVideo.video_id} trực tiếp từ ShopeeVideo.exe.`
+            ? `Đối chiếu trực tiếp Video gốc và Video đã Mix cho #${abVideo.video_id} từ máy tính.`
             : undefined
         }
         size="xl"
@@ -940,9 +1060,9 @@ export default function StudioPage() {
             {/* Video A: Original */}
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between text-[12.5px] font-semibold text-ink">
-                <span>A · Video gốc (Original)</span>
-                <span className="font-mono text-[11px] text-ink-muted">
-                  {abVideo.asset_id || 'Chưa tải'}
+                <span>A · Video gốc</span>
+                <span className="text-[11.5px] font-normal text-ink-muted">
+                  {abVideo.asset_id ? 'Đã tải trên máy' : 'Chưa tải'}
                 </span>
               </div>
               <div className="relative flex aspect-[9/16] max-h-[480px] w-full items-center justify-center overflow-hidden rounded-xl border border-line bg-slate-950">
@@ -959,8 +1079,8 @@ export default function StudioPage() {
                 ) : (
                   <div className="px-4 text-center text-[12.5px] text-white/80">
                     {!abPc.online || !abPc.previewToken
-                      ? 'ShopeeVideo.exe đang ngoại tuyến hoặc thiếu preview_token — không thể phát luồng cục bộ.'
-                      : 'Chưa có tệp MP4 gốc cục bộ.'}
+                      ? 'Ứng dụng máy tính đang ngoại tuyến — hãy mở ShopeeVideo để xem trước.'
+                      : 'Chưa có tệp Video gốc trên máy.'}
                   </div>
                 )}
               </div>
@@ -969,9 +1089,9 @@ export default function StudioPage() {
             {/* Video B: Mixed */}
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between text-[12.5px] font-semibold text-brand">
-                <span>B · Video đã Mix ({abVideo.last_preset_name || 'Android-Clean'})</span>
-                <span className="font-mono text-[11px] text-ink-muted">
-                  {abVideo.latest_render_asset_id || 'Chưa Mix'}
+                <span>B · Video đã Mix ({abVideo.last_preset_name || 'Mặc định'})</span>
+                <span className="text-[11.5px] font-normal text-ink-muted">
+                  {abVideo.latest_render_asset_id ? 'Sẵn sàng' : 'Chưa Mix'}
                 </span>
               </div>
               <div className="relative flex aspect-[9/16] max-h-[480px] w-full items-center justify-center overflow-hidden rounded-xl border border-brand-border bg-slate-950">
@@ -988,7 +1108,7 @@ export default function StudioPage() {
                 ) : (
                   <div className="px-4 text-center text-[12.5px] text-white/80">
                     {!abPc.online || !abPc.previewToken
-                      ? 'ShopeeVideo.exe đang ngoại tuyến hoặc thiếu preview_token.'
+                      ? 'Ứng dụng máy tính đang ngoại tuyến.'
                       : 'Video này chưa có bản Mix. Hãy bấm Mix hoặc Thử Preset trước.'}
                   </div>
                 )}
@@ -1015,7 +1135,7 @@ export default function StudioPage() {
         open={resetDefaultsOpen}
         onOpenChange={setResetDefaultsOpen}
         title="Khôi phục bộ Preset mặc định?"
-        description="Tạo lại các preset Android-Clean chuẩn mặc định của hệ thống."
+        description="Tạo lại các preset Mix video chuẩn mặc định của hệ thống."
         confirmLabel="Khôi phục"
         danger={false}
         loading={resetPresetsMut.isPending}

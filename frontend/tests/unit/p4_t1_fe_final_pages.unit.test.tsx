@@ -288,9 +288,9 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     })
 
     // Dry-run execution
-    fireEvent.click(screen.getByRole('button', { name: /Chạy thử \(Dry-run\)/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^Chạy thử$/i }))
     await waitFor(() => {
-      expect(screen.getByText(/DRYRUN_OK/i)).toBeInTheDocument()
+      expect(screen.getAllByText(/Chạy thử hợp lệ/i).length).toBeGreaterThan(0)
     })
 
     // Create Job modal -> sends Idempotency-Key
@@ -304,10 +304,10 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     // OUTCOME_UNKNOWN review
     fireEvent.click(screen.getByRole('button', { name: 'Đối soát kết quả' }))
     const reviewDialog = await screen.findByRole('dialog')
-    fireEvent.change(within(reviewDialog).getByPlaceholderText(/Nhập post_id/i), {
+    fireEvent.change(within(reviewDialog).getByPlaceholderText(/Nhập mã bài đăng/i), {
       target: { value: 'post_999' },
     })
-    fireEvent.click(within(reviewDialog).getByRole('button', { name: /Xác nhận đối soát/i }))
+    fireEvent.click(within(reviewDialog).getByRole('button', { name: /Xác nhận kết quả/i }))
     await waitFor(() => {
       expect(seenOutcomeDecision).toBe('PUBLISHED')
     })
@@ -725,9 +725,9 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     await screen.findByText('DeepLinkTarget video caption')
 
     // Execute dry-run -> open detail sheet -> cached transition stays visible even after overview refetch
-    fireEvent.click(screen.getByRole('button', { name: /Chạy thử \(Dry-run\)/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^Chạy thử$/i }))
     await waitFor(() => {
-      expect(screen.getByText(/DRYRUN_OK/i)).toBeInTheDocument()
+      expect(screen.getAllByText(/Chạy thử hợp lệ/i).length).toBeGreaterThan(0)
     })
     fireEvent.click(screen.getByRole('button', { name: 'Xem chi tiết bài đăng' }))
     await waitFor(() => {
