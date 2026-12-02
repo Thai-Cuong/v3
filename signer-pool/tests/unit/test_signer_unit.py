@@ -141,6 +141,41 @@ def test_12_hardware_templates_and_3layer_tags() -> None:
         for locked_tag, expected_hash in dg.LOCKED_APK_INTEGRITY_HASH_TAGS.items():
             assert tags[locked_tag] == expected_hash
 
+    # Non-Qualcomm templates must not carry Qualcomm Adreno driver fingerprints
+    for non_qcom in ("samsung_a54_SM_A546E", "samsung_a55_SM_A556E", "vivo_x100_pro_V2309A", "google_pixel_8_pro"):
+        meta = dg.HARDWARE_TEMPLATES[non_qcom]
+        assert "GIT@0c393b63cf" not in meta["gl_version"]
+        assert "EV031.36.08.33" not in meta["vk_driver_info"]
+
+    # hw_key="auto" / allocate_hw_for_seed must pick strictly from live-verified 76B Qualcomm templates
+    for seed in (1, 42, 1001, 6638062355, 15483421273):
+        picked = dg.allocate_hw_for_seed(seed)
+        assert picked in dg.LIVE_VERIFIED_76B_HW_KEYS
+
+
+def test_validate_seed_id_accepts_64bit_shopee_uids_and_rejects_invalid(tmp_path: Path) -> None:
+    pool = _load_pool_server({"SVS_PROFILES_DIR": str(tmp_path / "profiles")})
+
+    # Standard 32-bit int stays unchanged
+    assert pool._validate_seed_id(1001) == (1001, None)
+    assert pool._validate_seed_id("2026") == (2026, None)
+
+    # Real 64-bit Shopee SPC_U UIDs (str & int) fold deterministically into 1..2_147_483_647
+    val_str, err_str = pool._validate_seed_id("6638062355")
+    val_int, err_int = pool._validate_seed_id(6638062355)
+    assert err_str is None and err_int is None
+    assert val_str == val_int
+    assert val_str is not None and 1 <= val_str <= 2_147_483_647
+
+    val2, err2 = pool._validate_seed_id("15483421273")
+    assert err2 is None and val2 is not None and 1 <= val2 <= 2_147_483_647
+    assert val2 != val_str
+
+    # Reject bool, <= 0, non-numeric strings, floats
+    for bad in (True, False, 0, -1, "-100", "abc", "12.34", 12.34, []):
+        res, err = pool._validate_seed_id(bad)
+        assert res is None and err == "invalid_seed_id"
+
 
 def test_path_traversal_and_output_dir_guards(tmp_path: Path) -> None:
     profiles_dir = tmp_path / "profiles"

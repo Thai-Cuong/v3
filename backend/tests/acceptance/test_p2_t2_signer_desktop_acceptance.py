@@ -10,14 +10,21 @@ cross-module wire & lifecycle contracts with `desktop/` (`ShopeeVideo.exe` Go) a
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import importlib.util
 import json
+import os
+import random
 import socket
+import subprocess
+import sys
+import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -60,7 +67,9 @@ from app.services.tunnel_proxy_client import (
 )
 from app.workers.profile_prewarmer import (
     HARDWARE_TEMPLATES,
+    LIVE_VERIFIED_76B_HW_KEYS,
     PROFILE_NAME_RE,
+    pick_weighted_hw_key,
     run_profile_prewarmer,
 )
 from tests.conftest import V3_ROOT, UserFactory
@@ -1089,3 +1098,376 @@ async def test_r1_tc24_internal_rpc_auth_tiered_timeouts_and_error_propagation(
         )
     assert timeout_exc.value.status_code == 504
     assert timeout_exc.value.code == "DESKTOP_RPC_TIMEOUT"
+
+
+# =============================================================================
+# Wave 2 R2 Remediation Verification (#88):
+#   1. `_validate_seed_id` deterministic 64-bit Shopee UID folding & strict guards
+#   2. `device_gen_3layer.py` non-Qualcomm GPU/Vulkan cleanup + `LIVE_VERIFIED_76B_HW_KEYS`
+#      verified live on real `pool_server.py` subprocess + PG16 `run_profile_prewarmer`
+#   3. `desktop` Go V3 CORS origins (`5176..8103`) & `EffectiveWebURL` V3 port mapping
+# =============================================================================
+
+
+def _load_signer_pool_module(
+    module_filename: str,
+    env_overrides: dict[str, str] | None = None,
+) -> Any:
+    pool_dir = V3_ROOT / "signer-pool"
+    mod_path = pool_dir / module_filename
+    saved: dict[str, str | None] = {}
+    added_sys_path = False
+    if str(pool_dir) not in sys.path:
+        sys.path.insert(0, str(pool_dir))
+        added_sys_path = True
+    if env_overrides:
+        for k, v in env_overrides.items():
+            saved[k] = os.environ.get(k)
+            os.environ[k] = v
+    try:
+        spec = importlib.util.spec_from_file_location(
+            f"_r1_{mod_path.stem}_{time.time_ns()}",
+            mod_path,
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+        if added_sys_path and str(pool_dir) in sys.path:
+            sys.path.remove(str(pool_dir))
+
+
+def _decode_token_b1_len(token_text: str) -> int:
+    parts = token_text.strip().split("|")
+    assert len(parts) >= 5, f"Malformed riskToken: {token_text!r}"
+    p1 = parts[1]
+    padded = p1 + ("=" * ((-len(p1)) % 4))
+    return len(base64.b64decode(padded))
+
+
+def test_r1_r2fix_validate_seed_id_and_non_qualcomm_template_metadata(
+    tmp_path: Path,
+) -> None:
+    pool_mod = _load_signer_pool_module(
+        "pool_server.py",
+        {"SVS_PROFILES_DIR": str(tmp_path / "profiles_seed_check")},
+    )
+    dg_mod = _load_signer_pool_module("device_gen_3layer.py")
+
+    validate_seed = pool_mod._validate_seed_id
+
+    # 1. Empty / None defaults cleanly to 1001
+    for empty_val in (None, "", "   "):
+        assert validate_seed(empty_val) == (1001, None)
+
+    # 2. Standard 32-bit positive integers & numeric strings stay exact
+    assert validate_seed(1) == (1, None)
+    assert validate_seed("1") == (1, None)
+    assert validate_seed(2026) == (2026, None)
+    assert validate_seed("2026") == (2026, None)
+    assert validate_seed(2_147_483_647) == (2_147_483_647, None)
+    assert validate_seed("2147483647") == (2_147_483_647, None)
+
+    # 3. Real 64-bit Shopee SPC_U UIDs (both str & int) fold deterministically & idempotently
+    s1_str, e1_str = validate_seed("6638062355")
+    s1_pad, e1_pad = validate_seed("  6638062355  ")
+    s1_int, e1_int = validate_seed(6638062355)
+    assert e1_str is None and e1_pad is None and e1_int is None
+    assert s1_str == s1_int == s1_pad
+    assert isinstance(s1_int, int) and 1 <= s1_int <= 2_147_483_647
+    # Worker re-validation must be idempotent (never double-folding)
+    assert validate_seed(s1_int) == (s1_int, None)
+
+    s2_str, e2_str = validate_seed("15483421273")
+    s2_int, e2_int = validate_seed(15483421273)
+    assert e2_str is None and e2_int is None
+    assert s2_str == s2_int
+    assert isinstance(s2_int, int) and 1 <= s2_int <= 2_147_483_647
+    assert s2_int != s1_int
+    assert validate_seed(s2_int) == (s2_int, None)
+
+    s_max64, e_max64 = validate_seed("9223372036854775807")
+    s_max64_i, e_max64_i = validate_seed(9_223_372_036_854_775_807)
+    assert e_max64 is None and e_max64_i is None and s_max64 == s_max64_i
+    assert isinstance(s_max64, int) and 1 <= s_max64 <= 2_147_483_647
+
+    # 4. Reject bool, <= 0, > int64 max, floats, and garbage strings
+    bad_seeds: list[Any] = [
+        True,
+        False,
+        0,
+        -1,
+        "0",
+        "-6638062355",
+        "abc",
+        "6638062355abc",
+        "12.34",
+        12.34,
+        9_223_372_036_854_775_808,
+        "9223372036854775808",
+        [],
+        {},
+    ]
+    for bad_seed in bad_seeds:
+        got_val, got_err = validate_seed(bad_seed)
+        assert got_val is None and got_err == "invalid_seed_id", f"Expected reject for {bad_seed!r}"
+
+    # 5. Non-Qualcomm templates cleaned of Qualcomm Adreno fingerprints + LIVE_VERIFIED_76B_HW_KEYS parity
+    dg_templates: dict[str, dict[str, Any]] = dg_mod.HARDWARE_TEMPLATES
+    dg_live_keys: tuple[str, ...] = tuple(dg_mod.LIVE_VERIFIED_76B_HW_KEYS)
+    allocate_hw = dg_mod.allocate_hw_for_seed
+
+    assert len(dg_templates) == 12
+    assert sum(int(m["weight_pct"]) for m in dg_templates.values()) == 100
+    assert dg_live_keys == LIVE_VERIFIED_76B_HW_KEYS
+    assert len(dg_live_keys) == 8
+
+    non_qualcomm_keys = (
+        "samsung_a54_SM_A546E",
+        "samsung_a55_SM_A556E",
+        "vivo_x100_pro_V2309A",
+        "google_pixel_8_pro",
+    )
+    for nq_key in non_qualcomm_keys:
+        meta = dg_templates[nq_key]
+        assert meta["gpu_vendor"] != "Qualcomm"
+        for qcom_marker in ("GIT@0c393b63cf", "I94e2bd5684", "EV031.36.08.33", "Adreno"):
+            assert qcom_marker not in str(meta["gl_version"]), f"{nq_key} gl_version leaked {qcom_marker}"
+            assert qcom_marker not in str(meta["vk_driver_info"]), f"{nq_key} vk_driver_info leaked {qcom_marker}"
+            assert qcom_marker not in str(meta["gpu_renderer"]), f"{nq_key} gpu_renderer leaked {qcom_marker}"
+
+    for qk in dg_live_keys:
+        assert dg_templates[qk]["hardware"] == "qcom"
+        assert dg_templates[qk]["gpu_vendor"] == "Qualcomm"
+
+    for probe_seed in (*range(1, 201), s1_int, s2_int):
+        assert allocate_hw(probe_seed) in dg_live_keys
+
+    rng = random.Random(20261202)
+    for _ in range(200):
+        assert pick_weighted_hw_key(rng) in LIVE_VERIFIED_76B_HW_KEYS
+
+
+async def test_r1_r2fix_real_pool_server_64bit_uid_fallback_and_prewarmer_76b(
+    tmp_path: Path,
+    db_session: AsyncSession,
+) -> None:
+    profiles_dir = tmp_path / "r1_live_pool_profiles"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    pool_dir = V3_ROOT / "signer-pool"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    rpc_secret = "r1_pool_ephemeral_" + uuid.uuid4().hex[:12]
+    env = os.environ.copy()
+    env.update(
+        {
+            "SVS_SIGNER_HOST": "127.0.0.1",
+            "SVS_SIGNER_PORT": str(port),
+            "SIGNER_POOL_SECRET": rpc_secret,
+            "SVS_PROFILES_DIR": str(profiles_dir),
+            "SVS_SIGNER_WORKERS": "1",
+            "SVS_PROVISION_WORKERS": "1",
+            "SVS_MAX_SIGNS_PER_WORKER": "100",
+        }
+    )
+
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-u",
+        str(pool_dir / "pool_server.py"),
+        cwd=str(pool_dir),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.returncode is not None:
+                out_b, err_b = await proc.communicate()
+                pytest.fail(
+                    f"pool_server.py exited early ({proc.returncode}): "
+                    f"out={out_b.decode('utf-8', errors='replace')!r} "
+                    f"err={err_b.decode('utf-8', errors='replace')!r}"
+                )
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.25)
+                if probe.connect_ex(("127.0.0.1", port)) == 0:
+                    ready = True
+                    break
+            await asyncio.sleep(0.15)
+        assert ready, f"pool_server.py failed to listen on 127.0.0.1:{port}"
+
+        real_client = SignerClient(host="127.0.0.1", port=port, secret=rpc_secret)
+        try:
+            # 1. Invalid seed_id values must be rejected eagerly by live pool_server.py
+            bad_rpc_seeds: list[str | int] = [0, -9, "not_numeric_uid"]
+            for bad_seed in bad_rpc_seeds:
+                with pytest.raises(SignerClientError) as bad_exc:
+                    await real_client.provision_profile(
+                        profile_name="r1_bad_seed_prof",
+                        seed_id=bad_seed,
+                        hw_key="auto",
+                    )
+                assert bad_exc.value.code == "invalid_seed_id"
+
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(
+                    (
+                        json.dumps(
+                            {
+                                "action": "provision_profile",
+                                "secret": rpc_secret,
+                                "input": {
+                                    "profile_name": "r1_bool_seed_prof",
+                                    "seed_id": True,
+                                    "hw_key": "auto",
+                                },
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                await writer.drain()
+                raw_bool_resp = await asyncio.wait_for(reader.readline(), timeout=5.0)
+                assert json.loads(raw_bool_resp.decode("utf-8")) == {
+                    "ok": False,
+                    "error": "invalid_seed_id",
+                }
+            finally:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+
+            # 2. Exact cold/empty-pool fallback call shape with real 64-bit Shopee UID > 2_147_483_647 + hw_key="auto"
+            verified_models = {HARDWARE_TEMPLATES[k]["model"] for k in LIVE_VERIFIED_76B_HW_KEYS}
+            prov = await real_client.provision_profile(
+                profile_name="r1_uid_6638062355",
+                seed_id="6638062355",
+                hw_key="auto",
+                spc_f="",
+            )
+            assert prov["ok"] is True, f"Real 64-bit UID fallback provision failed: {prov}"
+            assert prov["b1_len"] == 76
+            assert prov["is_3layer_76b"] is True
+            assert prov["search_ready"] is True
+            assert prov["device_model"] in verified_models
+
+            tok_file = profiles_dir / "r1_uid_6638062355" / "device_token.txt"
+            assert tok_file.is_file()
+            assert _decode_token_b1_len(tok_file.read_text(encoding="utf-8")) == 76
+
+            # 3. Real `run_profile_prewarmer` against live `pool_server.py` + real PG16 (`svs_app` NOBYPASSRLS)
+            prewarm_res = await run_profile_prewarmer(
+                min_ready=1,
+                target_ready=1,
+                max_batch=1,
+                signer_client=real_client,
+                session_factory=get_session_factory(),
+                pause_sec=0.0,
+            )
+            assert prewarm_res["provisioned"] == 1
+            assert prewarm_res["failed"] == 0
+            assert prewarm_res["ready_after"] == 1
+
+            db_session.expire_all()
+            pw_row = (await db_session.execute(select(PrewarmedProfile))).scalar_one()
+            assert pw_row.status == "READY"
+            assert pw_row.b1_len == 76
+            assert pw_row.hw_key in LIVE_VERIFIED_76B_HW_KEYS
+
+            # 4. Sign request against the newly provisioned 64-bit UID fallback profile
+            signed = await real_client.sign_request(
+                profile_name="r1_uid_6638062355",
+                url="https://sv.shopee.vn/api/v2/user/detail",
+                body_b64="",
+            )
+            assert signed["ok"] is True
+            assert "x-sap-ri" in signed["headers"]
+            assert "af-ac-enc-dat" in signed["headers"]
+        finally:
+            await real_client.close()
+    finally:
+        with suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+
+    for _ in range(25):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as chk:
+            chk.settimeout(0.2)
+            if chk.connect_ex(("127.0.0.1", port)) != 0:
+                break
+        await asyncio.sleep(0.1)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as chk_final:
+        chk_final.settimeout(0.2)
+        assert chk_final.connect_ex(("127.0.0.1", port)) != 0, f"Port {port} still bound after teardown"
+
+
+def test_r1_r2fix_desktop_go_v3_cors_whitelist_and_effective_web_url(
+    tmp_path: Path,
+) -> None:
+    desktop_dir = V3_ROOT / "desktop"
+    server_go = (desktop_dir / "internal" / "localhttp" / "server.go").read_text(encoding="utf-8")
+    store_go = (desktop_dir / "internal" / "config" / "store.go").read_text(encoding="utf-8")
+
+    # 1. Verify all 8 V3 dev/QA ports on both 127.0.0.1 and localhost in `isAllowedLocalCORSOrigin`
+    required_v3_ports = (5176, 5177, 5181, 5182, 8000, 8101, 8102, 8103)
+    for v3_port in required_v3_ports:
+        for host in ("127.0.0.1", "localhost"):
+            origin_literal = f'"http://{host}:{v3_port}"'
+            assert origin_literal in server_go, f"Missing V3 dev CORS origin {origin_literal} in server.go"
+
+    # 2. Verify V3 API-to-Vite web URL mappings in `EffectiveWebURL`
+    for expected_snippet in (
+        'case "8000":',
+        '"http://127.0.0.1:5176"',
+        '"8101"',
+        '"8103"',
+        '"http://127.0.0.1:5181"',
+        'case "8102":',
+        '"http://127.0.0.1:5182"',
+    ):
+        assert expected_snippet in store_go, f"Missing {expected_snippet} in store.go EffectiveWebURL"
+
+    # 3. Execute real Go unit tests for `localhttp` and `config`
+    go_test_proc = subprocess.run(
+        ["go", "test", "-v", "./internal/localhttp", "./internal/config"],
+        cwd=str(desktop_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert go_test_proc.returncode == 0, f"Go localhttp/config tests failed:\n{go_test_proc.stdout}"
+
+    # 4. Compile `-tags dev` binary (used by R2 Live E2E) and verify PE `MZ` header without launching global mutex
+    dev_exe = tmp_path / "ShopeeVideo_dev.exe"
+    go_build_proc = subprocess.run(
+        ["go", "build", "-tags", "dev", "-o", str(dev_exe), "./cmd/shopeevideo"],
+        cwd=str(desktop_dir),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert go_build_proc.returncode == 0, f"`go build -tags dev` failed:\n{go_build_proc.stdout}"
+    assert dev_exe.is_file() and dev_exe.read_bytes()[:2] == b"MZ"
+

@@ -218,6 +218,21 @@ func TestStoreEffectiveWebURLAndPersistence(t *testing.T) {
 			want:      "http://127.0.0.1:5174",
 		},
 		{
+			name:      "local_v3_8000_maps_to_vite_5176",
+			serverURL: "http://127.0.0.1:8000",
+			want:      "http://127.0.0.1:5176",
+		},
+		{
+			name:      "local_v3_8101_maps_to_vite_5181",
+			serverURL: "http://127.0.0.1:8101",
+			want:      "http://127.0.0.1:5181",
+		},
+		{
+			name:      "local_v3_8102_maps_to_vite_5182",
+			serverURL: "http://127.0.0.1:8102",
+			want:      "http://127.0.0.1:5182",
+		},
+		{
 			name:      "prod_https_uses_server_url_when_web_url_empty",
 			serverURL: "https://shopeevideo.duckdns.org/",
 			want:      "https://shopeevideo.duckdns.org",

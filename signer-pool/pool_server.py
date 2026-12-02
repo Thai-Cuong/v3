@@ -233,14 +233,32 @@ def _validate_body(inp: dict[str, Any]) -> tuple[bytes | None, str | None]:
     return encoded, None
 
 
+_MAX_SEED_ID_32 = 2_147_483_647
+_MAX_SEED_ID_64 = 9_223_372_036_854_775_807
+
+
 def _validate_seed_id(raw_seed: Any) -> tuple[int | None, str | None]:
     if raw_seed is None or raw_seed == "":
         return 1001, None
-    if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+    if isinstance(raw_seed, bool):
         return None, "invalid_seed_id"
-    if raw_seed < 1 or raw_seed > 2_147_483_647:
+    if isinstance(raw_seed, str):
+        s = raw_seed.strip()
+        if not s:
+            return 1001, None
+        if not s.isdigit():
+            return None, "invalid_seed_id"
+        val = int(s)
+    elif isinstance(raw_seed, int):
+        val = raw_seed
+    else:
         return None, "invalid_seed_id"
-    return raw_seed, None
+    if val < 1 or val > _MAX_SEED_ID_64:
+        return None, "invalid_seed_id"
+    if val > _MAX_SEED_ID_32:
+        folded = (int(hashlib.sha256(str(val).encode("utf-8")).hexdigest()[:8], 16) % (_MAX_SEED_ID_32 - 1)) + 1
+        return folded, None
+    return val, None
 
 
 def _validate_sign_request_input(inp: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
