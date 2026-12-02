@@ -79,8 +79,17 @@ func (s *Store) EffectiveWebURL() string {
 	}
 	if u, err := url.Parse(srv); err == nil && strings.EqualFold(u.Scheme, "http") {
 		host := strings.ToLower(u.Hostname())
-		if (host == "127.0.0.1" || host == "localhost") && u.Port() == "8080" {
-			return "http://127.0.0.1:5174"
+		if host == "127.0.0.1" || host == "localhost" {
+			switch u.Port() {
+			case "8080":
+				return "http://127.0.0.1:5174"
+			case "8000":
+				return "http://127.0.0.1:5176"
+			case "8101", "8103":
+				return "http://127.0.0.1:5181"
+			case "8102":
+				return "http://127.0.0.1:5182"
+			}
 		}
 	}
 	return srv

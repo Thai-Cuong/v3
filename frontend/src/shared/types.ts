@@ -127,7 +127,9 @@ export interface DesktopDeviceInfo {
   app_version?: string
   preview_token?: string
   preview_addr?: string
-  connected_at: string
+  connected_at?: string | null
+  last_seen_at?: string | null
+  created_at?: string
   online: boolean
   active_jobs?: number
 }

@@ -457,6 +457,9 @@ func serveWSLoop(ctx context.Context, ws *websocket.Conn, store *media.AssetStor
 	for {
 		mt, raw, err := ws.ReadMessage()
 		if err != nil {
+			if closeErr, ok := err.(*websocket.CloseError); ok && (closeErr.Code == 4001 || closeErr.Code == 4003) {
+				return fmt.Errorf("%w: ws close %d", ErrAuthRevoked, closeErr.Code)
+			}
 			return err
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(wsPongWait))

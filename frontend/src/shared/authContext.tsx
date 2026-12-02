@@ -2,7 +2,14 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useS
 import { useQueryClient } from '@tanstack/react-query'
 import { apiRequest, getAccessToken, refreshSession, setAccessToken, setOnSessionExpired } from '@/api/client'
 import { AUTH_ME_QUERY_KEY, useMeQuery, type MeResponse } from '@/api/queries/auth'
-import { buildLocalMediaUrl, DEFAULT_LOCAL_PREVIEW_BASE } from '@/shared/localPreview'
+import { useDesktopDevices } from '@/api/queries/desktop'
+import {
+  buildLocalMediaUrl,
+  clearLocalPreviewSession,
+  DEFAULT_LOCAL_PREVIEW_BASE,
+  syncLocalPreviewSession,
+} from '@/shared/localPreview'
+import { useRealtime } from '@/shared/realtime'
 import { pathForRoute, routeFromLocation, type RouteQueryParams } from '@/shared/router'
 import type {
   AuthUser,
@@ -21,6 +28,8 @@ export interface AuthContextValue {
   navigate: (next: NavRoute, query?: RouteQueryParams) => void
   backendOnline: boolean
   desktopOnline: boolean
+  desktopOnlineCount: number
+  maxDesktopDevices: number
   desktopDevices: DesktopDeviceInfo[]
   previewToken: string
   previewAddr: string
@@ -72,7 +81,6 @@ export function AuthProvider({
     initialRoute ?? routeFromLocation(window.location.pathname, window.location.hash)
   )
   const [backendOnline, setBackendOnline] = useState(true)
-  const [desktopDevices, setDesktopDevices] = useState<DesktopDeviceInfo[]>([])
   const [toasts, setToasts] = useState<ToastItem[]>([])
   const [videoPreview, setVideoPreview] = useState<VideoPreviewRequest | null>(null)
   const [commandOpen, setCommandOpen] = useState(false)
@@ -85,6 +93,15 @@ export function AuthProvider({
   const user: AuthUser | null = meQuery.data?.user ?? manualUser
   const quota: QuotaStatus | null = meQuery.data?.quota ?? manualQuota
   const booting = !refreshChecked || (meEnabled && meQuery.isPending && !user)
+
+  const desktopDevicesQuery = useDesktopDevices(false)
+  const desktopDevices: DesktopDeviceInfo[] = useMemo(
+    () => (user ? desktopDevicesQuery.data?.items ?? [] : []),
+    [user, desktopDevicesQuery.data?.items]
+  )
+  const maxDesktopDevices = desktopDevicesQuery.data?.max_desktop_devices ?? 1
+
+  useRealtime(Boolean(user) && Boolean(getAccessToken()))
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -119,7 +136,7 @@ export function AuthProvider({
       setManualUser(null)
       setManualQuota(null)
       setMeEnabled(false)
-      setDesktopDevices([])
+      clearLocalPreviewSession()
       qc.clear()
     })
     return () => setOnSessionExpired(null)
@@ -185,15 +202,28 @@ export function AuthProvider({
       setManualUser(null)
       setManualQuota(null)
       setMeEnabled(false)
-      setDesktopDevices([])
+      clearLocalPreviewSession()
       qc.clear()
     }
   }, [qc])
 
   const activeDevice = useMemo(() => desktopDevices.find((d) => d.online) ?? null, [desktopDevices])
+  const desktopOnlineCount = useMemo(
+    () => desktopDevices.filter((d) => d.online).length,
+    [desktopDevices]
+  )
   const desktopOnline = activeDevice !== null
   const previewToken = activeDevice?.preview_token ?? ''
   const previewAddr = activeDevice?.preview_addr || DEFAULT_LOCAL_PREVIEW_BASE
+
+  useEffect(() => {
+    if (activeDevice) {
+      syncLocalPreviewSession(activeDevice.preview_addr || DEFAULT_LOCAL_PREVIEW_BASE, activeDevice.preview_token || '')
+    } else {
+      clearLocalPreviewSession()
+    }
+  }, [activeDevice])
+
   const localMediaUrl = useCallback(
     (assetId: string) => buildLocalMediaUrl(assetId, previewToken, previewAddr),
     [previewToken, previewAddr]
@@ -208,6 +238,8 @@ export function AuthProvider({
       navigate,
       backendOnline,
       desktopOnline,
+      desktopOnlineCount,
+      maxDesktopDevices,
       desktopDevices,
       previewToken,
       previewAddr,
@@ -240,6 +272,8 @@ export function AuthProvider({
       navigate,
       backendOnline,
       desktopOnline,
+      desktopOnlineCount,
+      maxDesktopDevices,
       desktopDevices,
       previewToken,
       previewAddr,
