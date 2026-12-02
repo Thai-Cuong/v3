@@ -5,8 +5,113 @@ import { AUTH_ME_QUERY_KEY } from './auth'
 
 export type MatchingTableRow = components['schemas']['MatchingTableRow']
 export type MatchingTableResponse = components['schemas']['MatchingTableResponse']
-export type MatchedShopeeItem = components['schemas']['MatchedShopeeItem']
+export type MatchedShopeeItem = components['schemas']['MatchedShopeeItem'] & {
+  images?: string[]
+}
 export type CropBoxSchema = components['schemas']['CropBoxSchema']
+
+export interface DetectedBoundingBox {
+  x: number
+  y: number
+  w: number
+  h: number
+  score?: number
+  label?: string
+}
+
+export interface DetectBoxesRequest {
+  image_url?: string
+  tiktok_product_id?: string
+  image_index?: number
+  account_id?: string | null
+  target_machine_id?: string | null
+}
+
+export interface DetectBoxesResponse {
+  image_url: string
+  cached: boolean
+  boxes: DetectedBoundingBox[]
+}
+
+export interface ShopeeItemImagesResponse {
+  shop_id: string
+  item_id: string
+  images: string[]
+  source: string
+}
+
+function clampUnit(n: number): number {
+  if (!Number.isFinite(n)) return 0
+  return Math.max(0, Math.min(1, Number(n.toFixed(4))))
+}
+
+export function normalizeDetectedBoxes(raw: Record<string, unknown> | null | undefined): DetectBoxesResponse {
+  const imageUrl = typeof raw?.image_url === 'string' ? raw.image_url : ''
+  const cached = Boolean(raw?.cached)
+  const imgW = typeof raw?.img_w === 'number' && raw.img_w > 0 ? raw.img_w : 0
+  const imgH = typeof raw?.img_h === 'number' && raw.img_h > 0 ? raw.img_h : 0
+  const rawBoxes = Array.isArray(raw?.boxes) ? (raw.boxes as Record<string, unknown>[]) : []
+  const boxes: DetectedBoundingBox[] = []
+
+  for (const b of rawBoxes) {
+    if (!b || typeof b !== 'object') continue
+    let x = 0
+    let y = 0
+    let w = 0
+    let h = 0
+
+    const hasNormalizedLT =
+      typeof b.left === 'number' &&
+      typeof b.top === 'number' &&
+      typeof b.width === 'number' &&
+      typeof b.height === 'number' &&
+      b.left <= 1 &&
+      b.top <= 1 &&
+      b.width <= 1 &&
+      b.height <= 1
+
+    if (hasNormalizedLT) {
+      x = Number(b.left)
+      y = Number(b.top)
+      w = Number(b.width)
+      h = Number(b.height)
+    } else if (
+      typeof b.x === 'number' &&
+      typeof b.y === 'number' &&
+      typeof b.w === 'number' &&
+      typeof b.h === 'number'
+    ) {
+      if (b.x <= 1 && b.y <= 1 && b.w <= 1 && b.h <= 1) {
+        x = b.x
+        y = b.y
+        w = b.w
+        h = b.h
+      } else if (imgW > 0 && imgH > 0) {
+        x = b.x / imgW
+        y = b.y / imgH
+        w = b.w / imgW
+        h = b.h / imgH
+      }
+    }
+
+    const cx = clampUnit(x)
+    const cy = clampUnit(y)
+    const cw = clampUnit(Math.min(w, 1 - cx))
+    const ch = clampUnit(Math.min(h, 1 - cy))
+    if (cw <= 0.01 || ch <= 0.01) continue
+
+    boxes.push({
+      x: cx,
+      y: cy,
+      w: cw,
+      h: ch,
+      score: typeof b.score === 'number' ? b.score : undefined,
+      label: typeof b.label === 'string' ? b.label : undefined,
+    })
+  }
+
+  return { image_url: imageUrl, cached, boxes }
+}
 export type MatchingSearchRequest = components['schemas']['MatchingSearchRequest']
 export type MatchingSearchResponse = components['schemas']['MatchingSearchResponse']
 export type BulkAutoMatchRequest = components['schemas']['BulkAutoMatchRequest']
@@ -243,4 +348,31 @@ export function useRefreshProductMedia() {
       void qc.invalidateQueries({ queryKey: MATCHING_QUERY_KEYS.root })
     },
   })
+}
+
+export function useDetectImageBoxes() {
+  return useMutation<DetectBoxesResponse, Error, DetectBoxesRequest>({
+    mutationFn: async (body) => {
+      const raw = await apiRequest<Record<string, unknown>>('/matching/detect-boxes', {
+        method: 'POST',
+        body,
+      })
+      return normalizeDetectedBoxes(raw)
+    },
+  })
+}
+
+export async function fetchShopeeItemImages(
+  shopId: string,
+  itemId: string
+): Promise<ShopeeItemImagesResponse> {
+  const raw = await apiRequest<Record<string, unknown>>(
+    `/matching/shopee-item/${encodeURIComponent(String(shopId))}/${encodeURIComponent(String(itemId))}/images`
+  )
+  return {
+    shop_id: String(raw?.shop_id ?? shopId),
+    item_id: String(raw?.item_id ?? itemId),
+    images: Array.isArray(raw?.images) ? (raw.images as string[]).filter(Boolean) : [],
+    source: typeof raw?.source === 'string' ? raw.source : 'db',
+  }
 }

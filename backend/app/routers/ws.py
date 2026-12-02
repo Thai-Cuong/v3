@@ -22,6 +22,7 @@ from app.core.redis_client import get_redis_queue
 from app.core.security import sha256_hex
 from app.models.auth import User
 from app.models.desktop import DesktopDevice
+from app.routers.system import push_concurrency_to_desktops
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.tunnel_hub import TunnelHub, get_tunnel_hub
 
@@ -125,11 +126,31 @@ async def _background_sync_assets(
     user_id: uuid.UUID,
     machine_id: str,
 ) -> None:
+    factory = get_session_factory()
+    # W7-6: Automatically push persisted user concurrency limits right after /ws/desktop handshake
+    try:
+        async with factory() as session:
+            await push_concurrency_to_desktops(
+                session,
+                user_id,
+                tunnel_hub,
+                target_machine_id=machine_id,
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug(
+            "push_concurrency_to_desktops failed for user=%s machine=%s: %s",
+            user_id,
+            machine_id,
+            exc,
+        )
+
     try:
         await tunnel_hub.sync_assets_on_connect(
             user_id=user_id,
             machine_id=machine_id,
-            session_factory=get_session_factory(),
+            session_factory=factory,
             realtime_hub=realtime_hub,
         )
     except asyncio.CancelledError:

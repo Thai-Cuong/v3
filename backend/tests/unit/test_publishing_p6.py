@@ -550,6 +550,7 @@ async def test_tc_6_1_future_day_d_quota_campaigns_excel_and_clean_captions(
             "caption_template": "{product_title} - {video_caption} {hashtags}",
             "auto_attach_product": True,
             "enabled": True,
+            "auto_schedule_today": False,
         },
     )
     assert camp1_resp.status_code == 201, camp1_resp.text
@@ -569,6 +570,7 @@ async def test_tc_6_1_future_day_d_quota_campaigns_excel_and_clean_captions(
             "caption_template": "{product_title} — xem ngay giỏ hàng {hashtags}",
             "auto_attach_product": True,
             "enabled": True,
+            "auto_schedule_today": False,
         },
     )
     assert camp2_resp.status_code == 201, camp2_resp.text

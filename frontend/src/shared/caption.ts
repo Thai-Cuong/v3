@@ -1,6 +1,6 @@
 export const SHOPEE_CAPTION_MAX_LEN = 150
 
-export const DEFAULT_CAPTION_TEMPLATE = '{product_title} — xem ngay giỏ hàng góc trái {hashtags}'
+export const DEFAULT_CAPTION_TEMPLATE = '{product_name} — xem ngay giỏ hàng góc trái {hashtags}'
 export const DEFAULT_HASHTAGS = '#shopeevideo #review #sanphamhay'
 
 export function normalizeHashtags(raw: string): string[] {
@@ -66,8 +66,8 @@ export function formatShopeeCaption(input: FormatCaptionInput): FormattedCaption
       const hasInlineTag = /#[\p{L}\p{N}_]+/u.test(out)
       if (!hasInlineTag) out = `${out} ${tags}`
     }
-    out = out.replace(/\{product_title\}/g, prod)
-    out = out.replace(/\{video_caption\}/g, vidCap)
+    out = out.replace(/\{(?:product_title|product_name)\}/g, prod)
+    out = out.replace(/\{(?:video_caption|video_desc)\}/g, vidCap)
     return out
       .replace(/\s+([—–\-|,.:;!?])/g, ' $1')
       .replace(/^[—–\-|,:;\s]+/, '')
@@ -80,8 +80,10 @@ export function formatShopeeCaption(input: FormatCaptionInput): FormattedCaption
 
   if (candidate.length > maxLength) {
     wasTrimmed = true
-    const hasProdToken = rawTemplate.includes('{product_title}')
-    const hasVidToken = rawTemplate.includes('{video_caption}')
+    const hasProdToken =
+      rawTemplate.includes('{product_title}') || rawTemplate.includes('{product_name}')
+    const hasVidToken =
+      rawTemplate.includes('{video_caption}') || rawTemplate.includes('{video_desc}')
 
     const emptyDynamic = renderWith('', '', tagsStr)
     const available = maxLength - emptyDynamic.length - (emptyDynamic.length > 0 ? 1 : 0)

@@ -595,7 +595,7 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
     // Press '/' to open GlobalCommandPalette -> Admin item is visible for admin
     fireEvent.keyDown(window, { key: '/' })
     const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText('Tìm kiếm nhanh')).toBeInTheDocument()
+    expect(within(dialog).getByText('Tìm kiếm & Điều hướng nhanh')).toBeInTheDocument()
     expect(within(dialog).getByText('Quản trị')).toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'Escape' })
 

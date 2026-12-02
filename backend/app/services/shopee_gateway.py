@@ -847,7 +847,7 @@ class ShopeeGateway:
         user: User,
         account: ShopeeAccount,
         *,
-        limit: int = 20,
+        limit: int = 50,
         page_context: str = "",
         target_machine_id: str | None = None,
     ) -> dict[str, Any]:
@@ -1021,12 +1021,12 @@ class ShopeeGateway:
                 if isinstance(entry, dict):
                     unread_total += _safe_int(entry.get("unread_count"), 0)
 
-        # video_view_tracking/01 (Signed)
+        # video_view_tracking/01 (Signed) — fetch full page 1 (up to 50 videos)
         timeline = await self.list_account_videos(
             session,
             user,
             account,
-            limit=20,
+            limit=50,
             target_machine_id=target_machine_id,
         )
 

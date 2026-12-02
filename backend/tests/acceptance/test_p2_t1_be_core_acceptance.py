@@ -73,11 +73,12 @@ from tests.conftest import BACKEND_DIR, UserFactory
 
 EXPECTED_V2_SECTION_COUNTS: list[tuple[str, int]] = [
     ("Thu thập TikTok", 3),
-    ("Đối sánh Shopee", 4),
+    ("Ghép sản phẩm", 4),
     ("Video Mix & FFmpeg", 19),
     ("Đăng & Lịch Shopee", 9),
     ("Tài khoản Shopee", 1),
     ("Lưu trữ & Cảnh báo", 3),
+    ("Hiệu năng & Tự động hóa", 6),
 ]
 
 EXPECTED_V2_39_KEYS: tuple[str, ...] = (
@@ -120,6 +121,12 @@ EXPECTED_V2_39_KEYS: tuple[str, ...] = (
     "storage.retention_days",
     "storage.max_backups",
     "alerts.webhook_url",
+    "download.max_concurrency",
+    "mix.max_concurrency",
+    "publish.max_concurrency",
+    "sync.max_concurrency",
+    "pipeline.auto_prepare_on_match",
+    "pipeline.auto_prepare_no_cart_videos",
 )
 
 
@@ -224,11 +231,11 @@ async def test_r1_settings_39_v2_parity_optimistic_locking_validation_and_force_
     assert role_row["rolsuper"] is False
     assert role_row["rolbypassrls"] is False
 
-    # 1. Exact 39 keys & 6 sections matching v2/server/internal/studio/settings_schema.go
+    # 1. Exact 45 keys & 7 sections (Wave 7)
     schema_resp = await async_client.get("/api/v3/settings/schema", headers=headers_a)
     assert schema_resp.status_code == 200
     s_json = schema_resp.json()
-    assert s_json["total"] == 39
+    assert s_json["total"] == 45
     assert tuple(item["key"] for item in s_json["items"]) == EXPECTED_V2_39_KEYS
     assert s_json["sections"] == [sec for sec, _ in EXPECTED_V2_SECTION_COUNTS]
     for sec_name, expected_cnt in EXPECTED_V2_SECTION_COUNTS:
@@ -913,7 +920,7 @@ async def test_r1_dynamic_wiring_broken_subimport_admin_suspend_and_live_uvicorn
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
             assert live_schema.status_code == 200
-            assert live_schema.json()["total"] == 39
+            assert live_schema.json()["total"] == 45
     finally:
         if proc.returncode is None:
             proc.terminate()

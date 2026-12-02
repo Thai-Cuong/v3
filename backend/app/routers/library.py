@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import math
@@ -16,7 +17,7 @@ from sqlalchemy import case, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db_session, with_tenant_tx
+from app.core.database import get_db_session, get_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.core.quota import quota_guard, vn_date_of, vn_today
 from app.models.auth import User
@@ -979,6 +980,24 @@ async def list_downloads(
     )
 
 
+async def _load_download_max_concurrency(session: AsyncSession, user_id: uuid.UUID) -> int:
+    raw = (
+        await session.execute(
+            select(UserSetting.value_json).where(
+                UserSetting.user_id == user_id,
+                UserSetting.key == "download.max_concurrency",
+            )
+        )
+    ).scalar_one_or_none()
+    if raw is None or isinstance(raw, bool):
+        return 3
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 3
+    return max(1, min(8, val))
+
+
 @router.post("/downloads", response_model=CreateDownloadsResponse, status_code=201)
 async def create_downloads(
     body: CreateDownloadsRequest,
@@ -1002,14 +1021,14 @@ async def create_downloads(
             message="Cần chọn ít nhất 1 video_id để tải về máy tính.",
         )
 
-    jobs_out: list[DownloadJobItem] = []
-    completed = 0
-    failed = 0
+    async with with_tenant_tx(session, user.id):
+        dl_conc = await _load_download_max_concurrency(session, user.id)
+    await session.commit()
 
-    for vid_id in vid_ids:
-        async with with_tenant_tx(session, user.id):
+    async def _process_one(work_session: AsyncSession, vid_id: str) -> DownloadJobItem:
+        async with with_tenant_tx(work_session, user.id):
             video = (
-                await session.execute(
+                await work_session.execute(
                     select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == vid_id)
                 )
             ).scalar_one_or_none()
@@ -1022,7 +1041,7 @@ async def create_downloads(
                 )
             ch_handle = ""
             if video.channel_id is not None:
-                ch = await session.get(TiktokChannel, video.channel_id)
+                ch = await work_session.get(TiktokChannel, video.channel_id)
                 if ch is not None:
                     ch_handle = ch.handle
             job = DownloadJob(
@@ -1031,13 +1050,13 @@ async def create_downloads(
                 device_machine_id=body.target_machine_id or "",
                 status="QUEUED",
             )
-            session.add(job)
-            await session.flush()
-            await session.refresh(job)
-        await session.commit()
+            work_session.add(job)
+            await work_session.flush()
+            await work_session.refresh(job)
+        await work_session.commit()
 
         final_job = await _execute_desktop_download(
-            session,
+            work_session,
             user,
             job,
             video,
@@ -1048,12 +1067,22 @@ async def create_downloads(
             target_machine_id=body.target_machine_id,
             refresh_url=body.refresh_url,
         )
-        if final_job.status == "COMPLETED":
-            completed += 1
-        else:
-            failed += 1
-        jobs_out.append(_serialize_download_job(final_job))
+        return _serialize_download_job(final_job)
 
+    if len(vid_ids) <= 1 or dl_conc <= 1:
+        jobs_out = [await _process_one(session, vid_id) for vid_id in vid_ids]
+    else:
+        sem = asyncio.Semaphore(dl_conc)
+        factory = get_session_factory()
+
+        async def _worker(vid_id: str) -> DownloadJobItem:
+            async with sem, factory() as worker_session:
+                return await _process_one(worker_session, vid_id)
+
+        jobs_out = list(await asyncio.gather(*(_worker(v) for v in vid_ids)))
+
+    completed = sum(1 for j in jobs_out if j.status == "COMPLETED")
+    failed = len(jobs_out) - completed
     return CreateDownloadsResponse(jobs=jobs_out, completed=completed, failed=failed)
 
 

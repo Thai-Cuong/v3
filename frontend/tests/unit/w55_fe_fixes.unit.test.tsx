@@ -345,7 +345,7 @@ describe('Wave 5.5 Frontend P1 Fixes (AUD-012, AUD-018, AUD-029, AUD-032, AUD-03
       fireEvent.click(titleEl)
 
       await waitFor(() => {
-        expect(screen.getByRole('button', { name: /Chạy nhanh Pipeline/i })).toBeInTheDocument()
+        expect(screen.getByRole('button', { name: /Làm mới link & ảnh bìa/i })).toBeInTheDocument()
       })
       expect(screen.queryByRole('link', { name: /Mở link nguồn/i })).not.toBeInTheDocument()
     })
@@ -562,7 +562,7 @@ describe('Wave 5.5 Frontend P1 Fixes (AUD-012, AUD-018, AUD-029, AUD-032, AUD-03
       const dialog = await screen.findByRole('dialog')
       // AUD-032: Caption template & hashtags come from /api/v3/settings
       const captionTextarea = within(dialog).getByRole('textbox', {
-        name: /Mẫu Caption/i,
+        name: /Mô tả bài đăng/i,
       }) as HTMLTextAreaElement
       await waitFor(() => {
         expect(captionTextarea.value).toBe('Săn ngay {product_title} {hashtags}')

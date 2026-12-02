@@ -90,7 +90,7 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
 
     const scheduleInvalidation = (eventType: string, payload?: Record<string, unknown>) => {
       if (PROGRESS_EVENTS_WITH_INTERMEDIATE_STATES.has(eventType)) {
-        const rawStatus = typeof payload?.status === 'string' ? payload.status.toUpperCase() : ''
+        const rawStatus = String(payload?.status ?? payload?.stage ?? '').toUpperCase()
         if (INTERMEDIATE_PROGRESS_STATUSES.has(rawStatus)) {
           return
         }

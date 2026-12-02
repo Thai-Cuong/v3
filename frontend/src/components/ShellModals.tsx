@@ -3,18 +3,30 @@ import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowRight,
+  CalendarClock,
   Check,
+  Clapperboard,
   Copy,
   Download,
+  EyeOff,
+  Film,
   KeyRound,
   Laptop,
+  LayoutDashboard,
   Link2,
   LoaderCircle,
   Plus,
   RefreshCw,
+  ScrollText,
   Search,
+  Settings,
+  Share2,
+  Shield,
   ShieldCheck,
+  Sparkles,
   Trash2,
+  Users,
 } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { useChangePasswordMutation } from '@/api/queries/auth'
@@ -35,26 +47,47 @@ interface QuickNavItem {
   id: NavRoute
   label: string
   description: string
+  icon: typeof LayoutDashboard
   adminOnly?: boolean
 }
 
 const QUICK_NAV_ITEMS: QuickNavItem[] = [
-  { id: 'dashboard', label: 'Tổng quan', description: 'KPI tổng hợp và tiến độ 5 bước vận hành' },
-  { id: 'accounts', label: 'Tài khoản Shopee', description: 'Quản lý Cookie Mobile, UID và hồ sơ thiết bị 76B' },
-  { id: 'channels', label: 'Kênh TikTok', description: 'Quản lý kênh nguồn TikTok và lịch quét video' },
-  { id: 'library', label: 'Thư viện video', description: 'Kho video TikTok đã thu thập và trạng thái tải MP4' },
-  { id: 'matching', label: 'Ghép sản phẩm', description: 'Đối sánh sản phẩm Shopee bằng ảnh và từ khóa' },
-  { id: 'studio', label: 'Video Mix Studio', description: 'Biến đổi video FFmpeg Android-Clean trên PC' },
-  { id: 'publishing', label: 'Đăng & Lịch', description: 'Lên lịch đăng, chiến dịch tự động và nhập Excel/Sheets' },
-  { id: 'logs', label: 'Nhật ký', description: 'Nhật ký hoạt động và theo dõi lỗi hệ thống' },
-  { id: 'settings', label: 'Cài đặt', description: '39 cấu hình vận hành chia theo 6 nhóm chuẩn' },
-  { id: 'admin', label: 'Quản trị', description: 'Quản lý người dùng, gói VIP, quota và khóa UID Shopee', adminOnly: true },
+  { id: 'dashboard', label: 'Tổng quan', description: 'Tiến độ vận hành và cảnh báo cần xử lý', icon: LayoutDashboard },
+  { id: 'accounts', label: 'Tài khoản Shopee', description: 'Quản lý Cookie, quyền giỏ hàng và mạng Proxy', icon: Users },
+  { id: 'channels', label: 'Kênh TikTok', description: 'Quản lý kênh nguồn TikTok và lịch quét video', icon: Share2 },
+  { id: 'library', label: 'Thư viện video', description: 'Kho video TikTok đã thu thập và trạng thái MP4', icon: Film },
+  { id: 'matching', label: 'Ghép sản phẩm', description: 'Tìm sản phẩm Shopee bằng ảnh tự bắt khung và từ khóa', icon: Search },
+  { id: 'studio', label: 'Video Mix Studio', description: 'Xử lý chống trùng video và so sánh trực tiếp trên máy tính', icon: Clapperboard },
+  { id: 'publishing', label: 'Đăng & Lịch', description: 'Lên lịch đăng, Lịch tự động và nhập Excel/Sheets', icon: CalendarClock },
+  { id: 'logs', label: 'Nhật ký', description: 'Nhật ký hoạt động và theo dõi lỗi hệ thống', icon: ScrollText },
+  { id: 'settings', label: 'Cài đặt', description: 'Cấu hình vận hành, luồng song song và tự chuẩn bị video', icon: Settings },
+  { id: 'admin', label: 'Quản trị', description: 'Quản lý người dùng, gói VIP và hạn mức hệ thống', icon: Shield, adminOnly: true },
 ]
 
+interface PaletteEntry {
+  id: string
+  group: string
+  title: string
+  subtitle: string
+  badge?: string
+  icon: typeof Search
+  action: () => void
+}
+
 export function GlobalCommandPalette() {
-  const { commandOpen, setCommandOpen, navigate, user } = useAuth()
+  const {
+    commandOpen,
+    setCommandOpen,
+    navigate,
+    user,
+    openDesktopModal,
+    openQuotaModal,
+    privacyMode,
+    togglePrivacyMode,
+  } = useAuth()
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [activeIdx, setActiveIdx] = useState(0)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -77,6 +110,7 @@ export function GlobalCommandPalette() {
   useEffect(() => {
     if (!commandOpen) {
       setDebouncedQuery('')
+      setActiveIdx(0)
       return
     }
     const timer = window.setTimeout(() => {
@@ -88,48 +122,202 @@ export function GlobalCommandPalette() {
   const searchQuery = useCommandSearch(debouncedQuery, commandOpen)
   const remoteResults = searchQuery.data
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return QUICK_NAV_ITEMS.filter((item) => {
-      if (item.adminOnly && user?.role !== 'admin') return false
-      if (!q) return true
-      return (
-        item.label.toLowerCase().includes(q) ||
-        item.description.toLowerCase().includes(q)
-      )
-    })
-  }, [query, user?.role])
-
-  const hasRemoteHits = Boolean(
-    remoteResults &&
-      (remoteResults.accounts.length > 0 ||
-        remoteResults.channels.length > 0 ||
-        remoteResults.videos.length > 0 ||
-        remoteResults.publish_jobs.length > 0 ||
-        remoteResults.matching_rows.length > 0)
-  )
-
-  const closeAndReset = () => {
+  const closeAndReset = useCallback(() => {
     setCommandOpen(false)
     setQuery('')
     setDebouncedQuery('')
+    setActiveIdx(0)
+  }, [setCommandOpen])
+
+  const entries = useMemo<PaletteEntry[]>(() => {
+    const q = query.trim().toLowerCase()
+    const list: PaletteEntry[] = []
+
+    QUICK_NAV_ITEMS.forEach((item) => {
+      if (item.adminOnly && user?.role !== 'admin') return
+      if (!q || item.label.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)) {
+        list.push({
+          id: `page_${item.id}`,
+          group: 'Điều hướng trang',
+          title: item.label,
+          subtitle: item.description,
+          icon: item.icon,
+          action: () => {
+            navigate(item.id)
+            closeAndReset()
+          },
+        })
+      }
+    })
+
+    const quickActions: PaletteEntry[] = [
+      {
+        id: 'act_desktop',
+        group: 'Thao tác nhanh',
+        title: 'Kiểm tra kết nối máy tính (ShopeeVideo.exe)',
+        subtitle: 'Xem thiết bị đang kết nối hoặc ghép nối máy tính mới',
+        icon: Laptop,
+        action: () => {
+          closeAndReset()
+          openDesktopModal()
+        },
+      },
+      {
+        id: 'act_quota',
+        group: 'Thao tác nhanh',
+        title: 'Xem hạn mức hôm nay & gói dịch vụ',
+        subtitle: 'Kiểm tra hạn mức quét TikTok và đăng Shopee trong ngày',
+        icon: ShieldCheck,
+        action: () => {
+          closeAndReset()
+          openQuotaModal()
+        },
+      },
+      {
+        id: 'act_new_auto_schedule',
+        group: 'Thao tác nhanh',
+        title: 'Tạo lịch tự động mới',
+        subtitle: 'Mở trang Đăng & Lịch để thiết lập lịch tự động theo khung giờ',
+        icon: Sparkles,
+        action: () => {
+          navigate('publishing', { q: '' })
+          closeAndReset()
+        },
+      },
+      {
+        id: 'act_privacy',
+        group: 'Thao tác nhanh',
+        title: privacyMode ? 'Tắt chế độ Riêng tư' : 'Bật chế độ Riêng tư (Ctrl+Shift+H)',
+        subtitle: 'Che mờ hoa hồng, doanh thu và ẩn các tab nhạy cảm',
+        icon: EyeOff,
+        action: () => {
+          togglePrivacyMode()
+          closeAndReset()
+        },
+      },
+    ]
+
+    quickActions.forEach((act) => {
+      if (!q || act.title.toLowerCase().includes(q) || act.subtitle.toLowerCase().includes(q)) {
+        list.push(act)
+      }
+    })
+
+    if (debouncedQuery.length > 0 && remoteResults) {
+      remoteResults.accounts.forEach((acc) => {
+        list.push({
+          id: `acc_${acc.id}`,
+          group: `Tài khoản Shopee (${remoteResults.accounts.length})`,
+          title: acc.name,
+          subtitle: `${acc.username ? `@${acc.username} · ` : ''}UID: ${acc.spc_u || '—'}`,
+          badge: acc.cookie_status === 'LIVE' ? 'Sống' : acc.cookie_status,
+          icon: Users,
+          action: () => {
+            navigate('accounts', { q: acc.spc_u || acc.name })
+            closeAndReset()
+          },
+        })
+      })
+      remoteResults.channels.forEach((ch) => {
+        list.push({
+          id: `ch_${ch.id}`,
+          group: `Kênh TikTok (${remoteResults.channels.length})`,
+          title: ch.display_name || `@${ch.handle}`,
+          subtitle: `@${ch.handle} · ${fmtInt(ch.video_count)} video`,
+          icon: Share2,
+          action: () => {
+            navigate('channels', { q: ch.handle })
+            closeAndReset()
+          },
+        })
+      })
+      remoteResults.videos.forEach((v) => {
+        list.push({
+          id: `vid_${v.video_id}`,
+          group: `Thư viện video (${remoteResults.videos.length})`,
+          title: v.caption || v.video_id,
+          subtitle: `@${v.handle || '—'} · ${v.local_status === 'MIXED' ? 'Đã Mix' : v.local_status === 'DOWNLOADED' ? 'Đã tải' : 'Chưa tải'}`,
+          icon: Film,
+          action: () => {
+            navigate('library', { q: v.video_id })
+            closeAndReset()
+          },
+        })
+      })
+      remoteResults.matching_rows.forEach((m) => {
+        list.push({
+          id: `mr_${m.product_id}`,
+          group: `Ghép sản phẩm (${remoteResults.matching_rows.length})`,
+          title: m.title || m.product_id,
+          subtitle: m.row_status === 'CONFIRMED' ? 'Đã ghép' : 'Chờ duyệt',
+          icon: Search,
+          action: () => {
+            navigate('matching', { q: m.title || m.product_id })
+            closeAndReset()
+          },
+        })
+      })
+      remoteResults.publish_jobs.forEach((job) => {
+        list.push({
+          id: `job_${job.id}`,
+          group: `Lịch đăng bài (${remoteResults.publish_jobs.length})`,
+          title: job.caption || job.video_id || job.id,
+          subtitle: `${job.account_name || '—'} · ${job.target_date}`,
+          icon: CalendarClock,
+          action: () => {
+            navigate('publishing', { q: job.account_name || job.video_id })
+            closeAndReset()
+          },
+        })
+      })
+    }
+
+    return list
+  }, [
+    query,
+    user?.role,
+    debouncedQuery,
+    remoteResults,
+    privacyMode,
+    navigate,
+    closeAndReset,
+    openDesktopModal,
+    openQuotaModal,
+    togglePrivacyMode,
+  ])
+
+  useEffect(() => {
+    setActiveIdx(0)
+  }, [query, debouncedQuery])
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      closeAndReset()
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      setActiveIdx((prev) => (entries.length > 0 ? (prev + 1) % entries.length : 0))
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      setActiveIdx((prev) => (entries.length > 0 ? (prev - 1 + entries.length) % entries.length : 0))
+    } else if (e.key === 'Enter' && entries[activeIdx]) {
+      e.preventDefault()
+      entries[activeIdx].action()
+    }
   }
 
   return (
     <Dialog
       open={commandOpen}
       onOpenChange={(open) => {
-        setCommandOpen(open)
-        if (!open) {
-          setQuery('')
-          setDebouncedQuery('')
-        }
+        if (!open) closeAndReset()
+        else setCommandOpen(true)
       }}
-      title="Tìm kiếm nhanh"
+      title="Tìm kiếm & Điều hướng nhanh"
       description="Chuyển nhanh tới bất kỳ chức năng hoặc tìm tài khoản, kênh, video, sản phẩm (hỗ trợ không dấu)."
       size="md"
     >
-      <div className="flex flex-col gap-3" data-testid="command-palette">
+      <div className="flex flex-col gap-3" data-testid="command-palette" onKeyDown={handleKeyDown}>
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
           <input
@@ -146,175 +334,81 @@ export function GlobalCommandPalette() {
           )}
         </div>
 
-        <div className="flex max-h-80 flex-col gap-2 overflow-y-auto" data-testid="command-palette-results">
-          {filtered.length > 0 && (
-            <div className="flex flex-col gap-0.5">
-              <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                Điều hướng trang
-              </div>
-              {filtered.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    navigate(item.id)
-                    closeAndReset()
-                  }}
-                  className="flex flex-col items-start rounded-lg px-3 py-2 text-left transition-colors hover:bg-surface-subtle"
-                >
-                  <span className="text-[13px] font-semibold text-ink">{item.label}</span>
-                  <span className="text-[12px] text-ink-muted">{item.description}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {debouncedQuery.length > 0 && remoteResults && remoteResults.accounts.length > 0 && (
-            <div className="flex flex-col gap-0.5">
-              <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                Tài khoản Shopee ({remoteResults.accounts.length})
-              </div>
-              {remoteResults.accounts.map((acc) => (
-                <button
-                  key={acc.id}
-                  type="button"
-                  onClick={() => {
-                    navigate('accounts', { q: acc.spc_u || acc.name })
-                    closeAndReset()
-                  }}
-                  className="flex items-center justify-between rounded-lg px-3 py-2 text-left transition-colors hover:bg-surface-subtle"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-semibold text-ink">{acc.name}</div>
-                    <div className="truncate text-[11.5px] text-ink-muted">
-                      {acc.username ? `@${acc.username} · ` : ''}UID: {acc.spc_u || '—'}
-                    </div>
-                  </div>
-                  <StatusText tone={acc.cookie_status === 'LIVE' ? 'success' : 'warning'}>
-                    {acc.cookie_status === 'LIVE' ? 'Sống' : acc.cookie_status}
-                  </StatusText>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {debouncedQuery.length > 0 && remoteResults && remoteResults.channels.length > 0 && (
-            <div className="flex flex-col gap-0.5">
-              <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                Kênh TikTok ({remoteResults.channels.length})
-              </div>
-              {remoteResults.channels.map((ch) => (
-                <button
-                  key={ch.id}
-                  type="button"
-                  onClick={() => {
-                    navigate('channels', { q: ch.handle })
-                    closeAndReset()
-                  }}
-                  className="flex items-center justify-between rounded-lg px-3 py-2 text-left transition-colors hover:bg-surface-subtle"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-semibold text-ink">
-                      {ch.display_name || `@${ch.handle}`}
-                    </div>
-                    <div className="truncate text-[11.5px] text-ink-muted">@{ch.handle}</div>
-                  </div>
-                  <span className="font-mono text-[11.5px] text-ink-muted">
-                    {fmtInt(ch.video_count)} video
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {debouncedQuery.length > 0 && remoteResults && remoteResults.videos.length > 0 && (
-            <div className="flex flex-col gap-0.5">
-              <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                Thư viện video ({remoteResults.videos.length})
-              </div>
-              {remoteResults.videos.map((v) => (
-                <button
-                  key={v.video_id}
-                  type="button"
-                  onClick={() => {
-                    navigate('library', { q: v.video_id })
-                    closeAndReset()
-                  }}
-                  className="flex flex-col items-start rounded-lg px-3 py-2 text-left transition-colors hover:bg-surface-subtle"
-                >
-                  <span className="line-clamp-1 text-[13px] font-semibold text-ink">
-                    {v.caption || v.video_id}
-                  </span>
-                  <span className="text-[11.5px] text-ink-muted">
-                    @{v.handle || '—'} · {v.local_status}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {debouncedQuery.length > 0 && remoteResults && remoteResults.matching_rows.length > 0 && (
-            <div className="flex flex-col gap-0.5">
-              <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                Sản phẩm ghép ({remoteResults.matching_rows.length})
-              </div>
-              {remoteResults.matching_rows.map((m) => (
-                <button
-                  key={m.product_id}
-                  type="button"
-                  onClick={() => {
-                    navigate('matching', { q: m.title || m.product_id })
-                    closeAndReset()
-                  }}
-                  className="flex items-center justify-between rounded-lg px-3 py-2 text-left transition-colors hover:bg-surface-subtle"
-                >
-                  <span className="truncate text-[13px] font-semibold text-ink">
-                    {m.title || m.product_id}
-                  </span>
-                  <span className="shrink-0 font-mono text-[11.5px] text-ink-muted">
-                    {m.row_status}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {debouncedQuery.length > 0 && remoteResults && remoteResults.publish_jobs.length > 0 && (
-            <div className="flex flex-col gap-0.5">
-              <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted">
-                Lịch đăng bài ({remoteResults.publish_jobs.length})
-              </div>
-              {remoteResults.publish_jobs.map((job) => (
-                <button
-                  key={job.id}
-                  type="button"
-                  onClick={() => {
-                    navigate('publishing', { q: job.account_name || job.video_id })
-                    closeAndReset()
-                  }}
-                  className="flex items-center justify-between rounded-lg px-3 py-2 text-left transition-colors hover:bg-surface-subtle"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-semibold text-ink">
-                      {job.caption || job.video_id || job.id}
-                    </div>
-                    <div className="truncate text-[11.5px] text-ink-muted">
-                      {job.account_name || '—'} · {job.target_date}
-                    </div>
-                  </div>
-                  <span className="shrink-0 font-mono text-[11.5px] text-ink-muted">
-                    {job.status}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {filtered.length === 0 && !hasRemoteHits && !searchQuery.isFetching && (
+        <div className="flex max-h-80 flex-col gap-0.5 overflow-y-auto" data-testid="command-palette-results">
+          {entries.length === 0 && !searchQuery.isFetching ? (
             <div className="py-6 text-center text-[12.5px] text-ink-muted">
               Không tìm thấy mục phù hợp với &ldquo;{query}&rdquo;.
             </div>
+          ) : (
+            entries.map((entry, idx) => {
+              const showHeader = idx === 0 || entries[idx - 1].group !== entry.group
+              const isActive = idx === activeIdx
+              const Icon = entry.icon
+              return (
+                <React.Fragment key={entry.id}>
+                  {showHeader && (
+                    <div className="mt-2 px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted first:mt-0">
+                      {entry.group}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    data-testid={`command-item-${entry.id}`}
+                    data-active={isActive ? 'true' : 'false'}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onClick={entry.action}
+                    className={cn(
+                      'flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors',
+                      isActive
+                        ? 'bg-brand-soft/75 text-ink'
+                        : 'text-ink-secondary hover:bg-surface-subtle'
+                    )}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <Icon className={cn('h-4 w-4 shrink-0', isActive ? 'text-brand' : 'text-ink-muted')} />
+                      <div className="min-w-0">
+                        <div className="truncate text-[13px] font-semibold text-ink">{entry.title}</div>
+                        <div className="truncate text-[11.5px] text-ink-muted">{entry.subtitle}</div>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {entry.badge && (
+                        <StatusText tone={entry.badge === 'Sống' ? 'success' : 'warning'}>
+                          {entry.badge}
+                        </StatusText>
+                      )}
+                      <ArrowRight
+                        className={cn(
+                          'h-3.5 w-3.5 shrink-0 transition-opacity',
+                          isActive ? 'text-brand opacity-100' : 'opacity-0'
+                        )}
+                      />
+                    </div>
+                  </button>
+                </React.Fragment>
+              )
+            })
           )}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2 text-[11.5px] text-ink-muted">
+          <div className="flex items-center gap-3">
+            <span>
+              <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">↑↓</kbd> chọn
+            </span>
+            <span>
+              <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">Enter</kbd> mở
+            </span>
+            <span>
+              <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">Esc</kbd> đóng
+            </span>
+          </div>
+          <span>
+            Phím tắt:{' '}
+            <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">Ctrl+K</kbd>{' '}
+            hoặc{' '}
+            <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">/</kbd>
+          </span>
         </div>
       </div>
     </Dialog>
@@ -501,7 +595,7 @@ export function DesktopManagerModal() {
           if (!open) closeDesktopModal()
         }}
         title="Kết nối máy tính (ShopeeVideo.exe)"
-        description="Dùng ứng dụng ShopeeVideo trên Windows để tải MP4, FFmpeg Mix, phát Preview cục bộ (:17890) và upload Shopee CDN."
+        description="Dùng ứng dụng ShopeeVideo trên Windows để tải MP4, Mix video, xem trước tệp video trên máy và đăng lên Shopee."
         size="md"
         footer={
           <div className="flex w-full items-center justify-between gap-3">

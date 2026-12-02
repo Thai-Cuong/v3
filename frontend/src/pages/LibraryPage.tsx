@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Bookmark,
   CheckCircle2,
   Clapperboard,
   Download,
@@ -8,13 +9,15 @@ import {
   HardDrive,
   LayoutGrid,
   List,
+  LoaderCircle,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
   ShoppingBag,
   Sparkles,
-  Zap,
+  X,
 } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { safeExternalHttpUrl } from '@/shared/url'
@@ -24,7 +27,6 @@ import {
   useCreateDownloads,
   useDownloads,
   useLibraryVideos,
-  useQuickRunPipeline,
   useRefreshLibraryVideoUrl,
   useRetryDownload,
   type DownloadJobItem,
@@ -49,18 +51,78 @@ import {
   SelectionToolbar,
   SideSheet,
   StatusText,
-  Textarea,
   type ColumnSpec,
 } from '@/components/ui'
-import { useStudio } from '@/shared/context'
+import { useStudio, type AutoPrepareState } from '@/shared/context'
 import { cn, fmtBytes, fmtCompact, fmtDuration, fmtRelativeTime } from '@/shared/format'
 import { buildLocalMediaUrl, buildLocalThumbUrl } from '@/shared/localPreview'
 import { readLocationQuery, videoIdFromLocation } from '@/shared/router'
 
 const PAGE_SIZE = 20
+const SAVED_VIEWS_KEY = 'svs_library_saved_views_v3'
 
 type DownloadedFilter = 'all' | 'yes' | 'no'
 type MappingFilter = 'all' | 'mapped' | 'unmapped' | 'has_products'
+
+interface SavedView {
+  id: string
+  name: string
+  builtin?: boolean
+  channelFilter: string
+  dlFilter: DownloadedFilter
+  mapFilter: MappingFilter
+  minViews: number
+  onlyMixed?: boolean
+}
+
+const BUILTIN_VIEWS: SavedView[] = [
+  {
+    id: 'view_all',
+    name: 'Tất cả',
+    builtin: true,
+    channelFilter: '',
+    dlFilter: 'all',
+    mapFilter: 'all',
+    minViews: 0,
+  },
+  {
+    id: 'view_ready',
+    name: 'Sẵn sàng đăng',
+    builtin: true,
+    channelFilter: '',
+    dlFilter: 'yes',
+    mapFilter: 'mapped',
+    minViews: 0,
+  },
+  {
+    id: 'view_mixed',
+    name: 'Đã Mix',
+    builtin: true,
+    channelFilter: '',
+    dlFilter: 'yes',
+    mapFilter: 'all',
+    minViews: 0,
+    onlyMixed: true,
+  },
+  {
+    id: 'view_not_downloaded',
+    name: 'Chưa tải MP4',
+    builtin: true,
+    channelFilter: '',
+    dlFilter: 'no',
+    mapFilter: 'all',
+    minViews: 0,
+  },
+  {
+    id: 'view_high_views',
+    name: '> 100K xem',
+    builtin: true,
+    channelFilter: '',
+    dlFilter: 'all',
+    mapFilter: 'all',
+    minViews: 100_000,
+  },
+]
 
 function resolveMappingState(video: LibraryVideoItem): {
   label: string
@@ -80,26 +142,47 @@ function resolveMappingState(video: LibraryVideoItem): {
   return { label: `Chưa ghép (${products.length} SP)`, tone: 'warning' }
 }
 
-function resolveLocalBadge(video: LibraryVideoItem): {
+function resolveLocalBadge(
+  video: LibraryVideoItem,
+  autoPrep?: AutoPrepareState
+): {
   label: string
-  tone: 'success' | 'info' | 'warning'
+  tone: 'success' | 'info' | 'warning' | 'danger'
+  inProgress?: boolean
 } {
+  if (autoPrep) {
+    if (autoPrep.stage === 'queued') {
+      return { label: 'Chờ tự chuẩn bị...', tone: 'info', inProgress: true }
+    }
+    if (autoPrep.stage === 'downloading') {
+      return { label: 'Đang tải...', tone: 'info', inProgress: true }
+    }
+    if (autoPrep.stage === 'mixing') {
+      return { label: 'Đang Mix...', tone: 'info', inProgress: true }
+    }
+    if (autoPrep.stage === 'done') {
+      return { label: 'Đã Mix', tone: 'success' }
+    }
+    if (autoPrep.stage === 'error') {
+      return { label: 'Lỗi chuẩn bị', tone: 'danger' }
+    }
+  }
   if (video.local_status === 'MIXED') {
     return { label: 'Đã Mix', tone: 'info' }
   }
   if (video.local_status === 'DOWNLOADED') {
-    return { label: 'Đã tải MP4', tone: 'success' }
+    return { label: 'Đã tải', tone: 'success' }
   }
-  return { label: 'Chưa tải MP4', tone: 'warning' }
+  return { label: 'Chưa tải', tone: 'warning' }
 }
 
 function formatLibraryError(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.code === 'DESKTOP_OFFLINE' || err.status === 503) {
-      return 'ShopeeVideo.exe trên PC đang ngoại tuyến. Hãy bật ứng dụng PC để tải hoặc xử lý MP4 cục bộ.'
+      return 'Ứng dụng máy tính ShopeeVideo đang ngoại tuyến. Hãy mở ứng dụng để tải hoặc xử lý video.'
     }
     if (err.code === 'API_QUOTA_EXCEEDED' || err.status === 429) {
-      return `Đã hết hạn mức API trong ngày (429). ${err.message}`
+      return `Đã hết hạn mức trong ngày. ${err.message}`
     }
     return err.message || `Thao tác thất bại (HTTP ${err.status})`
   }
@@ -107,8 +190,15 @@ function formatLibraryError(err: unknown): string {
 }
 
 export default function LibraryPage() {
-  const { pushToast, navigate, desktopOnline: ctxDesktopOnline, previewToken: ctxToken, previewAddr: ctxAddr, openVideoPreview } =
-    useStudio()
+  const {
+    pushToast,
+    navigate,
+    desktopOnline: ctxDesktopOnline,
+    previewToken: ctxToken,
+    previewAddr: ctxAddr,
+    openVideoPreview,
+    autoPrepareByVideo,
+  } = useStudio()
 
   const initialQuery = useMemo(
     () => readLocationQuery(window.location.search, window.location.hash),
@@ -123,13 +213,24 @@ export default function LibraryPage() {
   const [channelFilter, setChannelFilter] = useState(initialQuery.channel || '')
   const [dlFilter, setDlFilter] = useState<DownloadedFilter>('all')
   const [mapFilter, setMapFilter] = useState<MappingFilter>('all')
+  const [minViews, setMinViews] = useState(0)
+  const [onlyMixed, setOnlyMixed] = useState(false)
+  const [activeViewId, setActiveViewId] = useState('view_all')
+  const [customViews, setCustomViews] = useState<SavedView[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(SAVED_VIEWS_KEY)
+      return raw ? (JSON.parse(raw) as SavedView[]) : []
+    } catch {
+      return []
+    }
+  })
+  const [savingViewOpen, setSavingViewOpen] = useState(false)
+  const [newViewName, setNewViewName] = useState('')
   const [search, setSearch] = useState(initialQuery.q || deepLinkedVideoId || '')
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table')
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [drawerVideo, setDrawerVideo] = useState<LibraryVideoItem | null>(null)
   const [downloadsOpen, setDownloadsOpen] = useState(false)
-  const [quickRunVideo, setQuickRunVideo] = useState<LibraryVideoItem | null>(null)
-  const [quickCaption, setQuickCaption] = useState('')
   const [drawerVideoFailed, setDrawerVideoFailed] = useState(false)
 
   const channelsQuery = useChannels({})
@@ -147,12 +248,66 @@ export default function LibraryPage() {
   const createDownloadsMut = useCreateDownloads()
   const refreshUrlMut = useRefreshLibraryVideoUrl()
   const retryDownloadMut = useRetryDownload()
-  const quickRunMut = useQuickRunPipeline()
 
-  const items = videosQuery.data?.items ?? []
+  const rawItems = videosQuery.data?.items ?? []
+  const items = useMemo(() => {
+    return rawItems.filter((v) => {
+      if (minViews > 0 && (v.views || 0) < minViews) return false
+      if (onlyMixed && v.local_status !== 'MIXED') return false
+      return true
+    })
+  }, [rawItems, minViews, onlyMixed])
   const total = videosQuery.data?.total ?? 0
   const totalPages = Math.max(1, videosQuery.data?.total_pages ?? 1)
   const channels = channelsQuery.data?.items ?? []
+
+  const allSavedViews = useMemo(() => [...BUILTIN_VIEWS, ...customViews], [customViews])
+
+  const applySavedView = (view: SavedView) => {
+    setActiveViewId(view.id)
+    setChannelFilter(view.channelFilter)
+    setDlFilter(view.dlFilter)
+    setMapFilter(view.mapFilter)
+    setMinViews(view.minViews)
+    setOnlyMixed(Boolean(view.onlyMixed))
+    setPage(1)
+  }
+
+  const handleSaveCustomView = () => {
+    const trimmed = newViewName.trim()
+    if (!trimmed) return
+    const nextView: SavedView = {
+      id: `custom_${Date.now()}`,
+      name: trimmed,
+      channelFilter,
+      dlFilter,
+      mapFilter,
+      minViews,
+      onlyMixed,
+    }
+    const nextList = [...customViews, nextView]
+    setCustomViews(nextList)
+    setActiveViewId(nextView.id)
+    setNewViewName('')
+    setSavingViewOpen(false)
+    try {
+      window.localStorage.setItem(SAVED_VIEWS_KEY, JSON.stringify(nextList))
+    } catch {
+      // ignore storage errors
+    }
+    pushToast('success', `Đã lưu bộ lọc "${trimmed}".`)
+  }
+
+  const handleDeleteCustomView = (id: string) => {
+    const nextList = customViews.filter((v) => v.id !== id)
+    setCustomViews(nextList)
+    if (activeViewId === id) setActiveViewId('view_all')
+    try {
+      window.localStorage.setItem(SAVED_VIEWS_KEY, JSON.stringify(nextList))
+    } catch {
+      // ignore
+    }
+  }
 
   // Resolve online desktop session (prefer live device matching video's device_machine_id, then first online PC)
   const desktopDevices = desktopDevicesQuery.data?.items ?? []
@@ -201,12 +356,20 @@ export default function LibraryPage() {
   }, [deepLinkedVideoId, items])
 
   const hasActiveFilters =
-    channelFilter !== '' || dlFilter !== 'all' || mapFilter !== 'all' || search.trim() !== ''
+    channelFilter !== '' ||
+    dlFilter !== 'all' ||
+    mapFilter !== 'all' ||
+    minViews > 0 ||
+    onlyMixed ||
+    search.trim() !== ''
 
   const resetFilters = () => {
+    setActiveViewId('view_all')
     setChannelFilter('')
     setDlFilter('all')
     setMapFilter('all')
+    setMinViews(0)
+    setOnlyMixed(false)
     setSearch('')
     setPage(1)
   }
@@ -282,23 +445,6 @@ export default function LibraryPage() {
     }
   }
 
-  const handleConfirmQuickRun = async () => {
-    if (!quickRunVideo) return
-    try {
-      const res = await quickRunMut.mutateAsync({
-        video_id: quickRunVideo.video_id,
-        caption: quickCaption.trim() || quickRunVideo.description || '',
-      })
-      pushToast(
-        'success',
-        `Chạy nhanh hoàn tất (${(res.steps_completed ?? []).join(' → ') || res.local_status}).`
-      )
-      setQuickRunVideo(null)
-    } catch (err) {
-      pushToast('error', formatLibraryError(err))
-    }
-  }
-
   const resolveThumbForVideo = (v: LibraryVideoItem): string => {
     const localAsset = v.latest_render_asset_id || v.asset_id
     const pc = resolveDesktopForVideo(v.device_machine_id)
@@ -361,15 +507,25 @@ export default function LibraryPage() {
     },
     {
       id: 'local_status',
-      header: 'Lưu trữ PC (0-byte VPS)',
+      header: 'MP4',
       width: '18%',
       cell: (v) => {
-        const badge = resolveLocalBadge(v)
+        const autoPrep = autoPrepareByVideo[v.video_id]
+        const badge = resolveLocalBadge(v, autoPrep)
         return (
           <div>
-            <StatusText tone={badge.tone}>{badge.label}</StatusText>
-            <div className="mt-0.5 font-mono text-[11px] text-ink-muted">
-              {v.local_status === 'REMOTE' ? 'Chỉ lưu metadata trên VPS' : v.asset_id || 'Cục bộ trên PC'}
+            <div className="inline-flex items-center gap-1.5">
+              {badge.inProgress && (
+                <LoaderCircle className="h-3.5 w-3.5 animate-spin text-brand" />
+              )}
+              <StatusText tone={badge.tone}>{badge.label}</StatusText>
+            </div>
+            <div className="mt-0.5 text-[11px] text-ink-muted">
+              {autoPrep?.message
+                ? autoPrep.message
+                : v.local_status === 'REMOTE'
+                  ? 'Chưa tải về máy'
+                  : 'Tệp video trên máy'}
             </div>
           </div>
         )
@@ -437,14 +593,6 @@ export default function LibraryPage() {
                 },
               },
               {
-                label: 'Chạy nhanh Pipeline',
-                icon: <Zap className="h-3.5 w-3.5" />,
-                onClick: () => {
-                  setQuickRunVideo(v)
-                  setQuickCaption(v.description || '')
-                },
-              },
-              {
                 label: 'Làm mới link & ảnh bìa',
                 icon: <RefreshCw className="h-3.5 w-3.5" />,
                 onClick: () => void handleRefreshUrl(v),
@@ -482,7 +630,7 @@ export default function LibraryPage() {
       <PageHeader
         title="Thư viện video"
         count={total}
-        subtitle="Danh sách video TikTok đã quét (VPS 0-byte media — tệp MP4 được tải và lưu cục bộ trên máy tính qua ShopeeVideo.exe)."
+        subtitle="Danh sách video TikTok đã quét. Sau khi khóa sản phẩm ở trang Ghép sản phẩm, hệ thống sẽ tự tải MP4 và Mix sẵn trên máy tính."
         actions={
           <>
             <Button variant="secondary" onClick={() => setDownloadsOpen(true)}>
@@ -516,7 +664,59 @@ export default function LibraryPage() {
         }
       />
 
-      <DesktopNoticeBanner contextText="Tải MP4 về máy tính và phát xem trước cục bộ (127.0.0.1:17890) yêu cầu ShopeeVideo.exe đang trực tuyến." />
+      <DesktopNoticeBanner contextText="Mở ứng dụng máy tính ShopeeVideo để tự động tải MP4, Mix video và xem trước trực tiếp." />
+
+      {/* Saved Views Quick Filters (AI Studio 1:1) */}
+      <div
+        className="flex flex-wrap items-center gap-1.5"
+        data-testid="library-saved-views"
+        role="group"
+        aria-label="Bộ lọc nhanh"
+      >
+        <span className="mr-1 inline-flex items-center gap-1 text-[12px] font-medium text-ink-muted">
+          <Bookmark className="h-3.5 w-3.5" /> Bộ lọc nhanh:
+        </span>
+        {allSavedViews.map((view) => {
+          const active = activeViewId === view.id
+          return (
+            <div key={view.id} className="inline-flex items-center">
+              <button
+                type="button"
+                data-testid={`saved-view-${view.id}`}
+                onClick={() => applySavedView(view)}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] font-medium transition-colors',
+                  active
+                    ? 'border-brand bg-brand-soft text-brand'
+                    : 'border-line bg-surface text-ink-secondary hover:border-line-strong hover:text-ink'
+                )}
+              >
+                <span>{view.name}</span>
+                {!view.builtin && (
+                  <span
+                    role="button"
+                    aria-label={`Xóa bộ lọc ${view.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleDeleteCustomView(view.id)
+                    }}
+                    className="rounded-full p-0.5 hover:bg-black/10"
+                  >
+                    <X className="h-3 w-3" />
+                  </span>
+                )}
+              </button>
+            </div>
+          )
+        })}
+        <button
+          type="button"
+          onClick={() => setSavingViewOpen(true)}
+          className="inline-flex items-center gap-1 rounded-full border border-dashed border-line-strong bg-surface px-2.5 py-1 text-[12px] font-medium text-ink-muted transition-colors hover:border-brand hover:text-brand"
+        >
+          <Plus className="h-3 w-3" /> Lưu bộ lọc
+        </button>
+      </div>
 
       <SectionPanel
         selectionBar={
@@ -656,13 +856,14 @@ export default function LibraryPage() {
             detail="Thử đổi bộ lọc hoặc quét thêm kênh TikTok mới."
           />
         ) : (
-          <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4" data-testid="library-grid-view">
             {items.map((v) => {
-              const localBadge = resolveLocalBadge(v)
+              const localBadge = resolveLocalBadge(v, autoPrepareByVideo[v.video_id])
               const mp = resolveMappingState(v)
               return (
                 <div
                   key={v.video_id}
+                  data-testid={`library-grid-card-${v.video_id}`}
                   onClick={() => {
                     setDrawerVideo(v)
                     setDrawerVideoFailed(false)
@@ -790,17 +991,19 @@ export default function LibraryPage() {
                     />
                     <div className="absolute inset-x-3 bottom-3 rounded-lg bg-black/70 px-2.5 py-2 text-center text-[11.5px] text-white">
                       {drawerVideo.local_status === 'REMOTE'
-                        ? 'Chưa tải MP4 về PC (0-byte VPS)'
+                        ? 'Video chưa được tải về máy tính'
                         : !drawerPc.online
-                          ? 'Bật ShopeeVideo.exe để phát MP4 cục bộ (:17890)'
-                          : 'Không thể phát luồng cục bộ — hiển thị ảnh bìa'}
+                          ? 'Mở ứng dụng máy tính ShopeeVideo để phát trực tiếp'
+                          : 'Không thể phát trực tiếp — hiển thị ảnh bìa'}
                     </div>
                   </>
                 )}
               </div>
               <div className="flex items-center justify-between text-[11.5px] text-ink-muted">
-                <span>Lưu trữ VPS: 0 byte</span>
-                <span className="font-mono">{drawerVideo.local_status}</span>
+                <span>Trạng thái MP4</span>
+                <span className="font-medium text-ink-secondary">
+                  {resolveLocalBadge(drawerVideo, autoPrepareByVideo[drawerVideo.video_id]).label}
+                </span>
               </div>
             </div>
 
@@ -819,18 +1022,16 @@ export default function LibraryPage() {
                   { label: 'Lượt thích', value: fmtCompact(drawerVideo.likes), mono: true },
                   { label: 'Thời lượng', value: fmtDuration(drawerVideo.duration_sec), mono: true },
                   {
-                    label: 'Trạng thái cục bộ',
-                    value: resolveLocalBadge(drawerVideo).label,
+                    label: 'MP4',
+                    value: resolveLocalBadge(drawerVideo, autoPrepareByVideo[drawerVideo.video_id]).label,
                   },
                   {
-                    label: 'Asset gốc',
-                    value: drawerVideo.asset_id || 'Chưa tải',
-                    mono: true,
+                    label: 'Video gốc',
+                    value: drawerVideo.asset_id ? 'Đã tải trên máy' : 'Chưa tải',
                   },
                   {
-                    label: 'Asset đã Mix',
-                    value: drawerVideo.latest_render_asset_id || 'Chưa Mix',
-                    mono: true,
+                    label: 'Video đã Mix',
+                    value: drawerVideo.latest_render_asset_id ? 'Đã Mix sẵn sàng' : 'Chưa Mix',
                   },
                 ]}
               />
@@ -888,16 +1089,6 @@ export default function LibraryPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    setQuickRunVideo(drawerVideo)
-                    setQuickCaption(drawerVideo.description || '')
-                  }}
-                >
-                  <Zap className="h-3.5 w-3.5" /> Chạy nhanh Pipeline
-                </Button>
                 {(() => {
                   const safePlayUrl = safeExternalHttpUrl(drawerVideo.play_url)
                   if (!safePlayUrl) return null
@@ -922,8 +1113,8 @@ export default function LibraryPage() {
       <Dialog
         open={downloadsOpen}
         onOpenChange={setDownloadsOpen}
-        title="Hàng đợi tải MP4 cục bộ"
-        description="Theo dõi trạng thái tải video về ShopeeVideo.exe và thử lại các tác vụ lỗi."
+        title="Hàng đợi tải MP4"
+        description="Theo dõi trạng thái tải video về máy tính và thử lại các tác vụ lỗi."
         size="lg"
         footer={
           <Button variant="secondary" onClick={() => setDownloadsOpen(false)}>
@@ -935,7 +1126,7 @@ export default function LibraryPage() {
           <EmptyState
             icon={<CheckCircle2 className="h-5 w-5" />}
             title="Chưa có tác vụ tải nào"
-            detail="Bấm Tải MP4 ở bất kỳ video REMOTE nào để tải tệp về máy tính."
+            detail="Bấm Tải MP4 ở bất kỳ video chưa tải nào để tải tệp về máy tính."
           />
         ) : (
           <div className="flex flex-col gap-2">
@@ -971,40 +1162,35 @@ export default function LibraryPage() {
         )}
       </Dialog>
 
-      {/* Quick Run Pipeline Dialog */}
+      {/* Save Custom View Dialog */}
       <Dialog
-        open={Boolean(quickRunVideo)}
-        onOpenChange={(open) => {
-          if (!open) setQuickRunVideo(null)
-        }}
-        title="Chạy nhanh Pipeline"
-        description="Tự động tải MP4 (nếu đang REMOTE) → chuẩn bị video cho Studio / Đăng bài."
+        open={savingViewOpen}
+        onOpenChange={setSavingViewOpen}
+        title="Lưu bộ lọc nhanh"
+        description="Lưu trạng thái lọc kênh, MP4 và ghép sản phẩm hiện tại để dùng lại chỉ với 1 lần nhấn."
         size="sm"
         footer={
           <>
-            <Button variant="secondary" onClick={() => setQuickRunVideo(null)}>
+            <Button variant="secondary" onClick={() => setSavingViewOpen(false)}>
               Hủy
             </Button>
             <Button
               variant="primary"
-              loading={quickRunMut.isPending}
-              onClick={() => void handleConfirmQuickRun()}
+              disabled={!newViewName.trim()}
+              onClick={handleSaveCustomView}
             >
-              <Zap className="h-4 w-4" /> Chạy ngay
+              Lưu bộ lọc
             </Button>
           </>
         }
       >
-        <div className="flex flex-col gap-3">
-          <FormField label="Caption dự kiến (≤ 150 ký tự)">
-            <Textarea
-              rows={3}
-              maxLength={150}
-              value={quickCaption}
-              onChange={(e) => setQuickCaption(e.target.value)}
-            />
-          </FormField>
-        </div>
+        <FormField label="Tên bộ lọc" required>
+          <Input
+            value={newViewName}
+            onChange={(e) => setNewViewName(e.target.value)}
+            placeholder="VD: Gia dụng đã Mix sẵn sàng"
+          />
+        </FormField>
       </Dialog>
     </div>
   )

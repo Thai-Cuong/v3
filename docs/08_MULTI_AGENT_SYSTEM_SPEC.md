@@ -534,3 +534,38 @@ NGUYÊN TẮC BẤT DI BẤT DỊCH:
 - Nếu phát hiện bất kỳ lỗi/hồi quy/lệch bằng chứng nào -> ghi `06_r2_final_seal.md` (`R2_REJECTED`) + `r1_missed_finding.md` -> gửi `[R2_REJECTED]` trả về Coder (cc `@verifier-r1` & `@cor`).
 - Chỉ khi ĐẠT 100% -> commit chỉ `tests/e2e/*` lên nhánh `qa/r2-wave-<N>`, ký `06_r2_final_seal.md` (`R2_PASSED`) và gửi `[R2_PASSED]` kèm `e2e_commit_sha` lên `@cor` để merge vào `main`.
 ```
+
+---
+
+## 12. Phụ Lục Vận Hành Hậu-Launch (Từ Wave 7 Trở Đi): Mô Hình Điều Phối 3 Cấp Độ & 6 Luật Thép Chống Đốt Token
+
+> **Căn cứ thực nghiệm (Wave 1 → Wave 6):** Tổng thời gian thực chạy xây dựng từ 0 đến hết Wave 6 là ~21 giờ 19 phút (47 agent trắng tinh, 45,149 dòng test cho 51,375 dòng code app, 154 file Markdown = 7,535 dòng báo cáo), trong đó **65–70% thời gian & ~75% token** bị tiêu tốn vào viết test trùng lặp ở 3 tầng (Coder → R1 → R2), cold-start đọc lại repo liên tục, viết lại boilerplate E2E 1,900 dòng bằng model XHigh, chạy Qiling ARM64 (189s/lượt) kể cả khi `signer-pool/` không đổi 1 dòng, và phải chạy lại toàn bộ 16 cổng chỉ vì 1 lỗi vặt. Từ **Wave 7 trở đi** (giai đoạn nâng cấp tính năng & sửa lỗi trên nền đã ổn định), **bắt buộc áp dụng mô hình 3 Cấp độ + 6 Luật thép dưới đây** (ưu tiên cao hơn quy trình nặng ở Mục 4–11 trừ khi công việc rơi vào Cấp 3).
+
+### 12.1. Ma Trận Chọn Cấp Độ Điều Phối (3 Tiers)
+
+| Cấp độ | Phạm vi áp dụng | Đội hình & Bậc Model | Kiểm chứng & Bằng chứng | Thời gian mục tiêu |
+| :--- | :--- | :--- | :--- | :---: |
+| **Cấp 1 — 1 Agent đơn** *(KHÔNG mở `/swarm`)* | Bugfix nhỏ, chỉnh UI/copy 1–8 file, thêm 1–2 API đơn lẻ | Chỉ 1 phiên agent chính (tối đa 1 subagent phụ nếu cần tra cứu) | Chạy đúng test miền bị sửa + Playwright trang bị sửa (nếu có UI). Không cần `.qa_evidence/` thủ tục dài. | **5 – 15 phút** |
+| **Cấp 2 — Swarm Fast-Track** *(Mặc định cho Wave tính năng như Wave 7)* | Nâng cấp đa lớp (Desktop + BE + FE) **không đổi DB migration / RLS / Auth lõi / thuật toán ký `signer-pool/`** | **`cor` (Medium/High)** + **2–3 Coder song song trên `share` (Medium/High)** + **1 Verifier độc lập duy nhất (`verifier-w<N>`, High, khác dòng model với Coder)**.<br>**KHÔNG spawn `monitor`**, **KHÔNG dùng XHigh**. | 1 vòng kiểm chứng tổng hợp + Impacted Tests (`-m "not qiling_slow"`) + 1 kịch bản Playwright E2E gọn (~150–280 dòng) dùng chung `tests/e2e/harness.py`. Xuất **duy nhất 1 file `verdict.md` (≤ 80 dòng)** + screenshot + log. | **30 – 50 phút** |
+| **Cấp 3 — Swarm Full 2-Round + Release Gate** | (a) Sửa DB migration, `FORCE RLS`, `SECURITY DEFINER`, Auth/JWT/Quota lõi; (b) Sửa `signer-pool/`, thuật toán ký, TLS framing / SSRF guard; (c) **1 lần chốt duy nhất trước khi Deploy Production lên Oracle VPS** | Đủ 2 vòng độc lập (`verifier-r1` + `verifier-r2`), chỉ dùng XHigh cho cổng Audit/Release lớn. | Full Regression gồm cả `qiling_slow` + Full Live E2E + đầy đủ `verify_evidence_packet.py`. | **1.5 – 2.5 giờ** *(chỉ bật khi thật sự chạm lõi hoặc chốt Release)* |
+
+### 12.2. 6 Luật Thép Bắt Buộc Ở Cấp 2 (Swarm Fast-Track)
+
+1. **Giữ ấm Worker (`waiting`), CẤM `kill` trước khi Verifier chốt PASS:**
+   - Sau khi mỗi Coder xong việc, giữ nguyên ở trạng thái `waiting` (ngủ = **0 token**, giữ trọn ngữ cảnh & prompt cache).
+   - Nếu `verifier-w<N>` bắt được lỗi → nhắn thẳng lại **đúng Coder cũ** để sửa nhanh trong vài phút, tuyệt đối không `kill` rồi spawn agent mới đọc lại repo từ đầu. Chỉ `kill` đồng loạt sau khi `cor` đã merge sạch vào `main`.
+2. **1 Tính năng = 1 Bộ test duy nhất (Cấm viết trùng 3 tầng):**
+   - Coder viết bộ test sắc bén, gọn gàng (**~150–350 dòng/file**), phủ đủ `TC-*` và 2-tenant `FORCE RLS`.
+   - `verifier-w<N>` **BỊ CẤM viết lại unit/acceptance test lặp lại kịch bản của Coder**. Verifier tập trung đúng 3 việc: (a) đọc `git diff` soi bug logic, bảo mật, câu chữ; (b) kiểm tra chất lượng test của Coder (chống mock ẩu) và chạy bộ test đó + regression đúng miền bị ảnh hưởng (chỉ viết thêm tối đa 3–5 edge-case test nếu Coder bỏ sót); (c) viết & chạy 1 kịch bản Playwright E2E ngắn gọn trên `tests/e2e/harness.py`.
+3. **Tách `qiling_slow` & Dùng chung `tests/e2e/harness.py`:**
+   - Mọi bài test khởi động Qiling ARM64 sống (tốn ~189s/lượt) phải gắn marker `@pytest.mark.qiling_slow` (khai báo trong `backend/pyproject.toml`). Mặc định mọi lệnh pytest ở Cấp 1 & Cấp 2 chạy **`-m "not qiling_slow"`**.
+   - Boilerplate khởi động PG/Redis/Uvicorn/Vite/Playwright/ShopeeVideo.exe được gom vào **`v3/tests/e2e/harness.py`** dùng chung — cấm copy-paste lại script E2E 1,500–2,000 dòng cho mỗi Wave.
+4. **Cắt thủ tục giấy tờ & Cho phép Delta Re-Verify:**
+   - Bỏ bộ 4–5 file `.md` dài hàng trăm dòng cho từng attempt; chỉ xuất **1 file `v3/.qa_evidence/wave_<N>/verdict.md` (≤ 80 dòng)** ghi rõ trạng thái từng `TC`, lệnh đã chạy, đường dẫn screenshot/log và SHA commit.
+   - **Delta Re-Verify:** Nếu vòng kiểm chứng đầu rớt 1 lỗi cục bộ (VD 1 lỗi UI FE), sau khi Coder sửa xong, Verifier **chỉ chạy lại đúng cổng vừa trượt** (FE + Playwright) và kế thừa kết quả PASS của các cổng không giao nhau với `git diff` sửa lỗi (Go / Backend).
+5. **Phân loại leo thang sang Cấp 3 theo *bản chất diff*, KHÔNG máy móc theo tên file:**
+   - Ví dụ: chỉ đổi `limit=20 → 50` trong `shopee_gateway.py`, chỉ thay channel tĩnh bằng `dynamicSemaphore` trong `desktop/internal/tunnel/client.go` (không đụng TLS/framing/SSRF), hoặc chỉ gắn widget `BackgroundJobTray` vào `AppShell.tsx` (không đụng auth refresh/router lõi) → **GIỮ NGUYÊN Cấp 2 (Fast-Track)**, tuyệt đối không tự leo thang lên Cấp 3 / Qiling.
+   - Chỉ tự động leo thang (Fail-Safe) khi test thực tế phát hiện HTTP 500 ngoài dự kiến, rò rỉ dữ liệu giữa 2 tenant (`FORCE RLS`), hoặc `duplicate_requests > 0` lặp vô hạn.
+6. **Không giao thức `[LOCK_REQUEST]` thừa & Không chạy `monitor` ở Cấp 2:**
+   - `coder-desktop` (`go test`) và `coder-fe` (`tsc`/`vitest`/`vite`) chạy 100% cục bộ không đụng PG16 hay Redis → chạy song song hoàn toàn tự do, không xin/nhả lock.
+   - Chỉ `coder-be` (và sau khi merge xong mới đến `verifier-w<N>`) dùng PG16 `:5432` & Redis `:6379/:6380` → tự nhiên độc quyền, loại bỏ 100% độ trễ chờ lock và cảnh báo `[stall]`.

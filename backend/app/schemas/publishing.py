@@ -126,6 +126,8 @@ class PublishCampaignResponse(BaseModel):
     enabled: bool
     published_today: int = 0
     scheduled_count: int = 0
+    last_scheduled_count: int = 0
+    last_schedule_notes: list[str] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -207,7 +209,52 @@ class CreatePublishJobRequest(BaseModel):
 
 
 class ReschedulePublishJobRequest(BaseModel):
-    scheduled_at: datetime
+    scheduled_at: datetime | None = None
+    caption: str | None = Field(default=None, max_length=600)
+
+
+class PreviewSlotsRequest(BaseModel):
+    target_date: date | None = None
+    count: int = Field(..., ge=1, le=200)
+    start_time_hhmm: str = Field(default="08:00", pattern=r"^\d{2}:\d{2}$")
+    end_time_hhmm: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
+    jitter_minutes: int = Field(default=10, ge=0, le=60)
+    seed: int | None = None
+
+
+class PreviewSlotsResponse(BaseModel):
+    target_date: str
+    slots: list[str] = Field(default_factory=list)
+    display_times: list[str] = Field(default_factory=list)
+    avg_interval_minutes: float = 0.0
+    requested_jitter: int = 0
+    effective_jitter: int = 0
+    jitter_clamped: bool = False
+    too_dense: bool = False
+    warning_level: Literal["none", "info", "danger"] = "none"
+    summary_text: str = ""
+
+
+class BatchCreatePublishJobsRequest(BaseModel):
+    account_id: str = Field(..., min_length=1)
+    video_ids: list[str] = Field(..., min_length=1, max_length=50)
+    target_date: date
+    start_time_hhmm: str = Field(default="08:00", pattern=r"^\d{2}:\d{2}$")
+    end_time_hhmm: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
+    jitter_minutes: int = Field(default=10, ge=0, le=60)
+    scheduled_slots: list[datetime] | None = None
+    caption_template: str = Field(default="", max_length=600)
+    auto_attach_product: bool = True
+    no_cart_policy: Literal["block", "post_without_cart"] = "block"
+    target_machine_id: str | None = None
+    campaign_id: str | None = None
+
+
+class BatchCreatePublishJobsResponse(BaseModel):
+    created_count: int = 0
+    skipped_count: int = 0
+    jobs: list[PublishJobResponse] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
 
 
 class DeletePublishJobResponse(BaseModel):
@@ -261,6 +308,7 @@ class CreateCampaignRequest(BaseModel):
     )
     auto_attach_product: bool = True
     enabled: bool = True
+    auto_schedule_today: bool = True
 
 
 class UpdateCampaignRequest(BaseModel):
@@ -278,6 +326,7 @@ class UpdateCampaignRequest(BaseModel):
 
 class ToggleCampaignRequest(BaseModel):
     enabled: bool | None = None
+    auto_schedule_today: bool = True
 
 
 class DeleteCampaignResponse(BaseModel):

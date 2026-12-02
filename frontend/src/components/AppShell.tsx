@@ -26,6 +26,7 @@ import { cn } from '@/shared/format'
 import { normalizeQuota, type NavRoute } from '@/shared/types'
 import { ConfirmDialog, ToastViewport, VideoPreviewModal } from '@/components/ui'
 import { AuthViews } from '@/components/AuthViews'
+import { BackgroundJobTray } from '@/components/BackgroundJobTray'
 import {
   ChangePasswordModal,
   DesktopManagerModal,
@@ -213,7 +214,7 @@ export function AppShell() {
           <button
             type="button"
             onClick={() => setCommandOpen(true)}
-            title="Mở tìm kiếm nhanh (phím / hoặc Alt + K trên Chrome)"
+            title="Mở tìm kiếm nhanh (Ctrl+K hoặc phím /)"
             className="hidden h-8 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-line bg-surface-subtle/60 px-2.5 text-[12.5px] text-ink-muted transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink lg:inline-flex"
           >
             <Search className="h-3.5 w-3.5" />
@@ -222,6 +223,8 @@ export function AppShell() {
               /
             </kbd>
           </button>
+
+          <BackgroundJobTray />
 
           <button
             type="button"

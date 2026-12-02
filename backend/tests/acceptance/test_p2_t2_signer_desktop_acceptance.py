@@ -1254,6 +1254,7 @@ def test_r1_r2fix_validate_seed_id_and_non_qualcomm_template_metadata(
         assert pick_weighted_hw_key(rng) in LIVE_VERIFIED_76B_HW_KEYS
 
 
+@pytest.mark.qiling_slow
 async def test_r1_r2fix_real_pool_server_64bit_uid_fallback_and_prewarmer_76b(
     tmp_path: Path,
     db_session: AsyncSession,

@@ -413,6 +413,7 @@ def test_qiling_runtime_and_assets_ready() -> None:
         assert forbidden_mod not in sys.modules, f"Legacy module {forbidden_mod} must not be imported"
 
 
+@pytest.mark.qiling_slow
 def test_real_qiling_provision_76b_and_sign_request_ephemeral_port(tmp_path: Path) -> None:
     """Real end-to-end pool_server.py subprocess on ephemeral port: provision_profile (76B) + warm sign_request."""
     import socket

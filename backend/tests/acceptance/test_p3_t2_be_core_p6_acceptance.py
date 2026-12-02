@@ -589,6 +589,7 @@ async def test_tc_6_1_future_day_d_plus_1_quota_anti_delete_bypass_reschedule_an
             "caption_template": "{product_title} — {video_caption} {hashtags}",
             "auto_attach_product": True,
             "enabled": True,
+            "auto_schedule_today": False,
         },
     )
     assert camp1_resp.status_code == 201, camp1_resp.text
@@ -830,6 +831,7 @@ async def test_tc_6_1_future_day_d_plus_1_quota_anti_delete_bypass_reschedule_an
             "caption_template": "{product_title} {hashtags}",
             "auto_attach_product": True,
             "enabled": True,
+            "auto_schedule_today": False,
         },
     )
     assert camp2_resp.status_code == 201

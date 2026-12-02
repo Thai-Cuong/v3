@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import math
 import uuid
@@ -13,9 +14,10 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db_session, with_tenant_tx
+from app.core.database import get_db_session, get_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.models.auth import User
+from app.models.publishing import UserSetting
 from app.models.studio import MediaAsset, MixPreset, RenderJob
 from app.models.tiktok import TiktokVideo
 from app.routers.auth import get_current_user
@@ -129,8 +131,20 @@ _GO_MIX_OPTION_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _clamp_float(val: Any, lo: float, hi: float, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if math.isnan(num) or math.isinf(num):
+        return default
+    return max(lo, min(hi, num))
+
+
 def to_go_mix_options(params: dict[str, Any] | None) -> dict[str, Any]:
-    """Normalize preset params (including legacy aliases) to Go `media.MixOptions` JSON keys."""
+    """Normalize preset params (including legacy & Wave 7 aliases) to Go `media.MixOptions` JSON keys."""
     if not isinstance(params, dict):
         return {}
     out: dict[str, Any] = {}
@@ -138,14 +152,52 @@ def to_go_mix_options(params: dict[str, Any] | None) -> dict[str, Any]:
         "reencode_android": "android_clean",
         "crop_pct": "crop_zoom",
         "video_codec": "encoder",
+        "mute_audio": "mute",
+        "start_trim": "trim_start",
+        "end_trim": "trim_end",
     }
     for k, v in params.items():
         if v is None:
             continue
         target_key = alias_map.get(k, k)
-        if target_key in _GO_MIX_OPTION_KEYS:
+        if target_key not in _GO_MIX_OPTION_KEYS:
+            continue
+        if target_key in ("trim_start", "trim_end"):
+            out[target_key] = round(_clamp_float(v, 0.0, 30.0, 0.0), 3)
+        elif target_key == "sharpen":
+            # Go MixOptions.Sharpen is strictly float64 in [0.0, 1.5], never boolean
+            if isinstance(v, bool):
+                out[target_key] = 0.35 if v else 0.0
+            else:
+                out[target_key] = round(_clamp_float(v, 0.0, 1.5, 0.0), 3)
+        elif target_key == "mute":
+            if isinstance(v, bool):
+                out[target_key] = v
+            elif isinstance(v, str):
+                out[target_key] = v.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                out[target_key] = bool(v)
+        else:
             out[target_key] = v
     return out
+
+
+async def _load_mix_max_concurrency(session: AsyncSession, user_id: uuid.UUID) -> int:
+    raw = (
+        await session.execute(
+            select(UserSetting.value_json).where(
+                UserSetting.user_id == user_id,
+                UserSetting.key == "mix.max_concurrency",
+            )
+        )
+    ).scalar_one_or_none()
+    if isinstance(raw, bool):
+        return 2
+    try:
+        val = int(raw) if raw is not None else 2
+    except (TypeError, ValueError):
+        val = 2
+    return max(1, min(6, val))
 
 
 def get_tunnel_dep(request: Request) -> TunnelHubProtocol:
@@ -240,7 +292,7 @@ async def _resolve_source_asset_machine(
         raise AppError(
             status_code=409,
             code=ErrorCode.ASSET_NOT_DOWNLOADED,
-            message="Video chưa được tải về máy tính. Vui lòng tải MP4 về PC trước khi Mix.",
+            message="Video chưa được tải về máy tính. Vui lòng tải video về máy trước khi Mix.",
             details={"video_id": str(video.video_id), "local_status": video.local_status},
         )
 
@@ -263,7 +315,7 @@ async def _resolve_source_asset_machine(
         raise AppError(
             status_code=409,
             code=ErrorCode.ASSET_NOT_DOWNLOADED,
-            message="Không tìm thấy tệp nguồn SOURCE của video trên máy tính nào. Vui lòng tải lại MP4.",
+            message="Không tìm thấy tệp video gốc trên máy tính. Vui lòng tải lại video.",
             details={"video_id": str(video.video_id), "asset_id": video.asset_id},
         )
 
@@ -784,27 +836,47 @@ async def apply_mix_bulk(
         ).scalar_one_or_none()
         if preset is None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy preset mix.")
+        max_conc = await _load_mix_max_concurrency(session, user.id)
+        preset_id_val = preset.id
+        preset_name_val = preset.name
+        preset_params = dict(preset.params_json) if isinstance(preset.params_json, dict) else {}
     await session.commit()
 
     results: list[RenderJobResultItem] = []
-    completed = 0
-    failed = 0
-    for vid_id in body.video_ids:
-        res = await _run_mix_for_video(
-            session,
-            user,
-            video_id=vid_id.strip(),
-            preset_id=preset.id,
-            preset_name=preset.name,
-            params=preset.params_json if isinstance(preset.params_json, dict) else {},
-            tunnel=tunnel,
-            realtime=realtime,
-        )
-        results.append(res)
-        if res.status == "COMPLETED":
-            completed += 1
-        else:
-            failed += 1
+    if len(body.video_ids) <= 1 or max_conc <= 1:
+        for vid_id in body.video_ids:
+            res = await _run_mix_for_video(
+                session,
+                user,
+                video_id=vid_id.strip(),
+                preset_id=preset_id_val,
+                preset_name=preset_name_val,
+                params=preset_params,
+                tunnel=tunnel,
+                realtime=realtime,
+            )
+            results.append(res)
+    else:
+        sem = asyncio.Semaphore(max_conc)
+        factory = get_session_factory()
+
+        async def _worker(vid_id: str) -> RenderJobResultItem:
+            async with sem, factory() as worker_session:
+                return await _run_mix_for_video(
+                    worker_session,
+                    user,
+                    video_id=vid_id.strip(),
+                    preset_id=preset_id_val,
+                    preset_name=preset_name_val,
+                    params=preset_params,
+                    tunnel=tunnel,
+                    realtime=realtime,
+                )
+
+        results = list(await asyncio.gather(*(_worker(v) for v in body.video_ids)))
+
+    completed = sum(1 for r in results if r.status == "COMPLETED")
+    failed = len(results) - completed
     return ApplyMixBulkResponse(completed=completed, failed=failed, results=results)
 
 

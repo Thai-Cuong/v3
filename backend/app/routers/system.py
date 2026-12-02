@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import math
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -58,7 +60,7 @@ from app.services.media_gc import get_protected_asset_ids, trigger_missing_asset
 
 router = APIRouter(prefix="/api/v3", tags=["system"])
 
-# 39 standard settings across 6 sections (1:1 parity with v2/server/internal/studio/settings_schema.go)
+# 45 standard settings across 7 sections (Wave 7 UX parity + Dynamic Concurrency & Auto-Prepare)
 ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
     # 1. Thu thập TikTok (3)
     SettingSchemaItem(
@@ -92,10 +94,10 @@ ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
         default=0,
         bounds=(0, 2000000000),
     ),
-    # 2. Đối sánh Shopee (4)
+    # 2. Ghép sản phẩm (4)
     SettingSchemaItem(
         key="matching.default_mode",
-        section="Đối sánh Shopee",
+        section="Ghép sản phẩm",
         label="Chế độ tìm kiếm sản phẩm mặc định",
         type="enum",
         effect="HYBRID kết hợp cả hình ảnh + tên sản phẩm cho độ chính xác cao nhất",
@@ -105,7 +107,7 @@ ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
     ),
     SettingSchemaItem(
         key="shopee.search_result_limit",
-        section="Đối sánh Shopee",
+        section="Ghép sản phẩm",
         label="Số sản phẩm Shopee gợi ý tối đa",
         type="integer",
         step=1,
@@ -116,7 +118,7 @@ ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
     ),
     SettingSchemaItem(
         key="matching.high_confidence",
-        section="Đối sánh Shopee",
+        section="Ghép sản phẩm",
         label="Ngưỡng tự động duyệt (%) khi chạy hàng loạt",
         type="integer",
         step=1,
@@ -127,7 +129,7 @@ ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
     ),
     SettingSchemaItem(
         key="memory.enabled",
-        section="Đối sánh Shopee",
+        section="Ghép sản phẩm",
         label="Ghi nhớ sản phẩm đã ghép (Matching Memory)",
         type="boolean",
         effect="Tự động tái sử dụng kết quả đã duyệt cho các video dùng cùng sản phẩm nguồn",
@@ -410,7 +412,7 @@ ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
         section="Đăng & Lịch Shopee",
         label="Mẫu mô tả (Caption) mặc định",
         type="string",
-        effect="Hỗ trợ {product_title}, {hashtags}, {video_caption}; tự gói gọn tối đa 150 ký tự",
+        effect="Hỗ trợ {product_name}, {hashtags}, {video_desc} (tương thích {product_title}, {video_caption}); tự gói gọn tối đa 150 ký tự",
         editable=True,
         default="{product_title} — xem ngay giỏ hàng góc trái {hashtags}",
     ),
@@ -466,6 +468,77 @@ ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
         editable=True,
         default="",
     ),
+    # 7. Hiệu năng & Tự động hóa (6)
+    SettingSchemaItem(
+        key="download.max_concurrency",
+        section="Hiệu năng & Tự động hóa",
+        label="Số luồng tải video MP4 song song",
+        type="integer",
+        step=1,
+        effect="Số video tải về máy tính đồng thời (tăng quá cao trên máy yếu có thể chậm mạng)",
+        editable=True,
+        default=3,
+        bounds=(1, 8),
+    ),
+    SettingSchemaItem(
+        key="mix.max_concurrency",
+        section="Hiệu năng & Tự động hóa",
+        label="Số luồng Mix video song song",
+        type="integer",
+        step=1,
+        effect="Số video xử lý FFmpeg cùng lúc trên máy tính (tăng quá cao có thể tốn CPU)",
+        editable=True,
+        default=2,
+        bounds=(1, 6),
+    ),
+    SettingSchemaItem(
+        key="publish.max_concurrency",
+        section="Hiệu năng & Tự động hóa",
+        label="Số tài khoản Shopee đăng bài song song",
+        type="integer",
+        step=1,
+        effect="Số tài khoản khác nhau được phép đăng cùng lúc (mỗi tài khoản luôn chỉ đăng tuần tự 1 bài)",
+        editable=True,
+        default=2,
+        bounds=(1, 4),
+    ),
+    SettingSchemaItem(
+        key="sync.max_concurrency",
+        section="Hiệu năng & Tự động hóa",
+        label="Số luồng quét kênh & đồng bộ song song",
+        type="integer",
+        step=1,
+        effect="Số kênh TikTok hoặc tài khoản Shopee được kiểm tra/đồng bộ cùng lúc",
+        editable=True,
+        default=2,
+        bounds=(1, 4),
+    ),
+    SettingSchemaItem(
+        key="pipeline.auto_prepare_on_match",
+        section="Hiệu năng & Tự động hóa",
+        label="Tự động tải & Mix video sau khi khóa sản phẩm",
+        type="boolean",
+        effect="Tự động tải MP4 và Mix theo mẫu mặc định ngay khi khóa sản phẩm Shopee (khi máy tính trực tuyến)",
+        editable=True,
+        default=True,
+    ),
+    SettingSchemaItem(
+        key="pipeline.auto_prepare_no_cart_videos",
+        section="Hiệu năng & Tự động hóa",
+        label="Tự chuẩn bị cả video không gắn giỏ hàng",
+        type="boolean",
+        effect="Mở rộng tự động tải & Mix cho video không gắn sản phẩm giỏ hàng",
+        editable=True,
+        default=False,
+    ),
+)
+
+CONCURRENCY_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "download.max_concurrency",
+        "mix.max_concurrency",
+        "publish.max_concurrency",
+    }
 )
 
 _EXTRA_INTERNAL_SETTINGS: dict[str, SettingSchemaItem] = {
@@ -1499,11 +1572,101 @@ async def get_events_summary(
     )
 
 
+def _coerce_bounded_int(raw: Any, default: int, lo: int, hi: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
+
+
+async def load_user_concurrency_limits(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+) -> dict[str, int]:
+    """Load clamped `(download, mix, upload, sync)` concurrency limits from `user_settings`."""
+    async with with_tenant_tx(session, user_id):
+        rows = (
+            await session.execute(
+                select(UserSetting.key, UserSetting.value_json).where(
+                    UserSetting.user_id == user_id,
+                    UserSetting.key.in_(
+                        (
+                            "download.max_concurrency",
+                            "mix.max_concurrency",
+                            "publish.max_concurrency",
+                            "sync.max_concurrency",
+                        )
+                    ),
+                )
+            )
+        ).all()
+    kv = {str(k): v for k, v in rows}
+    return {
+        "download": _coerce_bounded_int(kv.get("download.max_concurrency"), 3, 1, 8),
+        "mix": _coerce_bounded_int(kv.get("mix.max_concurrency"), 2, 1, 6),
+        "upload": _coerce_bounded_int(kv.get("publish.max_concurrency"), 2, 1, 4),
+        "sync": _coerce_bounded_int(kv.get("sync.max_concurrency"), 2, 1, 4),
+    }
+
+
+async def push_concurrency_to_desktops(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    tunnel_hub: Any,
+    *,
+    target_machine_id: str | None = None,
+) -> int:
+    """Best-effort push `set_concurrency` RPC (`download`, `mix`, `upload`) to online Desktop PCs."""
+    if tunnel_hub is None:
+        return 0
+    limits = await load_user_concurrency_limits(session, user_id)
+    rpc_payload = {
+        "download": limits["download"],
+        "mix": limits["mix"],
+        "upload": limits["upload"],
+    }
+
+    machine_ids: list[str] = []
+    if target_machine_id:
+        machine_ids = [target_machine_id]
+    else:
+        for method_name in ("get_online_devices", "online_devices", "list_online_devices"):
+            fn = getattr(tunnel_hub, method_name, None)
+            if callable(fn):
+                res = fn(str(user_id))
+                if not res:
+                    res = fn(user_id)
+                if isinstance(res, list):
+                    for dev in res:
+                        if isinstance(dev, dict) and dev.get("machine_id"):
+                            machine_ids.append(str(dev["machine_id"]))
+                    break
+
+    pushed = 0
+    for mid in machine_ids:
+        try:
+            await _dispatch_tunnel_action(
+                tunnel_hub,
+                user_id=str(user_id),
+                action="set_concurrency",
+                payload=rpc_payload,
+                target_machine_id=mid,
+                timeout_sec=10.0,
+            )
+            pushed += 1
+        except Exception:
+            continue
+    return pushed
+
+
 @router.get("/settings/schema", response_model=SettingsSchemaResponse)
 async def get_settings_schema(
     current_user: User = Depends(get_current_user),
 ) -> SettingsSchemaResponse:
-    """Return the complete 39-setting schema across 6 sections."""
+    """Return the complete 45-setting schema across 7 sections."""
     _ = current_user
     return SettingsSchemaResponse(
         total=len(ACTIVE_SETTINGS_SCHEMA),
@@ -1541,6 +1704,7 @@ async def get_user_settings(
 
 @router.patch("/settings", response_model=SettingsResponse)
 async def patch_user_settings(
+    request: Request,
     payload: SettingsPatchRequest,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
@@ -1614,6 +1778,12 @@ async def patch_user_settings(
 
     if session.in_transaction():
         await session.commit()
+
+    if patch and any(k in CONCURRENCY_SETTING_KEYS for k in patch):
+        tunnel_hub = getattr(request.app.state, "tunnel_hub", None)
+        if tunnel_hub is not None:
+            with contextlib.suppress(Exception):
+                await push_concurrency_to_desktops(session, current_user.id, tunnel_hub)
 
     return await _load_user_settings(session, current_user)
 

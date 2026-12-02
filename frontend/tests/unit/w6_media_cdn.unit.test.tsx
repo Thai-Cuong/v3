@@ -139,18 +139,23 @@ describe('Wave 6 Frontend: M4 Product Media Refresh, Library Cross-Invalidation 
 
       renderWithProviders(<MatchingSearchModal row={baseRow} onClose={vi.fn()} />, qc)
 
-      // Both Toàn ảnh (custom crop active) and Làm mới ảnh are present
-      expect(screen.getByRole('button', { name: /Toàn ảnh/i })).toBeInTheDocument()
+      // Both Full ảnh and Làm mới ảnh are present
+      expect(screen.getByRole('button', { name: /Full ảnh/i })).toBeInTheDocument()
       const refreshBtn = screen.getByTestId('refresh-product-media-btn')
       expect(refreshBtn).toHaveTextContent(/Làm mới ảnh/i)
 
       // Trigger image onError -> shows Vietnamese hint
-      const stage = screen.getByTestId('crop-image-stage')
+      const stage = screen.getByTestId('matching-image-stage')
       const stageImg = within(stage).getByRole('img')
       fireEvent.error(stageImg)
 
       const hint = await screen.findByTestId('product-image-error-hint')
       expect(hint).toHaveTextContent(/Làm mới ảnh/i)
+
+      // Wait for initial detect-boxes to settle so button is unlocked
+      await waitFor(() => {
+        expect(refreshBtn).not.toBeDisabled()
+      })
 
       // Click Làm mới ảnh -> POST /refresh-media, live image strip updates, error hint disappears
       fireEvent.click(refreshBtn)
@@ -165,7 +170,7 @@ describe('Wave 6 Frontend: M4 Product Media Refresh, Library Cross-Invalidation 
         expect(screen.queryByTestId('product-image-error-hint')).not.toBeInTheDocument()
       })
 
-      const updatedImg = within(screen.getByTestId('crop-image-stage')).getByRole('img')
+      const updatedImg = within(screen.getByTestId('matching-image-stage')).getByRole('img')
       expect(updatedImg).toHaveAttribute('src', refreshedUrls[0])
 
       // 2 thumbnail buttons rendered in the live strip
@@ -185,7 +190,7 @@ describe('Wave 6 Frontend: M4 Product Media Refresh, Library Cross-Invalidation 
 
       renderWithProviders(<MatchingSearchModal row={legacyRow} onClose={vi.fn()} />)
 
-      const stage = screen.getByTestId('crop-image-stage')
+      const stage = screen.getByTestId('matching-image-stage')
       expect(within(stage).queryByRole('img')).not.toBeInTheDocument()
       expect(screen.getByTestId('product-image-error-hint')).toBeInTheDocument()
     })

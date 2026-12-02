@@ -67,7 +67,7 @@ function cookieBadge(status: ShopeeAccountRow['cookie_status']) {
 
 export default function AccountsPage() {
   const qc = useQueryClient()
-  const { pushToast, quota } = useAuth()
+  const { pushToast, quota, privacyMode } = useAuth()
   const normQuota = normalizeQuota(quota)
 
   const accountsQuery = useAccounts(true)
@@ -283,9 +283,18 @@ export default function AccountsPage() {
       header: 'Đơn 30d / Hoa hồng',
       align: 'right',
       cell: (row) => (
-        <div className="font-mono text-[12.5px] tabular-nums">
-          <div className="font-semibold text-ink">{fmtInt(row.orders_30d)} đơn</div>
-          <div className="text-[11.5px] text-emerald-700">{fmtVnd(row.net_commission_30d)}</div>
+        <div className="font-mono text-[12.5px] tabular-nums" data-testid={`account-perf-${row.id}`}>
+          {privacyMode ? (
+            <>
+              <div className="font-semibold text-ink-muted">•••</div>
+              <div className="text-[11.5px] text-ink-faint">Đã ẩn</div>
+            </>
+          ) : (
+            <>
+              <div className="font-semibold text-ink">{fmtInt(row.orders_30d)} đơn</div>
+              <div className="text-[11.5px] text-emerald-700">{fmtVnd(row.net_commission_30d)}</div>
+            </>
+          )}
         </div>
       ),
     },
@@ -426,9 +435,9 @@ export default function AccountsPage() {
           },
           {
             label: 'Hoa hồng thực nhận 30d',
-            value: fmtVnd(stats.comm30),
-            sub: 'Tổng toàn bộ kênh',
-            tone: 'success',
+            value: privacyMode ? '•••' : fmtVnd(stats.comm30),
+            sub: privacyMode ? 'Chế độ riêng tư đang bật' : 'Tổng toàn bộ kênh',
+            tone: privacyMode ? 'neutral' : 'success',
           },
         ]}
       />

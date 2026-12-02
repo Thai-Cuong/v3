@@ -9,10 +9,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db_session, with_tenant_tx
+from app.core.database import get_db_session, get_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.core.quota import ACTIVE_PUBLISH_STATUSES, EffectivePlan, quota_guard, vn_today
 from app.core.security import decrypt_secret, encrypt_secret, mask_email
@@ -45,6 +45,9 @@ from app.schemas.accounts import (
     BulkCheckItemResult,
     BulkDeleteAccountsRequest,
     BulkDeleteAccountsResponse,
+    BulkDeleteAccountVideoFailure,
+    BulkDeleteAccountVideosRequest,
+    BulkDeleteAccountVideosResponse,
     BulkImportAccountResultItem,
     BulkImportAccountsRequest,
     BulkImportAccountsResponse,
@@ -77,6 +80,68 @@ router = APIRouter(prefix="/api/v3/accounts", tags=["accounts"])
 
 CANCELLABLE_JOB_STATUSES: tuple[str, ...] = ("QUEUED", "SCHEDULED", "READY", "PREPARING_MIX", "RETRY_WAIT")
 COOLDOWN_HOURS = 24
+_BULK_DELETE_PACE_SEC = 0.2
+
+
+async def _upsert_account_videos_page1_tx(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    acc: ShopeeAccount,
+    timeline: dict[str, Any],
+    now: datetime,
+) -> None:
+    """Upsert page-1 timeline videos into `shopee_account_videos` and sync account cursors/stats."""
+    videos = timeline.get("videos") or []
+    perf = dict(acc.perf_30d_json or {})
+    perf["channel_video_count"] = len(videos)
+    perf["channel_total_views"] = _safe_int(timeline.get("total_views"), 0)
+    perf["channel_total_likes"] = _safe_int(timeline.get("total_likes"), 0)
+    acc.perf_30d_json = perf
+    acc.timeline_has_more = bool(timeline.get("has_more"))
+    acc.timeline_next_cursor = str(timeline.get("page_context") or "")
+
+    for vid in videos:
+        existing_vid = (
+            await session.execute(
+                select(ShopeeAccountVideo).where(
+                    ShopeeAccountVideo.user_id == user_id,
+                    ShopeeAccountVideo.account_id == acc.id,
+                    ShopeeAccountVideo.post_id == vid["post_id"],
+                )
+            )
+        ).scalar_one_or_none()
+        stats_obj = {
+            "views": vid["views"],
+            "likes": vid["likes"],
+            "comments": vid["comments"],
+            "shares": vid["shares"],
+            "create_time": vid["create_time"],
+        }
+        if existing_vid is None:
+            session.add(
+                ShopeeAccountVideo(
+                    user_id=user_id,
+                    account_id=acc.id,
+                    post_id=vid["post_id"],
+                    video_id=vid["video_id"],
+                    caption=vid["caption"],
+                    cover_url=vid["cover_url"],
+                    video_url=vid["video_url"],
+                    products_count=vid["products_count"],
+                    products_json=vid["products_json"],
+                    stats_json=stats_obj,
+                    posted_at=vid["posted_at"],
+                    synced_at=now,
+                )
+            )
+        else:
+            existing_vid.caption = vid["caption"]
+            existing_vid.cover_url = vid["cover_url"]
+            existing_vid.video_url = vid["video_url"]
+            existing_vid.products_count = vid["products_count"]
+            existing_vid.products_json = vid["products_json"]
+            existing_vid.stats_json = stats_obj
+            existing_vid.synced_at = now
 
 
 def get_gateway_dep(request: Request) -> ShopeeGateway:
@@ -1315,7 +1380,6 @@ async def sync_account_endpoint(
 
             perf_in = synced.get("perf") or {}
             timeline = synced.get("timeline") or {}
-            videos = timeline.get("videos") or []
 
             perf = dict(acc.perf_30d_json or {})
             perf["orders_30d"] = _safe_int(perf_in.get("orders"), 0)
@@ -1324,55 +1388,9 @@ async def sync_account_endpoint(
             perf["est_commission_30d"] = _safe_float(perf_in.get("est_commission"), 0.0)
             perf["net_commission_30d"] = _safe_float(perf_in.get("net_commission"), 0.0)
             perf["unread_notifications"] = _safe_int(synced.get("unread_notifications"), 0)
-            perf["channel_video_count"] = len(videos)
-            perf["channel_total_views"] = _safe_int(timeline.get("total_views"), 0)
-            perf["channel_total_likes"] = _safe_int(timeline.get("total_likes"), 0)
             acc.perf_30d_json = perf
-            acc.timeline_has_more = bool(timeline.get("has_more"))
-            acc.timeline_next_cursor = str(timeline.get("page_context") or "")
 
-            for vid in videos:
-                existing_vid = (
-                    await session.execute(
-                        select(ShopeeAccountVideo).where(
-                            ShopeeAccountVideo.user_id == current_user.id,
-                            ShopeeAccountVideo.account_id == acc.id,
-                            ShopeeAccountVideo.post_id == vid["post_id"],
-                        )
-                    )
-                ).scalar_one_or_none()
-                stats_obj = {
-                    "views": vid["views"],
-                    "likes": vid["likes"],
-                    "comments": vid["comments"],
-                    "shares": vid["shares"],
-                    "create_time": vid["create_time"],
-                }
-                if existing_vid is None:
-                    session.add(
-                        ShopeeAccountVideo(
-                            user_id=current_user.id,
-                            account_id=acc.id,
-                            post_id=vid["post_id"],
-                            video_id=vid["video_id"],
-                            caption=vid["caption"],
-                            cover_url=vid["cover_url"],
-                            video_url=vid["video_url"],
-                            products_count=vid["products_count"],
-                            products_json=vid["products_json"],
-                            stats_json=stats_obj,
-                            posted_at=vid["posted_at"],
-                            synced_at=now,
-                        )
-                    )
-                else:
-                    existing_vid.caption = vid["caption"]
-                    existing_vid.cover_url = vid["cover_url"]
-                    existing_vid.video_url = vid["video_url"]
-                    existing_vid.products_count = vid["products_count"]
-                    existing_vid.products_json = vid["products_json"]
-                    existing_vid.stats_json = stats_obj
-                    existing_vid.synced_at = now
+            await _upsert_account_videos_page1_tx(session, current_user.id, acc, timeline, now)
 
         acc.last_checked_at = now
         acc.last_synced_at = now
@@ -1397,6 +1415,24 @@ async def sync_account_endpoint(
     )
 
 
+async def _load_sync_max_concurrency(session: AsyncSession, user_id: uuid.UUID) -> int:
+    raw = (
+        await session.execute(
+            select(UserSetting.value_json).where(
+                UserSetting.user_id == user_id,
+                UserSetting.key == "sync.max_concurrency",
+            )
+        )
+    ).scalar_one_or_none()
+    if raw is None or isinstance(raw, bool):
+        return 2
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, min(4, val))
+
+
 @router.post("/bulk-check", response_model=BulkCheckAccountsResponse)
 async def bulk_check_accounts(
     payload: BulkCheckAccountsRequest,
@@ -1404,28 +1440,31 @@ async def bulk_check_accounts(
     session: AsyncSession = Depends(get_db_session),
     gateway: ShopeeGateway = Depends(get_gateway_dep),
 ) -> BulkCheckAccountsResponse:
-    results: list[BulkCheckItemResult] = []
-    for raw_id in payload.account_ids:
+    async with with_tenant_tx(session, current_user.id):
+        sync_conc = await _load_sync_max_concurrency(session, current_user.id)
+    await session.commit()
+
+    async def _check_one(work_session: AsyncSession, raw_id: str) -> BulkCheckItemResult:
         acc_uuid = _parse_uuid(raw_id)
         try:
-            async with with_tenant_tx(session, current_user.id):
-                acc = await _get_owned_account(session, current_user.id, acc_uuid)
+            async with with_tenant_tx(work_session, current_user.id):
+                acc = await _get_owned_account(work_session, current_user.id, acc_uuid)
             res = await gateway.check_live(
-                session,
+                work_session,
                 current_user,
                 acc,
                 target_machine_id=payload.target_machine_id,
             )
             status = cast(ShopeeCookieStatus, str(res.get("cookie_status") or "UNKNOWN"))
-            async with with_tenant_tx(session, current_user.id):
-                acc = await _get_owned_account(session, current_user.id, acc_uuid)
+            async with with_tenant_tx(work_session, current_user.id):
+                acc = await _get_owned_account(work_session, current_user.id, acc_uuid)
                 prev_cookie_status = acc.cookie_status
                 acc.cookie_status = status
                 acc.cookie_error = str(res.get("cookie_error") or "")
                 acc.last_checked_at = datetime.now(UTC)
                 acc.updated_at = datetime.now(UTC)
-                await session.flush()
-            await session.commit()
+                await work_session.flush()
+            await work_session.commit()
             if prev_cookie_status != "EXPIRED" and status == "EXPIRED":
                 await send_alert_webhook(
                     current_user.id,
@@ -1436,23 +1475,32 @@ async def bulk_check_accounts(
                     level="WARNING",
                     details={"account_id": str(acc.id), "account_name": acc.name, "spc_u": acc.spc_u},
                 )
-            results.append(
-                BulkCheckItemResult(
-                    account_id=str(acc_uuid),
-                    ok=True,
-                    cookie_status=status,
-                    error=str(res.get("cookie_error") or ""),
-                )
+            return BulkCheckItemResult(
+                account_id=str(acc_uuid),
+                ok=True,
+                cookie_status=status,
+                error=str(res.get("cookie_error") or ""),
             )
         except AppError as exc:
-            results.append(
-                BulkCheckItemResult(
-                    account_id=str(acc_uuid),
-                    ok=False,
-                    cookie_status="ERROR",
-                    error=exc.message,
-                )
+            return BulkCheckItemResult(
+                account_id=str(acc_uuid),
+                ok=False,
+                cookie_status="ERROR",
+                error=exc.message,
             )
+
+    if len(payload.account_ids) <= 1 or sync_conc <= 1:
+        results = [await _check_one(session, raw_id) for raw_id in payload.account_ids]
+    else:
+        sem = asyncio.Semaphore(sync_conc)
+        factory = get_session_factory()
+
+        async def _worker(raw_id: str) -> BulkCheckItemResult:
+            async with sem, factory() as worker_session:
+                return await _check_one(worker_session, raw_id)
+
+        results = list(await asyncio.gather(*(_worker(rid) for rid in payload.account_ids)))
+
     return BulkCheckAccountsResponse(checked_count=len(results), results=results)
 
 
@@ -1731,14 +1779,15 @@ async def mark_account_notifications_read(
 async def list_account_videos_endpoint(
     account_id: str,
     refresh: bool = Query(default=False),
-    limit: int = Query(default=20, ge=1, le=50),
-    page_context: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=100),
+    page_context: str | None = Query(default=None),
     target_machine_id: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     gateway: ShopeeGateway = Depends(get_gateway_dep),
 ) -> AccountVideosResponse:
     acc_uuid = _parse_uuid(account_id)
+    ctx = (page_context or "").strip()
     async with with_tenant_tx(session, current_user.id):
         acc = await _get_owned_account(session, current_user.id, acc_uuid)
 
@@ -1747,10 +1796,20 @@ async def list_account_videos_endpoint(
             session,
             current_user,
             acc,
-            limit=limit,
-            page_context=page_context,
+            limit=min(limit, 50),
+            page_context=ctx,
             target_machine_id=target_machine_id,
         )
+        # When refreshing page 1 (empty cursor), persist into shopee_account_videos & update account cursors
+        if ctx == "" and (res.get("ok") or res.get("videos")):
+            now = datetime.now(UTC)
+            async with with_tenant_tx(session, current_user.id):
+                db_acc = await _get_owned_account(session, current_user.id, acc_uuid)
+                await _upsert_account_videos_page1_tx(session, current_user.id, db_acc, res, now)
+                db_acc.updated_at = now
+                await session.flush()
+            await session.commit()
+
         items = [
             AccountVideoItem(
                 post_id=str(v["post_id"]),
@@ -1814,6 +1873,92 @@ async def list_account_videos_endpoint(
     )
 
 
+@router.post("/{account_id}/videos/bulk-delete", response_model=BulkDeleteAccountVideosResponse)
+async def bulk_delete_account_videos_endpoint(
+    account_id: str,
+    payload: BulkDeleteAccountVideosRequest,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    gateway: ShopeeGateway = Depends(get_gateway_dep),
+) -> BulkDeleteAccountVideosResponse:
+    """Sequentially delete multiple channel videos on Shopee and remove succeeded rows under FORCE RLS."""
+    acc_uuid = _parse_uuid(account_id)
+    unique_post_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_pid in payload.post_ids:
+        clean = str(raw_pid).strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            unique_post_ids.append(clean)
+    if not unique_post_ids:
+        raise AppError(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message="Cần chọn ít nhất 1 video hợp lệ để xóa.",
+        )
+
+    async with with_tenant_tx(session, current_user.id):
+        acc = await _get_owned_account(session, current_user.id, acc_uuid)
+
+    deleted_post_ids: list[str] = []
+    failures: list[BulkDeleteAccountVideoFailure] = []
+    total_req = len(unique_post_ids)
+
+    for idx, post_id in enumerate(unique_post_ids):
+        try:
+            res = await gateway.delete_account_video(
+                session,
+                current_user,
+                acc,
+                post_id=post_id,
+                target_machine_id=payload.target_machine_id,
+            )
+            if res.get("ok"):
+                deleted_post_ids.append(post_id)
+            else:
+                failures.append(
+                    BulkDeleteAccountVideoFailure(
+                        post_id=post_id,
+                        error=str(res.get("error") or "Không thể xóa video trên Shopee."),
+                    )
+                )
+        except AppError as exc:
+            failures.append(BulkDeleteAccountVideoFailure(post_id=post_id, error=exc.message))
+        except Exception as exc:
+            failures.append(BulkDeleteAccountVideoFailure(post_id=post_id, error=str(exc)))
+
+        if idx < total_req - 1 and _BULK_DELETE_PACE_SEC > 0:
+            await asyncio.sleep(_BULK_DELETE_PACE_SEC)
+
+    if deleted_post_ids:
+        now = datetime.now(UTC)
+        async with with_tenant_tx(session, current_user.id):
+            await session.execute(
+                delete(ShopeeAccountVideo).where(
+                    ShopeeAccountVideo.user_id == current_user.id,
+                    ShopeeAccountVideo.account_id == acc.id,
+                    ShopeeAccountVideo.post_id.in_(deleted_post_ids),
+                )
+            )
+            db_acc = await _get_owned_account(session, current_user.id, acc_uuid)
+            perf = dict(db_acc.perf_30d_json or {})
+            prev_cnt = _safe_int(perf.get("channel_video_count"), 0)
+            perf["channel_video_count"] = max(0, prev_cnt - len(deleted_post_ids))
+            db_acc.perf_30d_json = perf
+            db_acc.updated_at = now
+            await session.flush()
+        await session.commit()
+
+    return BulkDeleteAccountVideosResponse(
+        account_id=str(acc.id),
+        requested=total_req,
+        deleted_count=len(deleted_post_ids),
+        failed_count=len(failures),
+        deleted_post_ids=deleted_post_ids,
+        failures=failures,
+    )
+
+
 @router.delete("/{account_id}/videos/{post_id:path}", response_model=DeleteAccountVideoResponse)
 async def delete_account_video_endpoint(
     account_id: str,
@@ -1846,7 +1991,12 @@ async def delete_account_video_endpoint(
             ).scalar_one_or_none()
             if existing is not None:
                 await session.delete(existing)
-                await session.flush()
+            db_acc = await _get_owned_account(session, current_user.id, acc_uuid)
+            perf = dict(db_acc.perf_30d_json or {})
+            prev_cnt = _safe_int(perf.get("channel_video_count"), 0)
+            perf["channel_video_count"] = max(0, prev_cnt - 1)
+            db_acc.perf_30d_json = perf
+            await session.flush()
         await session.commit()
     return DeleteAccountVideoResponse(
         ok=bool(res.get("ok")),
