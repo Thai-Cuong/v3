@@ -87,3 +87,5 @@ export function toDatetimeLocalValue(iso: string): string {
   const pad = (x: number) => String(x).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
+
+export { safeExternalHttpUrl } from './url'

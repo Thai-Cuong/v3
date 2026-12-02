@@ -12,6 +12,7 @@ import {
   type CreateAccountRequest,
   type ParseCookieResponse,
   type ShopeeAccountRow,
+  type UpdateAccountRequest,
 } from '@/api/queries/accounts'
 import { useAuth } from '@/shared/authContext'
 import { cn, fmtShortDateTime } from '@/shared/format'
@@ -88,6 +89,7 @@ export default function AccountFormModal({
   const [cookieInput, setCookieInput] = useState('')
   const [egressMode, setEgressMode] = useState<'pc_tunnel' | 'proxy'>('pc_tunnel')
   const [proxyUrl, setProxyUrl] = useState('')
+  const [proxyDirty, setProxyDirty] = useState(false)
   const [dailyQuota, setDailyQuota] = useState(String(defaultDailyQuota))
   const [perfRange, setPerfRange] = useState<AccountPerfRange>('30d')
   const [noCartPolicy, setNoCartPolicy] = useState<'inherit' | 'block' | 'post_without_cart'>('inherit')
@@ -114,6 +116,7 @@ export default function AccountFormModal({
     setSubmitError('')
     setBulkLines('')
     setBulkResult(null)
+    setProxyDirty(false)
 
     if (editing) {
       setName(editing.name || '')
@@ -259,19 +262,33 @@ export default function AccountFormModal({
 
     try {
       if (editing) {
+        const trimmedProxy = proxyUrl.trim()
+        const initialProxy = (editing.proxy_url || '').trim()
+        const isUnchangedMaskedProxy =
+          egressMode === 'proxy' &&
+          (!proxyDirty || (trimmedProxy === initialProxy && trimmedProxy.includes('***:***')))
+
+        const updateBody: Partial<UpdateAccountRequest> = {
+          name: name.trim() || editing.name,
+          group_name: groupName.trim(),
+          cookie: cookieInput.trim() || undefined,
+          egress_mode: egressMode,
+          daily_quota: safeQuota,
+          perf_range: perfRange,
+          no_cart_policy: noCartPolicy,
+          notes: notes.trim(),
+        }
+        if (egressMode === 'pc_tunnel') {
+          if (initialProxy || proxyDirty) {
+            updateBody.proxy_url = ''
+          }
+        } else if (!isUnchangedMaskedProxy) {
+          updateBody.proxy_url = trimmedProxy
+        }
+
         await updateAccountMutation.mutateAsync({
           accountId: editing.id,
-          body: {
-            name: name.trim() || editing.name,
-            group_name: groupName.trim(),
-            cookie: cookieInput.trim() || undefined,
-            egress_mode: egressMode,
-            proxy_url: egressMode === 'proxy' ? proxyUrl.trim() : '',
-            daily_quota: safeQuota,
-            perf_range: perfRange,
-            no_cart_policy: noCartPolicy,
-            notes: notes.trim(),
-          },
+          body: updateBody,
         })
         pushToast('success', `Đã cập nhật tài khoản "${name.trim() || editing.name}"`)
       } else {
@@ -577,7 +594,7 @@ export default function AccountFormModal({
                   onChange={(e) => setEgressMode(e.target.value as 'pc_tunnel' | 'proxy')}
                 >
                   <option value="pc_tunnel">PC Tunnel (Mạng máy tính cá nhân)</option>
-                  <option value="proxy">Proxy riêng (HTTP/SOCKS5)</option>
+                  <option value="proxy">Proxy riêng (HTTP/HTTPS)</option>
                 </Select>
               </FormField>
 
@@ -594,13 +611,16 @@ export default function AccountFormModal({
             </div>
 
             {egressMode === 'proxy' && (
-              <FormField label="Địa chỉ Proxy" hint="VD: http://user:pass@ip:port hoặc socks5://ip:port">
+              <FormField label="Địa chỉ Proxy" hint="VD: http://user:pass@host:port hoặc https://host:port">
                 <div className="flex items-center gap-2">
                   <Input
                     data-testid="account-proxy-input"
                     value={proxyUrl}
-                    onChange={(e) => setProxyUrl(e.target.value)}
-                    placeholder="http://user:pass@1.2.3.4:8080"
+                    onChange={(e) => {
+                      setProxyUrl(e.target.value)
+                      setProxyDirty(true)
+                    }}
+                    placeholder="http://user:pass@host:port"
                     className="font-mono text-[12px]"
                   />
                   <Button
