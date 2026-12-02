@@ -24,8 +24,9 @@ from app.models.auth import User
 from app.models.matching import MatchAudit, ProductMatch, ShopeeProduct
 from app.models.publishing import UserSetting
 from app.models.shopee import ShopeeAccount
-from app.models.tiktok import TiktokProduct, TiktokVideoProduct
+from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
 from app.routers.auth import get_current_user
+from app.routers.channels import load_user_fallback_cookie
 from app.schemas.matching import (
     BulkAutoMatchRequest,
     BulkAutoMatchStatusResponse,
@@ -40,6 +41,8 @@ from app.schemas.matching import (
     RefreshCommissionsRequest,
     RefreshCommissionsResponse,
     RefreshedCommissionEntry,
+    RefreshProductMediaRequest,
+    RefreshProductMediaResponse,
     RejectMatchesRequest,
     SaveProductMatchesRequest,
     SaveProductMatchesResponse,
@@ -48,9 +51,17 @@ from app.services.matcher_engine import (
     MAX_CONFIRMED_MATCHES,
     MatcherEngine,
     get_matcher_engine,
+    is_image_fetch_recoverable_error,
 )
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.shopee_gateway import ShopeeGateway
+from app.services.tiktok_crawler import (
+    MAX_PRODUCT_IMAGES,
+    PLACEHOLDER_SHOP_ICON_SUBSTR,
+    TiktokCrawlerService,
+    _normalize_product_image_url,
+    get_tiktok_crawler,
+)
 
 router = APIRouter(prefix="/api/v3/matching", tags=["matching"])
 
@@ -72,6 +83,195 @@ def get_realtime_dep(request: Request) -> RealtimeHub:
     if isinstance(custom, RealtimeHub):
         return custom
     return get_realtime_hub()
+
+
+def get_crawler_dep(request: Request) -> TiktokCrawlerService:
+    custom = getattr(request.app.state, "tiktok_crawler", None)
+    if isinstance(custom, TiktokCrawlerService):
+        return custom
+    return get_tiktok_crawler()
+
+
+def _clean_product_images(raw_images: Any, raw_cover: str = "") -> tuple[str, list[str]]:
+    """Filter out fake TikTok cart icon placeholder and cap product images at MAX_PRODUCT_IMAGES (9)."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_images, list):
+        for entry in raw_images:
+            if not isinstance(entry, str):
+                continue
+            norm = _normalize_product_image_url(entry)
+            if norm and norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+                if len(cleaned) >= MAX_PRODUCT_IMAGES:
+                    break
+    cover = _normalize_product_image_url(raw_cover or "")
+    if not cover and cleaned:
+        cover = cleaned[0]
+    return cover, cleaned
+
+
+def _needs_image_rescue(image_url: str) -> bool:
+    u = (image_url or "").strip()
+    return (not u) or (PLACEHOLDER_SHOP_ICON_SUBSTR in u.lower())
+
+
+def _pick_image_at_index(images: list[str], cover_url: str, image_index: int) -> str:
+    if 0 <= image_index < len(images):
+        return images[image_index]
+    if images:
+        return images[0]
+    return cover_url
+
+
+async def _refresh_product_media_from_source_video(
+    session: AsyncSession,
+    user: User,
+    product_ref: str,
+    *,
+    crawler: TiktokCrawlerService,
+    target_machine_id: str | None = None,
+) -> RefreshProductMediaResponse:
+    """Refresh 1 TikTok product's images from ONLY its newest linked source video (NEVER crawls whole channel, 0 bytes on VPS)."""
+    if session.in_transaction():
+        await session.commit()
+
+    async with with_tenant_tx(session, user.id):
+        tp = await _find_tiktok_product(session, user.id, product_ref)
+        if tp is None:
+            raise AppError(
+                status_code=404,
+                code=ErrorCode.NOT_FOUND,
+                message="Không tìm thấy sản phẩm TikTok để làm mới ảnh.",
+            )
+        link_row = (
+            await session.execute(
+                select(TiktokVideo, TiktokChannel)
+                .join(
+                    TiktokVideoProduct,
+                    (TiktokVideoProduct.user_id == TiktokVideo.user_id)
+                    & (TiktokVideoProduct.video_id == TiktokVideo.video_id),
+                )
+                .join(
+                    TiktokChannel,
+                    (TiktokChannel.user_id == TiktokVideo.user_id)
+                    & (TiktokChannel.id == TiktokVideo.channel_id),
+                )
+                .where(
+                    TiktokVideoProduct.user_id == user.id,
+                    TiktokVideoProduct.product_id == tp.product_id,
+                )
+                .order_by(TiktokVideo.created_time.desc().nullslast(), TiktokVideo.updated_at.desc())
+                .limit(1)
+            )
+        ).first()
+        fallback_cookie = await load_user_fallback_cookie(session, user.id)
+        tp_uuid = tp.id
+        tp_pid = str(tp.product_id)
+        if link_row is None:
+            raise AppError(
+                status_code=404,
+                code=ErrorCode.NOT_FOUND,
+                message="Không tìm thấy video nguồn liên kết với sản phẩm này để làm mới ảnh.",
+                details={"product_id": tp_pid},
+            )
+        source_vid_id = str(link_row[0].video_id)
+        source_ch_handle = str(link_row[1].handle)
+    if session.in_transaction():
+        await session.commit()
+
+    detail = await crawler.fetch_video_page_detail(
+        session,
+        user,
+        source_ch_handle,
+        source_vid_id,
+        fallback_cookie=fallback_cookie,
+        target_machine_id=target_machine_id,
+    )
+    if not isinstance(detail, dict) or detail.get("error"):
+        err_txt = str(detail.get("error") if isinstance(detail, dict) else "invalid_response")
+        raise AppError(
+            status_code=502,
+            code=ErrorCode.BAD_REQUEST,
+            message=f"Không thể làm mới ảnh sản phẩm từ video nguồn {source_vid_id}: {err_txt}",
+            details={"product_id": tp_pid, "video_id": source_vid_id},
+        )
+
+    matched_prod: dict[str, Any] | None = None
+    raw_products = detail.get("products")
+    if isinstance(raw_products, list):
+        for p_item in raw_products:
+            if isinstance(p_item, dict) and str(p_item.get("product_id") or "").strip() == tp_pid:
+                matched_prod = p_item
+                break
+
+    new_cover = ""
+    new_images: list[str] = []
+    if matched_prod is not None:
+        new_cover, new_images = _clean_product_images(
+            matched_prod.get("images"),
+            str(matched_prod.get("cover_url") or ""),
+        )
+
+    vid_cover = str(detail.get("cover_url") or "").strip()
+    vid_play_api = str(detail.get("signed_play_url") or "").strip()
+    raw_cookies = detail.get("cookies")
+    vid_tt_chain = (
+        str(raw_cookies.get("tt_chain_token") or "").strip() if isinstance(raw_cookies, dict) else ""
+    )
+
+    now = datetime.now(UTC)
+    async with with_tenant_tx(session, user.id):
+        db_tp = await session.get(TiktokProduct, tp_uuid)
+        if db_tp is None:
+            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy sản phẩm TikTok.")
+
+        if new_images:
+            db_tp.images_json = new_images
+            db_tp.cover_url = new_cover
+            db_tp.updated_at = now
+            final_cover, final_images = new_cover, new_images
+        else:
+            # Strip any legacy placeholder without clobbering valid existing URLs
+            existing_cover, existing_images = _clean_product_images(db_tp.images_json, db_tp.cover_url)
+            if existing_images != (db_tp.images_json or []) or existing_cover != db_tp.cover_url:
+                db_tp.images_json = existing_images
+                db_tp.cover_url = existing_cover
+                db_tp.updated_at = now
+            final_cover, final_images = existing_cover, existing_images
+
+        db_vid = (
+            await session.execute(
+                select(TiktokVideo).where(
+                    TiktokVideo.user_id == user.id,
+                    TiktokVideo.video_id == source_vid_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if db_vid is not None:
+            changed_vid = False
+            if vid_cover:
+                db_vid.cover_url = vid_cover
+                changed_vid = True
+            if vid_play_api:
+                db_vid.play_api_url = vid_play_api
+                changed_vid = True
+            if vid_tt_chain:
+                db_vid.tt_chain_token = vid_tt_chain
+                changed_vid = True
+            if changed_vid:
+                db_vid.updated_at = now
+        await session.flush()
+    if session.in_transaction():
+        await session.commit()
+
+    return RefreshProductMediaResponse(
+        product_id=tp_pid,
+        cover_url=final_cover,
+        images=final_images,
+        refreshed_from_video_id=source_vid_id,
+    )
 
 
 def _parse_uuid(raw: str, label: str = "id") -> uuid.UUID:
@@ -275,25 +475,27 @@ async def get_matching_table(
                     bucket.append(_serialize_match(pm, sp))
 
     await session.commit()
-    rows = [
-        MatchingTableRow(
-            id=str(p.id),
-            product_id=str(p.product_id),
-            title=p.title,
-            anchor_keyword=p.anchor_keyword,
-            category_path=p.category_path,
-            cover_url=p.cover_url,
-            images=[str(u) for u in (p.images_json or [])[:5]],
-            selected_image_index=int(p.selected_image_index),
-            crop_box=p.crop_box_json if isinstance(p.crop_box_json, dict) else None,
-            auto_match_status=p.auto_match_status,
-            video_count=vid_counts.get(str(p.product_id), 0),
-            confirmed_count=confirmed_by_tp.get(p.id, 0),
-            matches=matches_by_tp.get(p.id, []),
-            updated_at=p.updated_at,
+    rows: list[MatchingTableRow] = []
+    for p in products:
+        clean_cover, clean_images = _clean_product_images(p.images_json, p.cover_url)
+        rows.append(
+            MatchingTableRow(
+                id=str(p.id),
+                product_id=str(p.product_id),
+                title=p.title,
+                anchor_keyword=p.anchor_keyword,
+                category_path=p.category_path,
+                cover_url=clean_cover,
+                images=clean_images,
+                selected_image_index=int(p.selected_image_index),
+                crop_box=p.crop_box_json if isinstance(p.crop_box_json, dict) else None,
+                auto_match_status=p.auto_match_status,
+                video_count=vid_counts.get(str(p.product_id), 0),
+                confirmed_count=confirmed_by_tp.get(p.id, 0),
+                matches=matches_by_tp.get(p.id, []),
+                updated_at=p.updated_at,
+            )
         )
-        for p in products
-    ]
     total_pages = math.ceil(total / page_size) if total > 0 else 0
     return MatchingTableResponse(
         items=rows,
@@ -304,12 +506,32 @@ async def get_matching_table(
     )
 
 
+@router.post("/products/{product_id}/refresh-media", response_model=RefreshProductMediaResponse)
+async def refresh_product_media(
+    product_id: str,
+    body: RefreshProductMediaRequest | None = None,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    crawler: TiktokCrawlerService = Depends(get_crawler_dep),
+) -> RefreshProductMediaResponse:
+    """Refresh a TikTok product's real 800x800 images from 1 linked source video (0 bytes on VPS)."""
+    req = body or RefreshProductMediaRequest()
+    return await _refresh_product_media_from_source_video(
+        session,
+        user,
+        product_id,
+        crawler=crawler,
+        target_machine_id=req.target_machine_id,
+    )
+
+
 @router.post("/search", response_model=MatchingSearchResponse)
 async def search_matching_products(
     body: MatchingSearchRequest,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     matcher: MatcherEngine = Depends(get_matcher_dep),
+    crawler: TiktokCrawlerService = Depends(get_crawler_dep),
 ) -> MatchingSearchResponse:
     """Search Shopee products via Group 4 SEARCH_H2 + Pillow crop + 20-min `redis-cache`."""
     account = await _resolve_shopee_account(session, user, body.account_id)
@@ -367,6 +589,28 @@ async def search_matching_products(
                 code=ErrorCode.VALIDATION_ERROR,
                 message="Chuỗi image_b64 không hợp lệ.",
             ) from exc
+
+    # M4: Pre-flight 1-time auto-rescue if product image is empty or legacy fake cart icon
+    did_media_rescue = False
+    if (
+        eff_mode in ("hybrid", "image")
+        and image_bytes is None
+        and tp is not None
+        and _needs_image_rescue(image_url)
+    ):
+        did_media_rescue = True
+        with contextlib.suppress(AppError):
+            refreshed = await _refresh_product_media_from_source_video(
+                session,
+                user,
+                tp.product_id,
+                crawler=crawler,
+                target_machine_id=body.target_machine_id,
+            )
+            rescued_url = _pick_image_at_index(refreshed.images, refreshed.cover_url, body.image_index)
+            if rescued_url:
+                image_url = rescued_url
+
     if not keyword and not image_bytes and not (eff_mode in ("hybrid", "image") and image_url):
         raise AppError(
             status_code=422,
@@ -374,20 +618,56 @@ async def search_matching_products(
             message="Cần cung cấp keyword, image_url hoặc image_b64 để tìm kiếm sản phẩm Shopee.",
         )
 
-    result = await matcher.search_and_rank(
-        session,
-        user,
-        account,
-        mode=eff_mode,
-        keyword=keyword,
-        image_url=image_url,
-        image_bytes=image_bytes,
-        image_index=body.image_index,
-        crop_box=crop_dict,
-        limit=eff_limit,
-        tiktok_product=tp,
-        target_machine_id=body.target_machine_id,
-    )
+    try:
+        result = await matcher.search_and_rank(
+            session,
+            user,
+            account,
+            mode=eff_mode,
+            keyword=keyword,
+            image_url=image_url,
+            image_bytes=image_bytes,
+            image_index=body.image_index,
+            crop_box=crop_dict,
+            limit=eff_limit,
+            tiktok_product=tp,
+            target_machine_id=body.target_machine_id,
+        )
+    except AppError as exc:
+        # M4: 1-time auto-rescue when shop deleted/changed product image (HTTP 401/403/404/410)
+        if (
+            not did_media_rescue
+            and eff_mode in ("hybrid", "image")
+            and image_bytes is None
+            and tp is not None
+            and is_image_fetch_recoverable_error(exc)
+        ):
+            refreshed = await _refresh_product_media_from_source_video(
+                session,
+                user,
+                tp.product_id,
+                crawler=crawler,
+                target_machine_id=body.target_machine_id,
+            )
+            rescued_url = _pick_image_at_index(refreshed.images, refreshed.cover_url, body.image_index)
+            if not rescued_url or _needs_image_rescue(rescued_url):
+                raise
+            result = await matcher.search_and_rank(
+                session,
+                user,
+                account,
+                mode=eff_mode,
+                keyword=keyword,
+                image_url=rescued_url,
+                image_bytes=None,
+                image_index=body.image_index,
+                crop_box=crop_dict,
+                limit=eff_limit,
+                tiktok_product=tp,
+                target_machine_id=body.target_machine_id,
+            )
+        else:
+            raise
 
     cands_out = [
         MatchedShopeeItem(
@@ -428,6 +708,7 @@ async def bulk_auto_match(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     matcher: MatcherEngine = Depends(get_matcher_dep),
+    crawler: TiktokCrawlerService = Depends(get_crawler_dep),
     realtime: RealtimeHub = Depends(get_realtime_dep),
 ) -> BulkAutoMatchStatusResponse:
     """Auto-match pending TikTok products against Shopee using `matching.high_confidence` threshold."""
@@ -469,20 +750,64 @@ async def bulk_auto_match(
             kw = (tp.title or tp.anchor_keyword or "").strip()
             imgs = tp.images_json or []
             tp_image_url = (str(imgs[0]).strip() if imgs else "") or (tp.cover_url or "").strip()
+            did_rescue = False
+            if body.mode in ("hybrid", "image") and _needs_image_rescue(tp_image_url):
+                did_rescue = True
+                with contextlib.suppress(AppError):
+                    refreshed = await _refresh_product_media_from_source_video(
+                        session,
+                        user,
+                        tp.product_id,
+                        crawler=crawler,
+                        target_machine_id=body.target_machine_id,
+                    )
+                    rescued = _pick_image_at_index(refreshed.images, refreshed.cover_url, 0)
+                    if rescued:
+                        tp_image_url = rescued
             if not kw and not (body.mode in ("hybrid", "image") and tp_image_url):
                 processed += 1
                 continue
-            res = await matcher.search_and_rank(
-                session,
-                user,
-                account,
-                mode=body.mode,
-                keyword=kw,
-                image_url=tp_image_url if body.mode in ("hybrid", "image") else "",
-                limit=5,
-                tiktok_product=tp,
-                target_machine_id=body.target_machine_id,
-            )
+            try:
+                res = await matcher.search_and_rank(
+                    session,
+                    user,
+                    account,
+                    mode=body.mode,
+                    keyword=kw,
+                    image_url=tp_image_url if body.mode in ("hybrid", "image") else "",
+                    limit=5,
+                    tiktok_product=tp,
+                    target_machine_id=body.target_machine_id,
+                )
+            except AppError as exc:
+                if (
+                    not did_rescue
+                    and body.mode in ("hybrid", "image")
+                    and is_image_fetch_recoverable_error(exc)
+                ):
+                    refreshed = await _refresh_product_media_from_source_video(
+                        session,
+                        user,
+                        tp.product_id,
+                        crawler=crawler,
+                        target_machine_id=body.target_machine_id,
+                    )
+                    rescued = _pick_image_at_index(refreshed.images, refreshed.cover_url, 0)
+                    if not rescued or _needs_image_rescue(rescued):
+                        raise
+                    res = await matcher.search_and_rank(
+                        session,
+                        user,
+                        account,
+                        mode=body.mode,
+                        keyword=kw,
+                        image_url=rescued,
+                        limit=5,
+                        tiktok_product=tp,
+                        target_machine_id=body.target_machine_id,
+                    )
+                else:
+                    raise
             async with with_tenant_tx(session, user.id):
                 db_tp = await session.get(TiktokProduct, tp.id)
                 top = res.candidates[0] if res.candidates else None

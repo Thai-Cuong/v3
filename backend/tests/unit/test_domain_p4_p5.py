@@ -605,8 +605,8 @@ async def test_tc_4_1_tiktok_crawl_cookies_quota_and_302_refresh(
             .scalars()
             .all()
         )
-    assert usage.tiktok_requests_used == 4  # embed + video_page + creator_item_list + resolve_play_url
-    assert len(ledger) == 4
+    assert usage.tiktok_requests_used == 5  # embed + video_page + creator_item_list + refresh video_page (M2 force_page_refetch) + resolve_play_url
+    assert len(ledger) == 5
     assert any(ev == "crawl.progress" for _, ev, _ in realtime.events)
 
 

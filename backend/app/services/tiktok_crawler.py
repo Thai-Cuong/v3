@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +43,11 @@ _UNIVERSAL_RE = re.compile(
     re.S | re.I,
 )
 _STRIP_PLAY_PARAMS = frozenset({"format", "source", "language", "version"})
+
+PLACEHOLDER_SHOP_ICON_SUBSTR = "6805474799129724943shopify.png"
+TIKTOK_OEC_IMAGE_PREFIX = "https://p16-oec-sg.ibyteimg.com/"
+TIKTOK_OEC_IMAGE_SUFFIX = "~tplv-aphluv4xwc-resize-jpeg:800:800.jpeg"
+MAX_PRODUCT_IMAGES = 9
 
 
 def normalize_tiktok_handle(raw: str) -> str:
@@ -276,35 +281,78 @@ def _as_list(val: Any) -> list[Any]:
     return val if isinstance(val, list) else []
 
 
+def _normalize_product_image_url(raw: str) -> str:
+    """Normalize TikTok Shop product image URL/URI to full 800x800 URL; reject fake cart placeholder icon."""
+    if not isinstance(raw, str):
+        return ""
+    u = raw.strip()
+    if not u or PLACEHOLDER_SHOP_ICON_SUBSTR in u.lower():
+        return ""
+    if u.startswith(("http://", "https://")):
+        return u
+    clean = u.lstrip("/")
+    if not clean:
+        return ""
+    if "~tplv-" not in clean:
+        return f"{TIKTOK_OEC_IMAGE_PREFIX}{clean}{TIKTOK_OEC_IMAGE_SUFFIX}"
+    return f"{TIKTOK_OEC_IMAGE_PREFIX}{clean}"
+
+
+def _extract_image_candidates(val: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(val, str):
+        norm = _normalize_product_image_url(val)
+        if norm:
+            out.append(norm)
+    elif isinstance(val, dict):
+        url_list = _as_list(val.get("url_list"))
+        picked = ""
+        for entry in url_list:
+            if isinstance(entry, str):
+                norm = _normalize_product_image_url(entry)
+                if norm:
+                    picked = norm
+                    break
+        if not picked:
+            for field_key in ("url", "uri"):
+                cand = val.get(field_key)
+                if isinstance(cand, str):
+                    norm = _normalize_product_image_url(cand)
+                    if norm:
+                        picked = norm
+                        break
+        if picked:
+            out.append(picked)
+    elif isinstance(val, list):
+        for item in val:
+            out.extend(_extract_image_candidates(item))
+    return out
+
+
 def _extract_images(pdata: dict[str, Any], inner: dict[str, Any]) -> list[str]:
     imgs: list[str] = []
-    for key in ("img", "images", "image_urls", "cover"):
+    for key in ("img", "images", "image_urls", "cover_url", "cover"):
         val = pdata.get(key)
-        if isinstance(val, str) and val.startswith("http"):
-            imgs.append(val)
-        elif isinstance(val, list):
-            for item in val:
-                if isinstance(item, str) and item.startswith("http"):
-                    imgs.append(item)
-                elif isinstance(item, dict):
-                    url_list = _as_list(item.get("url_list"))
-                    u = item.get("url") or (url_list[0] if url_list else "")
-                    if isinstance(u, str) and u.startswith("http"):
-                        imgs.append(u)
-    icon = inner.get("thumbnail") or inner.get("icon")
-    if isinstance(icon, str) and icon.startswith("http"):
-        imgs.append(icon)
-    elif isinstance(icon, dict):
-        u_list = icon.get("url_list")
-        if isinstance(u_list, list) and u_list and isinstance(u_list[0], str):
-            imgs.append(u_list[0])
-    # Deduplicate preserving order
+        if val is not None:
+            imgs.extend(_extract_image_candidates(val))
+
+    if not imgs:
+        for fallback_key in ("thumbnail", "icon"):
+            fb_val = inner.get(fallback_key)
+            if fb_val is not None:
+                imgs.extend(_extract_image_candidates(fb_val))
+            if imgs:
+                break
+
+    # Deduplicate preserving order and cap at MAX_PRODUCT_IMAGES (9)
     seen: set[str] = set()
     unique: list[str] = []
     for url in imgs:
         if url not in seen:
             seen.add(url)
             unique.append(url)
+            if len(unique) >= MAX_PRODUCT_IMAGES:
+                break
     return unique
 
 
@@ -1020,44 +1068,61 @@ class TiktokCrawlerService:
                 if not play_api_url and first_video_detail and _str_id(first_video_detail.get("video_id")) == vid_id:
                     play_api_url = str(first_video_detail.get("signed_play_url") or "").strip()
 
-                vid_stmt = (
-                    pg_insert(TiktokVideo)
-                    .values(
-                        user_id=user.id,
-                        channel_id=channel.id,
-                        video_id=vid_id,
-                        description=str(it.get("desc") or ""),
-                        duration_sec=_safe_int(it.get("duration_sec"), 0),
-                        cover_url=str(it.get("cover_url") or ""),
-                        play_url=str(it.get("play_url") or ""),
-                        play_api_url=play_api_url,
-                        tt_chain_token=tt_chain_token or merged_cookies.get("tt_chain_token", ""),
-                        views=_safe_int(it.get("views"), 0),
-                        likes=_safe_int(it.get("likes"), 0),
-                        comments=_safe_int(it.get("comments"), 0),
-                        shares=_safe_int(it.get("shares"), 0),
-                        has_shop_product=bool(products),
-                        is_ec_video=bool(it.get("is_ec_video") or products),
-                        created_time=created_dt,
-                        updated_at=now,
-                    )
-                    .on_conflict_do_update(
-                        index_elements=["user_id", "video_id"],
-                        set_={
-                            "channel_id": channel.id,
-                            "description": str(it.get("desc") or ""),
-                            "duration_sec": _safe_int(it.get("duration_sec"), 0),
-                            "cover_url": str(it.get("cover_url") or ""),
-                            "views": _safe_int(it.get("views"), 0),
-                            "likes": _safe_int(it.get("likes"), 0),
-                            "comments": _safe_int(it.get("comments"), 0),
-                            "shares": _safe_int(it.get("shares"), 0),
-                            "has_shop_product": bool(products),
-                            "is_ec_video": bool(it.get("is_ec_video") or products),
-                            "tt_chain_token": tt_chain_token or merged_cookies.get("tt_chain_token", ""),
-                            "updated_at": now,
-                        },
-                    )
+                vid_insert = pg_insert(TiktokVideo).values(
+                    user_id=user.id,
+                    channel_id=channel.id,
+                    video_id=vid_id,
+                    description=str(it.get("desc") or ""),
+                    duration_sec=_safe_int(it.get("duration_sec"), 0),
+                    cover_url=str(it.get("cover_url") or ""),
+                    play_url=str(it.get("play_url") or ""),
+                    play_api_url=play_api_url,
+                    tt_chain_token=tt_chain_token or merged_cookies.get("tt_chain_token", ""),
+                    views=_safe_int(it.get("views"), 0),
+                    likes=_safe_int(it.get("likes"), 0),
+                    comments=_safe_int(it.get("comments"), 0),
+                    shares=_safe_int(it.get("shares"), 0),
+                    has_shop_product=bool(products),
+                    is_ec_video=bool(it.get("is_ec_video") or products),
+                    created_time=created_dt,
+                    updated_at=now,
+                )
+                vid_stmt = vid_insert.on_conflict_do_update(
+                    index_elements=["user_id", "video_id"],
+                    set_={
+                        "channel_id": channel.id,
+                        "description": func.coalesce(
+                            func.nullif(vid_insert.excluded.description, ""),
+                            TiktokVideo.description,
+                        ),
+                        "duration_sec": case(
+                            (vid_insert.excluded.duration_sec > 0, vid_insert.excluded.duration_sec),
+                            else_=TiktokVideo.duration_sec,
+                        ),
+                        "cover_url": func.coalesce(
+                            func.nullif(vid_insert.excluded.cover_url, ""),
+                            TiktokVideo.cover_url,
+                        ),
+                        "play_url": func.coalesce(
+                            func.nullif(vid_insert.excluded.play_url, ""),
+                            TiktokVideo.play_url,
+                        ),
+                        "play_api_url": func.coalesce(
+                            func.nullif(vid_insert.excluded.play_api_url, ""),
+                            TiktokVideo.play_api_url,
+                        ),
+                        "views": _safe_int(it.get("views"), 0),
+                        "likes": _safe_int(it.get("likes"), 0),
+                        "comments": _safe_int(it.get("comments"), 0),
+                        "shares": _safe_int(it.get("shares"), 0),
+                        "has_shop_product": bool(products),
+                        "is_ec_video": bool(it.get("is_ec_video") or products),
+                        "tt_chain_token": func.coalesce(
+                            func.nullif(vid_insert.excluded.tt_chain_token, ""),
+                            TiktokVideo.tt_chain_token,
+                        ),
+                        "updated_at": now,
+                    },
                 )
                 await session.execute(vid_stmt)
 
@@ -1066,31 +1131,50 @@ class TiktokCrawlerService:
                     if not pid:
                         continue
                     product_ids_seen.add(pid)
-                    images = prod.get("images") if isinstance(prod.get("images"), list) else []
-                    cover = str(prod.get("cover_url") or (images[0] if images else ""))
-                    prod_stmt = (
-                        pg_insert(TiktokProduct)
-                        .values(
-                            user_id=user.id,
-                            product_id=pid,
-                            title=str(prod.get("title") or ""),
-                            anchor_keyword=str(prod.get("anchor_keyword") or prod.get("title") or ""),
-                            category_path=str(prod.get("category_path") or ""),
-                            cover_url=cover,
-                            images_json=images,
-                            updated_at=now,
-                        )
-                        .on_conflict_do_update(
-                            index_elements=["user_id", "product_id"],
-                            set_={
-                                "title": str(prod.get("title") or ""),
-                                "anchor_keyword": str(prod.get("anchor_keyword") or prod.get("title") or ""),
-                                "category_path": str(prod.get("category_path") or ""),
-                                "cover_url": cover,
-                                "images_json": images,
-                                "updated_at": now,
-                            },
-                        )
+                    raw_images = prod.get("images") if isinstance(prod.get("images"), list) else []
+                    images = [
+                        norm
+                        for norm in (_normalize_product_image_url(str(u)) for u in raw_images)
+                        if norm
+                    ][:MAX_PRODUCT_IMAGES]
+                    cover = _normalize_product_image_url(str(prod.get("cover_url") or "")) or (
+                        images[0] if images else ""
+                    )
+                    prod_insert = pg_insert(TiktokProduct).values(
+                        user_id=user.id,
+                        product_id=pid,
+                        title=str(prod.get("title") or ""),
+                        anchor_keyword=str(prod.get("anchor_keyword") or prod.get("title") or ""),
+                        category_path=str(prod.get("category_path") or ""),
+                        cover_url=cover,
+                        images_json=images,
+                        updated_at=now,
+                    )
+                    prod_stmt = prod_insert.on_conflict_do_update(
+                        index_elements=["user_id", "product_id"],
+                        set_={
+                            "title": func.coalesce(
+                                func.nullif(prod_insert.excluded.title, ""),
+                                TiktokProduct.title,
+                            ),
+                            "anchor_keyword": func.coalesce(
+                                func.nullif(prod_insert.excluded.anchor_keyword, ""),
+                                TiktokProduct.anchor_keyword,
+                            ),
+                            "category_path": func.coalesce(
+                                func.nullif(prod_insert.excluded.category_path, ""),
+                                TiktokProduct.category_path,
+                            ),
+                            "cover_url": func.coalesce(
+                                func.nullif(prod_insert.excluded.cover_url, ""),
+                                TiktokProduct.cover_url,
+                            ),
+                            "images_json": case(
+                                (func.jsonb_array_length(prod_insert.excluded.images_json) > 0, prod_insert.excluded.images_json),
+                                else_=TiktokProduct.images_json,
+                            ),
+                            "updated_at": now,
+                        },
                     )
                     await session.execute(prod_stmt)
 

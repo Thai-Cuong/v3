@@ -918,16 +918,17 @@ async def test_r1_tc_4_1_crawl_4_cookies_302_location_fallback_cookie_and_quota_
     assert lib_items[0]["local_status"] == "REMOTE"
     assert lib_items[0]["products"][0]["product_id"] == TT_PROD_64
 
-    # Refresh MP4 URL -> `follow_redirects=False` + `302 Location` (+1 TikTok request = 5 total)
+    # Refresh MP4 URL -> Wave 6 M2 `force_page_refetch=True` (1 single-video page + 1 `302 Location` = +2 TikTok requests -> 6 total)
     ref_res = await client.post(f"/api/v3/library/videos/{VID_64_A}/refresh", headers=headers, json={})
     assert ref_res.status_code == 200, ref_res.text
     ref_body = ref_res.json()
     assert ref_body["video_id"] == VID_64_A
     assert ref_body["http_status"] == 302
     assert ref_body["followed_redirects"] is False
+    assert ref_body["refreshed_via"] == "video_page"
     assert ref_body["play_url"] == f"https://v19-web-newkey.tiktokcdn.com/nowm/{VID_64_A}.mp4?tk=ok"
 
-    # Verify `usage_daily.tiktok_requests_used == 5` and 5 ledger entries
+    # Verify `usage_daily.tiktok_requests_used == 6` and 6 ledger entries
     db_session.expire_all()
     async with with_tenant_tx(db_session, user.id):
         ud = (
@@ -935,7 +936,7 @@ async def test_r1_tc_4_1_crawl_4_cookies_302_location_fallback_cookie_and_quota_
                 select(UsageDaily).where(UsageDaily.user_id == user.id, UsageDaily.usage_date == vn_today())
             )
         ).scalar_one()
-        assert ud.tiktok_requests_used == 5
+        assert ud.tiktok_requests_used == 6
         ledgers = (
             await db_session.execute(
                 select(ApiUsageLedger).where(
@@ -944,7 +945,7 @@ async def test_r1_tc_4_1_crawl_4_cookies_302_location_fallback_cookie_and_quota_
                 )
             )
         ).scalars().all()
-        assert len(ledgers) == 5
+        assert len(ledgers) == 6
     await db_session.commit()
 
 
