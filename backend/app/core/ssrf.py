@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
+from types import TracebackType
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+import httpcore
 import httpx
+from httpcore._backends.auto import AutoBackend
+from httpcore._backends.base import SOCKET_OPTION, AsyncNetworkBackend, AsyncNetworkStream
 
 type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 
 BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
     {
@@ -202,7 +208,7 @@ def _resolve_and_verify_dns(host: str, port: int, raw_url: str) -> list[str]:
     return resolved_ips
 
 
-def validate_public_url(
+def _validate_public_url_with_ips(
     url: str,
     *,
     require_https: bool = False,
@@ -210,8 +216,8 @@ def validate_public_url(
     allowed_path_prefix: str | None = None,
     allowed_host_suffixes: set[str] | None = None,
     allow_userinfo: bool = False,
-) -> str:
-    """Validate URL scheme, host allowlist, path prefix, and post-DNS public IP records."""
+) -> tuple[str, str, int, list[str]]:
+    """Validate URL and return `(cleaned_url, normalized_host, port, resolved_public_ips)`."""
     cleaned = url.strip()
     if not cleaned:
         raise SSRFBlockedError("URL không được để trống.", reason="empty_url", url=url)
@@ -257,7 +263,28 @@ def validate_public_url(
                 url=cleaned,
             )
 
-    _resolve_and_verify_dns(host, port, cleaned)
+    resolved_ips = _resolve_and_verify_dns(host, port, cleaned)
+    return cleaned, host, port, resolved_ips
+
+
+def validate_public_url(
+    url: str,
+    *,
+    require_https: bool = False,
+    allowed_hosts: set[str] | None = None,
+    allowed_path_prefix: str | None = None,
+    allowed_host_suffixes: set[str] | None = None,
+    allow_userinfo: bool = False,
+) -> str:
+    """Validate URL scheme, host allowlist, path prefix, and post-DNS public IP records."""
+    cleaned, _, _, _ = _validate_public_url_with_ips(
+        url,
+        require_https=require_https,
+        allowed_hosts=allowed_hosts,
+        allowed_path_prefix=allowed_path_prefix,
+        allowed_host_suffixes=allowed_host_suffixes,
+        allow_userinfo=allow_userinfo,
+    )
     return cleaned
 
 
@@ -280,6 +307,153 @@ async def async_validate_public_url(
         allowed_host_suffixes=allowed_host_suffixes,
         allow_userinfo=allow_userinfo,
     )
+
+
+async def async_validate_public_url_with_ips(
+    url: str,
+    *,
+    require_https: bool = False,
+    allowed_hosts: set[str] | None = None,
+    allowed_path_prefix: str | None = None,
+    allowed_host_suffixes: set[str] | None = None,
+    allow_userinfo: bool = False,
+) -> tuple[str, str, int, list[str]]:
+    """Async wrapper returning `(cleaned_url, host, port, resolved_public_ips)` for IP pinning."""
+    return await asyncio.to_thread(
+        _validate_public_url_with_ips,
+        url,
+        require_https=require_https,
+        allowed_hosts=allowed_hosts,
+        allowed_path_prefix=allowed_path_prefix,
+        allowed_host_suffixes=allowed_host_suffixes,
+        allow_userinfo=allow_userinfo,
+    )
+
+
+class _PinnedIPNetworkBackend(AsyncNetworkBackend):
+    """Network backend that connects strictly to pre-validated public IPs (eliminates DNS rebinding TOCTOU)."""
+
+    def __init__(
+        self,
+        pinned_map: dict[tuple[str, int], str],
+        inner: AsyncNetworkBackend | None = None,
+    ) -> None:
+        self._pinned_map = pinned_map
+        self._inner: AsyncNetworkBackend = inner or AutoBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,  # noqa: ASYNC109
+        local_address: str | None = None,
+        socket_options: Iterable[SOCKET_OPTION] | None = None,
+    ) -> AsyncNetworkStream:
+        norm_host = _normalize_host(host)
+        target_ip = self._pinned_map.get((norm_host, port))
+        if target_ip is None:
+            parsed_ip = _parse_ip_literal(norm_host)
+            if parsed_ip is None or not is_public_ip(parsed_ip):
+                raise SSRFBlockedError(
+                    f"Kết nối tới '{host}:{port}' bị chặn vì chưa qua xác thực IP công khai (chống DNS rebinding).",
+                    reason="unpinned_host_blocked",
+                    url=f"{host}:{port}",
+                )
+            target_ip = str(parsed_ip)
+        elif not is_public_ip(target_ip):
+            raise SSRFBlockedError(
+                f"Địa chỉ IP đã ghim '{target_ip}' không phải IP công khai (chặn SSRF).",
+                reason="non_public_ip",
+                url=f"{host}:{port}",
+            )
+        return await self._inner.connect_tcp(
+            host=target_ip,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,  # noqa: ASYNC109
+        socket_options: Iterable[SOCKET_OPTION] | None = None,
+    ) -> AsyncNetworkStream:
+        raise SSRFBlockedError(
+            "Kết nối Unix domain socket bị chặn bởi SSRF Guard.",
+            reason="unix_socket_blocked",
+            url=path,
+        )
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class _HttpcoreAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._stream:
+            yield chunk
+
+    async def aclose(self) -> None:
+        if hasattr(self._stream, "aclose"):
+            await self._stream.aclose()
+
+
+class _PinnedAsyncHTTPTransport(httpx.AsyncBaseTransport):
+    """Async HTTP transport backed by `_PinnedIPNetworkBackend` to pin validated IPs while keeping SNI/Host intact."""
+
+    def __init__(
+        self,
+        pinned_map: dict[tuple[str, int], str],
+        *,
+        inner_backend: AsyncNetworkBackend | None = None,
+    ) -> None:
+        ssl_context = httpx.create_ssl_context(verify=True)
+        self._backend = _PinnedIPNetworkBackend(pinned_map, inner=inner_backend)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            network_backend=self._backend,
+        )
+
+    async def __aenter__(self) -> _PinnedAsyncHTTPTransport:
+        await self._pool.__aenter__()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        await self._pool.__aexit__(exc_type, exc_value, traceback)
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        resp = await self._pool.handle_async_request(req)
+        return httpx.Response(
+            status_code=resp.status,
+            headers=resp.headers,
+            stream=_HttpcoreAsyncStream(resp.stream),
+            extensions=resp.extensions,
+        )
 
 
 def validate_redirect_chain(
@@ -336,18 +510,25 @@ async def safe_http_request(
     redirect_allowed_host_suffixes: set[str] | None = None,
     max_redirects: int = 5,
     timeout_sec: float = 15.0,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     headers: dict[str, str] | None = None,
     json_body: dict[str, Any] | None = None,
     content: bytes | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> httpx.Response:
-    """Execute an HTTP request with manual per-hop redirect SSRF validation."""
-    current_url = await async_validate_public_url(
+    """Execute an HTTP request with IP-pinned connect (anti-DNS-rebinding), per-hop redirect SSRF validation,
+    and strict streaming response body size cap (`max_bytes`, default 10 MB).
+    """
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+
+    current_url, current_host, current_port, resolved_ips = await async_validate_public_url_with_ips(
         url,
         require_https=require_https,
         allowed_hosts=allowed_hosts,
         allowed_path_prefix=allowed_path_prefix,
     )
+    pinned_map: dict[tuple[str, int], str] = {(current_host, current_port): resolved_ips[0]}
 
     hop_hosts = redirect_allowed_hosts if redirect_allowed_hosts is not None else allowed_hosts
     hop_suffixes = redirect_allowed_host_suffixes
@@ -357,43 +538,76 @@ async def safe_http_request(
     req_json = json_body
     req_content = content
 
+    active_transport: httpx.AsyncBaseTransport = (
+        transport if transport is not None else _PinnedAsyncHTTPTransport(pinned_map)
+    )
+
     async with httpx.AsyncClient(
         follow_redirects=False,
         timeout=httpx.Timeout(timeout_sec),
-        transport=transport,
+        transport=active_transport,
     ) as client:
         for hop in range(max_redirects + 1):
-            resp = await client.request(
+            pinned_ip = pinned_map[(current_host, current_port)]
+            req_extensions = {
+                "sni_hostname": current_host.encode("ascii", errors="ignore"),
+                "pinned_ip": pinned_ip,
+            }
+            async with client.stream(
                 current_method,
                 current_url,
                 headers=headers,
                 json=req_json,
                 content=req_content,
-            )
-            if resp.status_code not in REDIRECT_STATUS_CODES:
-                return resp
+                extensions=req_extensions,
+            ) as resp:
+                location = resp.headers.get("location", "").strip()
+                if resp.status_code in REDIRECT_STATUS_CODES and location:
+                    if hop >= max_redirects:
+                        raise SSRFBlockedError(
+                            f"Vượt quá số lần chuyển hướng tối đa ({max_redirects}).",
+                            reason="too_many_redirects",
+                            url=current_url,
+                        )
+                    next_url = urljoin(current_url, location)
+                    current_url, current_host, current_port, next_ips = await async_validate_public_url_with_ips(
+                        next_url,
+                        require_https=require_https,
+                        allowed_hosts=hop_hosts,
+                        allowed_path_prefix=hop_prefix,
+                        allowed_host_suffixes=hop_suffixes,
+                    )
+                    pinned_map[(current_host, current_port)] = next_ips[0]
+                    if resp.status_code == 303 or (resp.status_code in (301, 302) and current_method == "POST"):
+                        current_method = "GET"
+                        req_json = None
+                        req_content = None
+                    continue
 
-            location = resp.headers.get("location", "").strip()
-            if not location:
-                return resp
-            if hop >= max_redirects:
-                raise SSRFBlockedError(
-                    f"Vượt quá số lần chuyển hướng tối đa ({max_redirects}).",
-                    reason="too_many_redirects",
-                    url=current_url,
+                raw_cl = resp.headers.get("content-length", "").strip()
+                if raw_cl.isdigit() and int(raw_cl) > max_bytes:
+                    raise SSRFBlockedError(
+                        f"Kích thước phản hồi ({raw_cl} bytes) vượt quá giới hạn cho phép ({max_bytes} bytes).",
+                        reason="response_too_large",
+                        url=current_url,
+                    )
+
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise SSRFBlockedError(
+                            f"Kích thước phản hồi vượt quá giới hạn cho phép ({max_bytes} bytes).",
+                            reason="response_too_large",
+                            url=current_url,
+                        )
+                    buf.extend(chunk)
+
+                return httpx.Response(
+                    status_code=resp.status_code,
+                    headers=resp.headers,
+                    content=bytes(buf),
+                    request=resp.request,
+                    extensions=resp.extensions,
                 )
-
-            next_url = urljoin(current_url, location)
-            current_url = await async_validate_public_url(
-                next_url,
-                require_https=require_https,
-                allowed_hosts=hop_hosts,
-                allowed_path_prefix=hop_prefix,
-                allowed_host_suffixes=hop_suffixes,
-            )
-            if resp.status_code == 303 or (resp.status_code in (301, 302) and current_method == "POST"):
-                current_method = "GET"
-                req_json = None
-                req_content = None
 
     raise SSRFBlockedError("Vượt quá số lần chuyển hướng tối đa.", reason="too_many_redirects", url=url)

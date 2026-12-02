@@ -54,8 +54,10 @@ TENANT_TABLES = (
 
 
 def upgrade() -> None:
-    # Ensure pgcrypto is available for gen_random_uuid() on all PG16 installations
-    op.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto;")
+    # PostgreSQL 16 natively provides gen_random_uuid() in core, and required
+    # extensions (`unaccent`, `pg_trgm`, `pgcrypto`) are pre-created by the
+    # superuser init script (`infra/postgres/init_roles.sh` / `setup_local_env.py`)
+    # so `svs_migrator` (NOSUPERUSER) can run migrations cleanly without superuser rights.
 
     # =========================================================================
     # GROUP A: 6 GLOBAL TABLES (NO RLS)
@@ -872,8 +874,10 @@ def upgrade() -> None:
         AS $$
         BEGIN
             RETURN QUERY
-            WITH eligible AS (
-                SELECT p.id
+            WITH per_account AS (
+                SELECT DISTINCT ON (p.user_id, p.account_id)
+                    p.id,
+                    COALESCE(p.scheduled_at, p.created_at) AS due_at
                 FROM publish_jobs p
                 JOIN users u
                   ON u.id = p.user_id
@@ -884,7 +888,10 @@ def upgrade() -> None:
                  AND a.enabled = TRUE
                 WHERE (
                     (p.status = 'SCHEDULED' AND (p.scheduled_at IS NULL OR p.scheduled_at <= NOW()))
-                    OR p.status = 'READY'
+                    OR (
+                        p.status = 'READY'
+                        AND (p.lease_expires_at IS NULL OR p.lease_expires_at <= NOW())
+                    )
                     OR (
                         p.status = 'RETRY_WAIT'
                         AND p.checkpoint = 'CLAIMED'
@@ -897,14 +904,41 @@ def upgrade() -> None:
                       FROM publish_jobs r
                       WHERE r.user_id = p.user_id
                         AND r.account_id = p.account_id
-                        AND r.status = 'RUNNING'
+                        AND (
+                            r.status = 'RUNNING'
+                            OR (
+                                r.status = 'READY'
+                                AND r.lease_expires_at IS NOT NULL
+                                AND r.lease_expires_at > NOW()
+                            )
+                        )
                   )
-                ORDER BY COALESCE(p.scheduled_at, p.created_at) ASC
+                ORDER BY p.user_id, p.account_id, COALESCE(p.scheduled_at, p.created_at) ASC, p.created_at ASC, p.id ASC
+            ),
+            eligible AS (
+                SELECT p.id
+                FROM publish_jobs p
+                JOIN per_account pa ON pa.id = p.id
+                WHERE (
+                    (p.status = 'SCHEDULED' AND (p.scheduled_at IS NULL OR p.scheduled_at <= NOW()))
+                    OR (
+                        p.status = 'READY'
+                        AND (p.lease_expires_at IS NULL OR p.lease_expires_at <= NOW())
+                    )
+                    OR (
+                        p.status = 'RETRY_WAIT'
+                        AND p.checkpoint = 'CLAIMED'
+                        AND p.attempt_count < 3
+                        AND (p.next_retry_at IS NULL OR p.next_retry_at <= NOW())
+                    )
+                )
+                ORDER BY pa.due_at ASC, p.created_at ASC, p.id ASC
                 LIMIT GREATEST(COALESCE(max_rows, 10), 1)
                 FOR UPDATE OF p SKIP LOCKED
             )
             UPDATE publish_jobs pj
             SET status = 'READY',
+                lease_expires_at = NOW() + INTERVAL '120 seconds',
                 updated_at = NOW()
             FROM eligible e
             WHERE pj.id = e.id

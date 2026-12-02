@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import secrets
@@ -44,6 +45,16 @@ def verify_password(password_hash: str, password: str) -> bool:
         return _password_hasher.verify(password_hash, password)
     except (VerifyMismatchError, InvalidHashError):
         return False
+
+
+async def hash_password_async(password: str) -> str:
+    """Offload CPU-intensive Argon2id hashing to a worker thread so the asyncio event loop stays responsive."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password_hash: str, password: str) -> bool:
+    """Offload CPU-intensive Argon2id verification to a worker thread so the asyncio event loop stays responsive."""
+    return await asyncio.to_thread(verify_password, password_hash, password)
 
 
 def sha256_hex(value: str) -> str:

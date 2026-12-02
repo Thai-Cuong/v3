@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -27,11 +28,11 @@ from app.core.security import (
     decode_access_token,
     generate_opaque_token,
     generate_otp_code,
-    hash_password,
+    hash_password_async,
     normalize_email,
     set_refresh_cookie,
     sha256_hex,
-    verify_password,
+    verify_password_async,
 )
 from app.models.auth import EmailToken, User, UserSession
 from app.schemas.auth import (
@@ -54,13 +55,70 @@ from app.schemas.auth import (
 router = APIRouter(prefix="/api/v3/auth", tags=["auth"])
 
 
-def _client_ip(request: Request) -> str:
+def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_trusted_proxy(ip_str: str, trusted_raw: str) -> bool:
+    addr = _parse_ip(ip_str)
+    if addr is None:
+        return False
+    for entry in trusted_raw.split(","):
+        token = entry.strip()
+        if not token:
+            continue
+        try:
+            if "/" in token:
+                net = ipaddress.ip_network(token, strict=False)
+                if addr.version == net.version and addr in net:
+                    return True
+            else:
+                trusted_addr = _parse_ip(token)
+                if trusted_addr is not None and addr == trusted_addr:
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
+def _client_ip(request: Request, settings: Settings | None = None) -> str:
+    """Resolve client IP safely: trust XFF only when direct peer is a configured trusted proxy,
+    selecting the right-most untrusted hop to defeat client-spoofed `X-Forwarded-For[0]`.
+    """
+    peer_ip = (request.client.host if request.client and request.client.host else "").strip()
+    if not peer_ip:
+        return "127.0.0.1"
+
+    cfg = settings or get_settings()
+    trusted_raw = cfg.trusted_proxy_ips
+    if not _is_trusted_proxy(peer_ip, trusted_raw):
+        return peer_ip[:64]
+
     forwarded = request.headers.get("X-Forwarded-For", "").strip()
     if forwarded:
-        return forwarded.split(",")[0].strip()[:64]
-    if request.client and request.client.host:
-        return request.client.host[:64]
-    return "127.0.0.1"
+        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+        for hop in reversed(hops):
+            if not _is_trusted_proxy(hop, trusted_raw):
+                return hop[:64]
+        if hops:
+            return hops[0][:64]
+
+    real_ip = request.headers.get("X-Real-IP", "").strip()
+    if real_ip and _parse_ip(real_ip) is not None:
+        return real_ip[:64]
+
+    return peer_ip[:64]
 
 
 def _otp_token_hash(token_id: uuid.UUID, otp_code: str) -> str:
@@ -142,7 +200,13 @@ async def get_current_user(
             message="Token xác thực chứa định danh không hợp lệ.",
         ) from exc
 
+    was_in_tx = session.in_transaction()
     user = await session.get(User, user_id)
+    if not was_in_tx and session.in_transaction():
+        # Close the read-only auth transaction cleanly so downstream handlers do not
+        # inherit an implicit open transaction (`expire_on_commit=False` keeps `user` loaded).
+        await session.commit()
+
     if user is None:
         raise AppError(
             status_code=401,
@@ -201,7 +265,7 @@ async def register(
 
     user = User(
         email=email,
-        password_hash=hash_password(payload.password),
+        password_hash=await hash_password_async(payload.password),
         name=payload.name.strip(),
         role="user",
         email_verified=False,
@@ -257,6 +321,7 @@ async def verify_email(
             )
             .order_by(EmailToken.created_at.desc())
             .limit(1)
+            .with_for_update()
         )
     ).scalar_one_or_none()
 
@@ -360,7 +425,11 @@ async def login(
             details={"locked_until": user.locked_until.isoformat()},
         )
 
-    if not verify_password(user.password_hash, payload.password):
+    if user.locked_until is not None and user.locked_until <= now:
+        user.failed_login_count = 0
+        user.locked_until = None
+
+    if not await verify_password_async(user.password_hash, payload.password):
         user.failed_login_count += 1
         user.updated_at = now
         if user.failed_login_count > settings.login_max_failed_attempts:
@@ -601,7 +670,7 @@ async def change_password(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageResponse:
-    if not verify_password(current_user.password_hash, payload.current_password):
+    if not await verify_password_async(current_user.password_hash, payload.current_password):
         raise AppError(
             status_code=400,
             code=ErrorCode.INVALID_CREDENTIALS,
@@ -615,7 +684,7 @@ async def change_password(
         )
 
     now = datetime.now(UTC)
-    current_user.password_hash = hash_password(payload.new_password)
+    current_user.password_hash = await hash_password_async(payload.new_password)
     current_user.updated_at = now
     await session.commit()
 
@@ -712,6 +781,7 @@ async def reset_password(
             )
             .order_by(EmailToken.created_at.desc())
             .limit(1)
+            .with_for_update()
         )
     ).scalar_one_or_none()
 
@@ -745,7 +815,7 @@ async def reset_password(
         )
 
     token.consumed_at = now
-    user.password_hash = hash_password(payload.new_password)
+    user.password_hash = await hash_password_async(payload.new_password)
     user.failed_login_count = 0
     user.locked_until = None
     user.updated_at = now

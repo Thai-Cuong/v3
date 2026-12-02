@@ -58,6 +58,11 @@ def get_session_factory(settings: Settings | None = None) -> async_sessionmaker[
     return _session_factory
 
 
+def get_initialized_session_factory() -> async_sessionmaker[AsyncSession] | None:
+    """Return the active session factory if initialized, without creating a new engine."""
+    return _session_factory
+
+
 async def close_db() -> None:
     global _engine, _session_factory
     if _engine is not None:
