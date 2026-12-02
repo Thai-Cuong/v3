@@ -128,9 +128,9 @@
 | Method & Path | Quyền | Quota / Header | Tham chiếu chuẩn `D:\APP\MinShopee\api_docs_hub\` |
 | :--- | :-: | :--- | :--- |
 | `GET /api/v3/matching/table` | JWT+RLS | 0 | Phân trang server (`page`, `page_size=20`, `status`, `sort`, `search`) → `< 60 KB` |
-| `POST /api/v3/matching/search` | JWT+RLS | **Shopee (+1..3 req)** *(0 nếu trúng `redis-cache`)* · **Nhóm 4 (`okhttp4_h2`)** + Nhóm 2 | `product_search/01..03` (Signed + H2), `commission/01` (Unsigned) |
+| `POST /api/v3/matching/search` | JWT+RLS | **Shopee (+1..3 req)** *(0 nếu trúng `redis-cache`)* · **Nhóm 4 (`okhttp4_h2`)** + Nhóm 1 | `product_search/01..03` (Signed + H2), `commission/01` (Signed — 8 Security Headers) |
 | `POST /api/v3/matching/bulk-auto` & `GET /api/v3/matching/bulk-status` | JWT+RLS | **Shopee (+1..2 req/SP)** | Tự động ghép theo `matching.high_confidence` |
-| `POST /api/v3/matching/refresh-commissions` | JWT+RLS | **Shopee (+1 req/batch 20 SP)** · Nhóm 2 | `commission/01_affiliate_item_list.md` (Unsigned) |
+| `POST /api/v3/matching/refresh-commissions` | JWT+RLS | **Shopee (+1 req/batch 20 SP)** · Nhóm 1 | `commission/01_affiliate_item_list.md` (Signed — 8 Security Headers) |
 | `POST /api/v3/matching/confirm` & `POST .../bulk-confirm` & `POST .../reject` & `POST /api/v3/matching/{product_id}/save-matches` | JWT+RLS | 0 | Duyệt đơn/hàng loạt, bỏ qua, hoặc lưu danh sách tối đa 5 SP Shopee đã khóa cho 1 SP TikTok |
 
 ### Nhóm 8 — Video Mix Studio (`studio.py`)
