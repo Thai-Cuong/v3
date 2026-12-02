@@ -486,3 +486,139 @@ func TestHTTPProxySSRFBlocking(t *testing.T) {
 		t.Fatal("expected public IP 1.1.1.1 not to be blocked")
 	}
 }
+
+func TestRPCCleanupStorageWithProtectedAssetIDs(t *testing.T) {
+	store, err := media.OpenAssetStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenAssetStoreAt: %v", err)
+	}
+	oldTime := time.Now().Add(-20 * 24 * time.Hour)
+	protPath := filepath.Join(store.RenderDir(), "rnd_protected.mp4")
+	expPath := filepath.Join(store.RenderDir(), "rnd_expired.mp4")
+
+	if err := os.WriteFile(protPath, []byte("protected-video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(expPath, []byte("expired-video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(protPath, oldTime, oldTime)
+	_ = os.Chtimes(expPath, oldTime, oldTime)
+	if err := store.Put("rnd_protected", protPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put("rnd_expired", expPath); err != nil {
+		t.Fatal(err)
+	}
+
+	ok, errMsg, data := executeRPCAction(context.Background(), "cleanup_storage", map[string]any{
+		"retention_days":      float64(14),
+		"clean_parts":         false,
+		"protected_asset_ids": []any{"rnd_protected"},
+	}, store)
+	if !ok || errMsg != "" {
+		t.Fatalf("cleanup_storage failed: ok=%v err=%q data=%+v", ok, errMsg, data)
+	}
+	if got, _ := data["renders_removed"].(int); got != 1 {
+		t.Fatalf("expected renders_removed=1, got %+v", data)
+	}
+	removedIDs, _ := data["removed_asset_ids"].([]string)
+	if len(removedIDs) != 1 || removedIDs[0] != "rnd_expired" {
+		t.Fatalf("expected removed_asset_ids=[rnd_expired], got %+v", data["removed_asset_ids"])
+	}
+	if _, _, exists := store.Exists("rnd_protected"); !exists {
+		t.Fatal("rnd_protected must remain on disk and in store")
+	}
+	if _, err := os.Stat(expPath); !os.IsNotExist(err) {
+		t.Fatalf("rnd_expired.mp4 must be deleted from disk, err=%v", err)
+	}
+	rawIdx, err := os.ReadFile(filepath.Join(store.RootDir(), "assets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted map[string]string
+	if err := json.Unmarshal(rawIdx, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasExp := persisted["rnd_expired"]; hasExp {
+		t.Fatalf("rnd_expired must be pruned from assets.json: %+v", persisted)
+	}
+	if _, hasProt := persisted["rnd_protected"]; !hasProt {
+		t.Fatalf("rnd_protected must stay in assets.json: %+v", persisted)
+	}
+}
+
+func TestRPCMissingDiskAssetPrunesIndexImmediately(t *testing.T) {
+	store, err := media.OpenAssetStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenAssetStoreAt: %v", err)
+	}
+
+	assets := map[string]string{
+		"src_mix_gone":   filepath.Join(store.MediaDir(), "src_mix_gone.mp4"),
+		"rnd_pub_gone":   filepath.Join(store.RenderDir(), "rnd_pub_gone.mp4"),
+		"src_frame_gone": filepath.Join(store.MediaDir(), "src_frame_gone.mp4"),
+	}
+	for id, p := range assets {
+		if err := os.WriteFile(p, []byte("dummy-mp4"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Put(id, p); err != nil {
+			t.Fatal(err)
+		}
+		// Delete file directly on disk WITHOUT restarting AssetStore
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. mix -> source_asset_not_found + prune assets.json
+	ok, errMsg, _ := executeRPCAction(context.Background(), "mix", map[string]any{
+		"src_asset_id": "src_mix_gone",
+		"dst_asset_id": "rnd_mix_out",
+	}, store)
+	if ok || !strings.Contains(errMsg, "source_asset_not_found") {
+		t.Fatalf("expected mix source_asset_not_found, got ok=%v err=%q", ok, errMsg)
+	}
+	if _, stillIndexed := store.Get("src_mix_gone"); stillIndexed {
+		t.Fatal("src_mix_gone must be pruned from AssetStore index after mix detects missing file")
+	}
+
+	// 2. upload_cdn -> local_asset_not_found + prune assets.json
+	ok, errMsg, _ = executeRPCAction(context.Background(), "upload_cdn", map[string]any{
+		"local_asset_id": "rnd_pub_gone",
+	}, store)
+	if ok || !strings.Contains(errMsg, "local_asset_not_found") {
+		t.Fatalf("expected upload_cdn local_asset_not_found, got ok=%v err=%q", ok, errMsg)
+	}
+	if _, stillIndexed := store.Get("rnd_pub_gone"); stillIndexed {
+		t.Fatal("rnd_pub_gone must be pruned from AssetStore index after upload_cdn detects missing file")
+	}
+
+	// 3. extract_frame -> asset_not_found + prune assets.json
+	ok, errMsg, _ = executeRPCAction(context.Background(), "extract_frame", map[string]any{
+		"asset_id": "src_frame_gone",
+		"sec":      float64(1),
+	}, store)
+	if ok || errMsg != "asset_not_found" {
+		t.Fatalf("expected extract_frame asset_not_found, got ok=%v err=%q", ok, errMsg)
+	}
+	if _, stillIndexed := store.Get("src_frame_gone"); stillIndexed {
+		t.Fatal("src_frame_gone must be pruned from AssetStore index after extract_frame detects missing file")
+	}
+
+	// Confirm persisted assets.json is completely clean of all 3 missing assets
+	rawIdx, err := os.ReadFile(filepath.Join(store.RootDir(), "assets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted map[string]string
+	if err := json.Unmarshal(rawIdx, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	for id := range assets {
+		if _, found := persisted[id]; found {
+			t.Fatalf("missing asset %q must be pruned from persisted assets.json: %+v", id, persisted)
+		}
+	}
+}

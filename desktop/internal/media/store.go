@@ -37,9 +37,10 @@ type DiskStats struct {
 }
 
 type CleanupResult struct {
-	PartsRemoved   int   `json:"parts_removed"`
-	RendersRemoved int   `json:"renders_removed"`
-	FreedBytes     int64 `json:"freed_bytes"`
+	PartsRemoved    int      `json:"parts_removed"`
+	RendersRemoved  int      `json:"renders_removed"`
+	FreedBytes      int64    `json:"freed_bytes"`
+	RemovedAssetIDs []string `json:"removed_asset_ids,omitempty"`
 }
 
 // GCResult summarizes one background disk garbage-collection pass.
@@ -280,6 +281,21 @@ func (s *AssetStore) Exists(assetID string) (string, int64, bool) {
 	return p, info.Size(), true
 }
 
+// PruneMissingAsset removes an orphaned asset_id entry from the in-memory index
+// and persists assets.json when the underlying file is no longer present on disk.
+func (s *AssetStore) PruneMissingAsset(assetID string) {
+	if err := ValidateAssetID(assetID); err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, existed := s.index[assetID]; !existed {
+		return
+	}
+	delete(s.index, assetID)
+	_ = s.saveIndexLocked()
+}
+
 func (s *AssetStore) Delete(assetID string) error {
 	if err := ValidateAssetID(assetID); err != nil {
 		return err
@@ -368,6 +384,12 @@ func (s *AssetStore) DiskStats() DiskStats {
 // Cleanup removes orphaned temporary files older than 2 hours (protecting active downloads,
 // FFmpeg renders, and CDN uploads) and prunes expired rendered MP4s along with their index entries.
 func (s *AssetStore) Cleanup(retentionDays int, cleanParts bool) CleanupResult {
+	return s.CleanupWithProtection(retentionDays, cleanParts, nil)
+}
+
+// CleanupWithProtection performs the same cleanup as Cleanup while skipping any rendered asset
+// whose asset_id is present in protectedIDs (e.g. renders referenced by active PublishJobs).
+func (s *AssetStore) CleanupWithProtection(retentionDays int, cleanParts bool, protectedIDs map[string]bool) CleanupResult {
 	var res CleanupResult
 	now := time.Now()
 	partAgeCutoff := now.Add(-2 * time.Hour)
@@ -395,9 +417,14 @@ func (s *AssetStore) Cleanup(retentionDays int, cleanParts bool) CleanupResult {
 
 	if retentionDays > 0 {
 		removedPaths := map[string]bool{}
+		removedIDs := map[string]bool{}
 		entries, _ := os.ReadDir(s.RenderDir())
 		for _, e := range entries {
 			if e.IsDir() {
+				continue
+			}
+			assetID := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+			if protectedIDs[assetID] {
 				continue
 			}
 			info, err := e.Info()
@@ -410,11 +437,18 @@ func (s *AssetStore) Cleanup(retentionDays int, cleanParts bool) CleanupResult {
 					res.RendersRemoved++
 					res.FreedBytes += info.Size()
 					removedPaths[filepath.Clean(full)] = true
+					if assetID != "" && !isTempArtifactName(e.Name()) {
+						removedIDs[assetID] = true
+						res.RemovedAssetIDs = append(res.RemovedAssetIDs, assetID)
+					}
 				}
 			}
 		}
-		if len(removedPaths) > 0 {
-			s.pruneIndexPaths(removedPaths, false)
+		if len(res.RemovedAssetIDs) > 1 {
+			sort.Strings(res.RemovedAssetIDs)
+		}
+		if len(removedPaths) > 0 || len(removedIDs) > 0 {
+			s.pruneIndexEntries(removedPaths, removedIDs, false)
 		}
 	}
 	return res
@@ -512,12 +546,16 @@ func (s *AssetStore) RunDiskGC(maxAge time.Duration, maxTotalBytes int64) GCResu
 }
 
 func (s *AssetStore) pruneIndexPaths(removedPaths map[string]bool, dropMissing bool) {
+	s.pruneIndexEntries(removedPaths, nil, dropMissing)
+}
+
+func (s *AssetStore) pruneIndexEntries(removedPaths, removedIDs map[string]bool, dropMissing bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	changed := false
 	for k, v := range s.index {
 		cleaned := filepath.Clean(v)
-		if removedPaths[cleaned] {
+		if removedPaths[cleaned] || removedIDs[k] {
 			delete(s.index, k)
 			changed = true
 			continue
