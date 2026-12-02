@@ -131,6 +131,7 @@ export function useReleaseShopeeUidMutation() {
       ),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ADMIN_QUERY_KEYS.uidsRoot })
+      void qc.invalidateQueries({ queryKey: ['accounts'] })
     },
   })
 }

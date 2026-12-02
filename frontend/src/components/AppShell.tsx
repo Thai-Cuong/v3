@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   Users,
 } from 'lucide-react'
+import { useDesktopDevices } from '@/api/queries/desktop'
 import { useAuth } from '@/shared/authContext'
 import { cn } from '@/shared/format'
 import { normalizeQuota, type NavRoute } from '@/shared/types'
@@ -108,6 +109,7 @@ export function AppShell() {
     backendOnline,
     logout,
     desktopOnline,
+    desktopOnlineCount,
     openDesktopModal,
     openQuotaModal,
     openChangePasswordModal,
@@ -119,6 +121,8 @@ export function AppShell() {
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false)
   const [loggingOut, setLoggingOut] = useState(false)
   const userMenuRef = useRef<HTMLDivElement>(null)
+
+  useDesktopDevices(Boolean(user))
 
   const visibleNavItems = useMemo(
     () => NAV_ITEMS.filter((item) => !item.adminOnly || user?.role === 'admin'),
@@ -239,6 +243,7 @@ export function AppShell() {
 
           <button
             type="button"
+            data-testid="topbar-desktop-button"
             onClick={openDesktopModal}
             className={cn(
               'inline-flex h-8 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border px-3 text-[12.5px] font-medium transition-colors',
@@ -248,7 +253,7 @@ export function AppShell() {
             )}
           >
             <Laptop className={cn('h-3.5 w-3.5', desktopOnline ? 'text-emerald-600' : 'text-amber-700')} />
-            <span>{desktopOnline ? 'PC đã kết nối' : 'PC mất kết nối'}</span>
+            <span>{desktopOnline ? `Online (${desktopOnlineCount} PC)` : 'Chưa kết nối PC'}</span>
           </button>
 
           {/* User Button + Dropdown Menu */}
