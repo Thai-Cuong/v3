@@ -71,6 +71,7 @@ from app.schemas.accounts import (
 from app.services.egress_client import EgressClient, validate_proxy_url
 from app.services.shopee_gateway import ShopeeGateway, get_shopee_gateway, resolve_default_signer_client
 from app.services.shopee_headers import parse_shopee_cookie
+from app.services.webhook_notifier import send_alert_webhook
 
 router = APIRouter(prefix="/api/v3/accounts", tags=["accounts"])
 
@@ -434,6 +435,25 @@ async def _create_single_account(
                 details={"spc_u": spc_u, "existing_account_id": str(existing_workspace_acc)},
             )
 
+        # 3b. Check duplicate active account name BEFORE claiming/provisioning a 76B Device Profile (zero orphan dirs!)
+        acc_name = payload.name.strip() or f"Shopee {spc_u}"
+        dup_name_acc = (
+            await session.execute(
+                select(ShopeeAccount.id).where(
+                    ShopeeAccount.user_id == user.id,
+                    ShopeeAccount.name == acc_name,
+                    ShopeeAccount.archived_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if dup_name_acc is not None:
+            raise AppError(
+                status_code=409,
+                code=ErrorCode.CONFLICT,
+                message=f"Tên tài khoản '{acc_name}' đã tồn tại trong workspace của bạn.",
+                details={"name": acc_name},
+            )
+
         # 4. Check global shopee_uid_registry with FOR UPDATE
         reg = (
             await session.execute(
@@ -602,23 +622,6 @@ async def _create_single_account(
             if android_id:
                 existing_dp.android_id = android_id
 
-        acc_name = payload.name.strip() or f"Shopee {spc_u}"
-        dup_name_acc = (
-            await session.execute(
-                select(ShopeeAccount.id).where(
-                    ShopeeAccount.user_id == user.id,
-                    ShopeeAccount.name == acc_name,
-                    ShopeeAccount.archived_at.is_(None),
-                )
-            )
-        ).scalar_one_or_none()
-        if dup_name_acc is not None:
-            raise AppError(
-                status_code=409,
-                code=ErrorCode.CONFLICT,
-                message=f"Tên tài khoản '{acc_name}' đã tồn tại trong workspace của bạn.",
-                details={"name": acc_name},
-            )
         has_st = parsed.has_spc_st
         acc = ShopeeAccount(
             user_id=user.id,
@@ -890,8 +893,12 @@ async def update_account(
     effective = await quota_guard.resolve_effective_plan(session, current_user)
 
     validated_proxy: str | None = None
+    preserve_existing_proxy = False
     if payload.proxy_url is not None and payload.proxy_url.strip():
-        validated_proxy = await asyncio.to_thread(validate_proxy_url, payload.proxy_url)
+        if "***:***" in payload.proxy_url:
+            preserve_existing_proxy = True
+        else:
+            validated_proxy = await asyncio.to_thread(validate_proxy_url, payload.proxy_url)
 
     async with with_tenant_tx(session, current_user.id):
         acc = await _get_owned_account(session, current_user.id, acc_uuid)
@@ -947,7 +954,7 @@ async def update_account(
             acc.egress_mode = payload.egress_mode
             if payload.egress_mode == "pc_tunnel":
                 acc.proxy_meta_json = {**(acc.proxy_meta_json or {}), "proxy_status": "DIRECT"}
-        if payload.proxy_url is not None:
+        if payload.proxy_url is not None and not preserve_existing_proxy:
             if validated_proxy:
                 acc.proxy_url_enc = encrypt_secret(validated_proxy)
                 acc.proxy_meta_json = {**(acc.proxy_meta_json or {}), "proxy_status": "UNCHECKED"}
@@ -1129,7 +1136,9 @@ async def check_account_live(
 
     async with with_tenant_tx(session, current_user.id):
         acc = await _get_owned_account(session, current_user.id, acc_uuid)
-        acc.cookie_status = str(res.get("cookie_status") or "UNKNOWN")
+        prev_cookie_status = acc.cookie_status
+        new_cookie_status = str(res.get("cookie_status") or "UNKNOWN")
+        acc.cookie_status = new_cookie_status
         acc.cookie_error = str(res.get("cookie_error") or "")
         if res.get("username"):
             acc.username = str(res["username"])
@@ -1158,6 +1167,15 @@ async def check_account_live(
         def_quota, def_range = await _load_user_account_defaults(session, current_user.id)
 
     await session.commit()
+    if prev_cookie_status != "EXPIRED" and new_cookie_status == "EXPIRED":
+        await send_alert_webhook(
+            current_user.id,
+            event="account.cookie_expired",
+            title=f"Cookie Shopee hết hạn ({acc.name})",
+            message=acc.cookie_error or f"Tài khoản '{acc.name}' (UID {acc.spc_u}) đã chuyển sang trạng thái EXPIRED.",
+            level="WARNING",
+            details={"account_id": str(acc.id), "account_name": acc.name, "spc_u": acc.spc_u},
+        )
     row = _serialize_account_row(
         acc,
         effective_plan=effective,
@@ -1190,7 +1208,9 @@ async def full_precheck_account(
 
     async with with_tenant_tx(session, current_user.id):
         acc = await _get_owned_account(session, current_user.id, acc_uuid)
-        acc.cookie_status = str(res.get("cookie_status") or "UNKNOWN")
+        prev_cookie_status = acc.cookie_status
+        new_cookie_status = str(res.get("cookie_status") or "UNKNOWN")
+        acc.cookie_status = new_cookie_status
         acc.cookie_error = str(res.get("cookie_error") or "")
         perms = dict(acc.permissions_json or {})
         perms["precheck_ready"] = bool(res.get("precheck_ready"))
@@ -1203,6 +1223,15 @@ async def full_precheck_account(
         def_quota, def_range = await _load_user_account_defaults(session, current_user.id)
 
     await session.commit()
+    if prev_cookie_status != "EXPIRED" and new_cookie_status == "EXPIRED":
+        await send_alert_webhook(
+            current_user.id,
+            event="account.cookie_expired",
+            title=f"Cookie Shopee hết hạn ({acc.name})",
+            message=acc.cookie_error or f"Tài khoản '{acc.name}' (UID {acc.spc_u}) đã chuyển sang trạng thái EXPIRED.",
+            level="WARNING",
+            details={"account_id": str(acc.id), "account_name": acc.name, "spc_u": acc.spc_u},
+        )
     row = _serialize_account_row(
         acc,
         effective_plan=effective,
@@ -1244,8 +1273,10 @@ async def sync_account_endpoint(
 
     async with with_tenant_tx(session, current_user.id):
         acc = await _get_owned_account(session, current_user.id, acc_uuid)
+        prev_cookie_status = acc.cookie_status
         live = synced.get("live") or {}
-        acc.cookie_status = str(live.get("cookie_status") or acc.cookie_status)
+        new_cookie_status = str(live.get("cookie_status") or acc.cookie_status)
+        acc.cookie_status = new_cookie_status
         acc.cookie_error = str(live.get("cookie_error") or "")
         if live.get("username"):
             acc.username = str(live["username"])
@@ -1349,6 +1380,15 @@ async def sync_account_endpoint(
         await session.flush()
 
     await session.commit()
+    if prev_cookie_status != "EXPIRED" and new_cookie_status == "EXPIRED":
+        await send_alert_webhook(
+            current_user.id,
+            event="account.cookie_expired",
+            title=f"Cookie Shopee hết hạn ({acc.name})",
+            message=acc.cookie_error or f"Tài khoản '{acc.name}' (UID {acc.spc_u}) đã chuyển sang trạng thái EXPIRED.",
+            level="WARNING",
+            details={"account_id": str(acc.id), "account_name": acc.name, "spc_u": acc.spc_u},
+        )
     return _serialize_account_row(
         acc,
         effective_plan=effective,
@@ -1379,12 +1419,23 @@ async def bulk_check_accounts(
             status = cast(ShopeeCookieStatus, str(res.get("cookie_status") or "UNKNOWN"))
             async with with_tenant_tx(session, current_user.id):
                 acc = await _get_owned_account(session, current_user.id, acc_uuid)
+                prev_cookie_status = acc.cookie_status
                 acc.cookie_status = status
                 acc.cookie_error = str(res.get("cookie_error") or "")
                 acc.last_checked_at = datetime.now(UTC)
                 acc.updated_at = datetime.now(UTC)
                 await session.flush()
             await session.commit()
+            if prev_cookie_status != "EXPIRED" and status == "EXPIRED":
+                await send_alert_webhook(
+                    current_user.id,
+                    event="account.cookie_expired",
+                    title=f"Cookie Shopee hết hạn ({acc.name})",
+                    message=acc.cookie_error
+                    or f"Tài khoản '{acc.name}' (UID {acc.spc_u}) đã chuyển sang trạng thái EXPIRED.",
+                    level="WARNING",
+                    details={"account_id": str(acc.id), "account_name": acc.name, "spc_u": acc.spc_u},
+                )
             results.append(
                 BulkCheckItemResult(
                     account_id=str(acc_uuid),

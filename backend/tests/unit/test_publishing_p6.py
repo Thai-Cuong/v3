@@ -998,15 +998,27 @@ async def test_tc_6_2_worker_heartbeat_dryrun_plan_expiry_outcome_unknown_and_ca
     pc_nocart = [c for c in egress_nocart.calls if c["url"].endswith("/api/v2/biz/post/create")][0]
     assert pc_nocart["body"]["content"]["products"] == []
 
-    # Test `block` no_cart_policy (Acc 1 has policy='block' and empty products -> FAILED NO_CART_BLOCKED)
+    # Test `block` no_cart_policy (AUD-013: products provided on can_attach_cart=False + policy='block' -> FAILED NO_CART_BLOCKED)
+    async with with_tenant_tx(db_session, user.id):
+        acc1_db = await db_session.get(ShopeeAccount, acc1.id)
+        assert acc1_db is not None
+        acc1_db.permissions_json = {**(acc1_db.permissions_json or {}), "can_attach_cart": False}
+    await db_session.commit()
+
     blocked_job_resp = await async_client.post(
         "/api/v3/publishing/jobs",
         headers=headers,
         json={
             "account_id": str(acc1.id),
             "video_id": videos[3].video_id,
-            "caption": "Không có SP bị block",
-            "products": [],
+            "caption": "Gắn SP trên acc không có giỏ bị block",
+            "products": [
+                {
+                    "item_id": "900719925474099301",
+                    "shop_id": "900719925474099311",
+                    "title": "Test SP",
+                }
+            ],
         },
     )
     assert blocked_job_resp.status_code == 201

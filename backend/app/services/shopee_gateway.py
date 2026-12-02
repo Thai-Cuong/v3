@@ -609,8 +609,9 @@ class ShopeeGateway:
         )
         root = _as_dict(data.get("data"))
         reply_obj = _as_dict(root.get("mcnKOLReplyToMCNRequest"))
+        has_gql_errors = bool(data.get("errors"))
         return {
-            "ok": resp.status_code == 200 and bool(reply_obj.get("isSuccess", True)),
+            "ok": resp.status_code == 200 and not has_gql_errors and bool(reply_obj.get("isSuccess", False)),
             "status_code": resp.status_code,
             "data": data,
         }

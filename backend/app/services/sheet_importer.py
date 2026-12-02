@@ -282,6 +282,16 @@ def generate_sheet_template_xlsx(
     return out.getvalue()
 
 
+_FORMULA_INJECTION_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_excel_cell_value(val: str) -> str:
+    """Neutralize Excel formula injection / malformed formula strings by prefixing `'`."""
+    if val and val[0] in _FORMULA_INJECTION_PREFIXES:
+        return "'" + val
+    return val
+
+
 def export_jobs_to_xlsx(rows: Sequence[dict[str, Any]]) -> bytes:
     """Export publishing schedule rows to `.xlsx` keeping all 64-bit IDs as text strings."""
     wb = Workbook()
@@ -321,8 +331,11 @@ def export_jobs_to_xlsx(rows: Sequence[dict[str, Any]]) -> bytes:
             str(row.get("idempotency_key", row.get("ghi_chu_key", "")) or ""),
         )
         for c_idx, val in enumerate(values, start=1):
-            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            safe_val = _sanitize_excel_cell_value(val)
+            cell = ws.cell(row=r_idx, column=c_idx)
             cell.number_format = "@"
+            cell.value = safe_val
+            cell.data_type = "s"
 
     out = io.BytesIO()
     wb.save(out)

@@ -51,15 +51,23 @@ async def run_publish_scheduler_tick(
     *,
     max_rows: int = 10,
 ) -> dict[str, Any]:
-    """Claim due publish jobs across active tenants via `get_runnable_publish_jobs` and execute in worker mode."""
+    """Claim due publish jobs across active tenants via `get_runnable_publish_jobs` and fan-out onto ARQ.
+
+    When an ARQ Redis pool is available in `ctx["redis"]`, each picked job is enqueued
+    independently via `enqueue_job("execute_publish_job", ..., _job_id=f"pub:{job_id}")`
+    so long uploads/publishes run concurrently without blocking the 1-minute cron tick or
+    tripping `job_timeout`. Falls back to direct execution only when `ctx["redis"]` is
+    absent (e.g. unit tests without an ARQ pool).
+    """
     factory = _resolve_session_factory(ctx)
-    executor = _resolve_worker_executor(ctx)
 
     async with factory() as session, session.begin():
         runnable = await call_get_runnable_publish_jobs(session, max_rows=max_rows)
 
     summary: dict[str, Any] = {
         "picked": len(runnable),
+        "enqueued": 0,
+        "deduped": 0,
         "executed": 0,
         "published": 0,
         "failed": 0,
@@ -69,6 +77,31 @@ async def run_publish_scheduler_tick(
         "job_ids": [],
     }
 
+    redis_pool = ctx.get("redis")
+    enqueue_fn = getattr(redis_pool, "enqueue_job", None)
+    if redis_pool is not None and callable(enqueue_fn):
+        for item in runnable:
+            job_id = item["id"]
+            user_id = item["user_id"]
+            summary["job_ids"].append(str(job_id))
+            try:
+                enqueued = await enqueue_fn(
+                    "execute_publish_job",
+                    str(job_id),
+                    str(user_id),
+                    _job_id=f"pub:{job_id}",
+                )
+                if enqueued is not None:
+                    summary["enqueued"] += 1
+                else:
+                    summary["deduped"] += 1
+            except Exception as exc:
+                logger.exception("Scheduler tick failed enqueuing job %s: %s", job_id, exc)
+                summary["errors"].append({"job_id": str(job_id), "error": str(exc)})
+        return summary
+
+    # Fallback when ctx["redis"] is absent (unit tests / direct local invocation)
+    executor = _resolve_worker_executor(ctx)
     for item in runnable:
         job_id = item["id"]
         user_id = item["user_id"]

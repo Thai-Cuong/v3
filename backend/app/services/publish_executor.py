@@ -27,7 +27,7 @@ from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.database import get_session_factory, with_tenant_tx
@@ -55,6 +55,7 @@ from app.services.shopee_headers import (
 )
 from app.services.tunnel_hub import TunnelHub, TunnelOfflineError, TunnelRpcError, get_tunnel_hub
 from app.services.tunnel_proxy_client import TunnelProxyClient, get_tunnel_proxy_client
+from app.services.webhook_notifier import send_alert_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,14 @@ MAX_CART_PRODUCTS = 5
 LEASE_DURATION_SECONDS = 300
 DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 60.0
 DEFAULT_VOD_SETTLE_DELAY_SECONDS = 5.5
+CLAIMABLE_PUBLISH_STATUSES: tuple[str, ...] = (
+    "SCHEDULED",
+    "READY",
+    "RETRY_WAIT",
+    "QUEUED",
+    "PREPARING_MIX",
+    "FAILED",
+)
 
 TEXT_PRECHECK_URL = "https://sv.shopee.vn/api/v2/biz/text/precheck"
 CONTENT_CHECK_URL = "https://sv.shopee.vn/api/v2/post/content_check"
@@ -672,6 +681,24 @@ class PublishExecutor:
                 response_code=response_code,
             )
 
+        if to_status in ("FAILED", "OUTCOME_UNKNOWN"):
+            await send_alert_webhook(
+                user_id,
+                event=f"publish.{to_status.lower()}",
+                title=f"Xuất bản video {to_status} ({account_name or 'Shopee'})",
+                message=error_message or error_code or f"Publish job transitioned to {to_status}",
+                level="WARNING" if to_status == "OUTCOME_UNKNOWN" else "ERROR",
+                details={
+                    "job_id": str(job_id),
+                    "status": to_status,
+                    "checkpoint": checkpoint,
+                    "error_code": error_code,
+                    "account_name": account_name,
+                    "video_id": video_id,
+                },
+                session_factory=self._get_session_factory(),
+            )
+
     async def _update_checkpoint(
         self,
         session: AsyncSession,
@@ -775,6 +802,7 @@ class PublishExecutor:
         user_id: uuid.UUID,
         job_id: uuid.UUID,
         dry_run: bool = False,
+        require_cart: bool = False,
     ) -> PublishExecutionResult:
         """Execute a single publish job through the full 8-API Shopee Video mobile pipeline."""
         if session.in_transaction():
@@ -794,6 +822,12 @@ class PublishExecutor:
                 raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lệnh đăng bài.")
             if job.status == "RUNNING":
                 raise AppError(status_code=409, code=ErrorCode.CONFLICT, message="Bài đăng này đang được thực thi.")
+            if job.status == "CANCELLED":
+                raise AppError(
+                    status_code=409,
+                    code=ErrorCode.CONFLICT,
+                    message="Bài đăng đã bị hủy (CANCELLED) và không thể thực thi lại.",
+                )
             if job.status == "PUBLISHED" and not dry_run:
                 raise AppError(status_code=409, code=ErrorCode.CONFLICT, message="Bài đăng này đã xuất bản thành công.")
             if job.status == "OUTCOME_UNKNOWN" and not dry_run:
@@ -847,17 +881,30 @@ class PublishExecutor:
             )
             media_asset: MediaAsset | None = None
             if resolved_asset_id:
-                media_asset = (
-                    await session.execute(
-                        select(MediaAsset)
-                        .where(
-                            MediaAsset.user_id == user_id,
-                            MediaAsset.asset_id == resolved_asset_id,
+                media_assets = list(
+                    (
+                        await session.execute(
+                            select(MediaAsset)
+                            .where(
+                                MediaAsset.user_id == user_id,
+                                MediaAsset.asset_id == resolved_asset_id,
+                            )
+                            .order_by(MediaAsset.created_at.desc())
                         )
-                        .order_by(MediaAsset.created_at.desc())
-                        .limit(1)
                     )
-                ).scalar_one_or_none()
+                    .scalars()
+                    .all()
+                )
+                if media_assets:
+                    hub = self._tunnel_hub or get_tunnel_hub()
+                    is_online_fn = getattr(hub, "is_online", None)
+                    if callable(is_online_fn):
+                        for candidate_asset in media_assets:
+                            if is_online_fn(user_id, candidate_asset.device_machine_id):
+                                media_asset = candidate_asset
+                                break
+                    if media_asset is None:
+                        media_asset = media_assets[0]
 
             first_active_acc_id = (
                 await session.execute(
@@ -872,7 +919,8 @@ class PublishExecutor:
                 )
             ).scalar_one_or_none()
 
-            quota_day: date = job.target_date or vn_today()
+            today_vn = vn_today()
+            quota_day: date = (job.target_date or today_vn) if dry_run else today_vn
             published_on_day = int(
                 (
                     await session.execute(
@@ -1065,14 +1113,35 @@ class PublishExecutor:
         )
 
         wire_products: list[dict[str, Any]] = []
-        if not job_products_raw or not can_attach_cart:
-            if effective_no_cart_policy == "block":
-                reason = (
-                    "Tài khoản không có quyền gắn giỏ hàng"
-                    if not can_attach_cart
-                    else "Bài đăng chưa gắn sản phẩm Shopee"
+        if not job_products_raw:
+            if require_cart and effective_no_cart_policy == "block":
+                msg = "Bài đăng chưa gắn sản phẩm Shopee và chính sách đang đặt là 'block' (NO_CART_BLOCKED)."
+                await self._mark_terminal(
+                    session,
+                    user_id=user_id,
+                    job_id=job_id,
+                    from_status=prev_status,
+                    to_status="FAILED",
+                    checkpoint="CLAIMED",
+                    error_code="NO_CART_BLOCKED",
+                    error_message=msg,
+                    account_name=account.name,
+                    video_id=job_video_id,
                 )
-                msg = f"{reason} và chính sách đang đặt là 'block' (NO_CART_BLOCKED)."
+                return PublishExecutionResult(
+                    ok=False,
+                    dry_run=dry_run,
+                    job_id=job_id,
+                    status="FAILED",
+                    checkpoint="CLAIMED",
+                    error_code="NO_CART_BLOCKED",
+                    error_message=msg,
+                    steps_completed=steps_completed,
+                )
+            wire_products = []
+        elif not can_attach_cart:
+            if effective_no_cart_policy == "block":
+                msg = "Tài khoản không có quyền gắn giỏ hàng và chính sách đang đặt là 'block' (NO_CART_BLOCKED)."
                 await self._mark_terminal(
                     session,
                     user_id=user_id,
@@ -1177,18 +1246,41 @@ class PublishExecutor:
 
         if not dry_run:
             async with with_tenant_tx(session, user_id):
-                job_row = await session.get(PublishJob, job_id)
-                assert job_row is not None
-                job_row.status = "RUNNING"
-                job_row.checkpoint = "CLAIMED"
-                job_row.attempt_count = job_attempt_count + 1
-                job_row.lease_token = lease_token
-                job_row.lease_expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_DURATION_SECONDS)
-                job_row.local_asset_id = resolved_asset_id
-                job_row.caption = clean_caption
-                job_row.error_code = ""
-                job_row.error_message = ""
-                job_row.updated_at = datetime.now(UTC)
+                claim_now = datetime.now(UTC)
+                claim_stmt = (
+                    update(PublishJob)
+                    .where(
+                        PublishJob.id == job_id,
+                        PublishJob.user_id == user_id,
+                        PublishJob.status.in_(CLAIMABLE_PUBLISH_STATUSES),
+                    )
+                    .values(
+                        status="RUNNING",
+                        checkpoint="CLAIMED",
+                        attempt_count=PublishJob.attempt_count + 1,
+                        lease_token=lease_token,
+                        lease_expires_at=claim_now + timedelta(seconds=LEASE_DURATION_SECONDS),
+                        local_asset_id=resolved_asset_id,
+                        caption=clean_caption,
+                        target_date=today_vn,
+                        error_code="",
+                        error_message="",
+                        updated_at=claim_now,
+                    )
+                    .returning(PublishJob.id)
+                )
+                claimed_id = (await session.execute(claim_stmt)).scalar_one_or_none()
+                if claimed_id is None:
+                    return PublishExecutionResult(
+                        ok=False,
+                        dry_run=False,
+                        job_id=job_id,
+                        status="RUNNING",
+                        checkpoint="CLAIMED",
+                        error_code="ALREADY_CLAIMED",
+                        error_message="Bài đăng đã được worker khác nhận thực thi (CAS skip).",
+                        steps_completed=steps_completed,
+                    )
                 await self._record_transition(
                     session,
                     user_id=user_id,
@@ -1768,7 +1860,7 @@ class PublishExecutor:
                         account_id=account.id,
                         device_profile_name=account.device_profile_name,
                         device_info=dev_info,
-                        header_group=HeaderGroup.SIGNED_MOBILE,
+                        header_group=HeaderGroup.UNSIGNED_MOBILE,
                         body_bytes=mp_body,
                         content_type=mp_ct,
                         target_machine_id=target_machine_id,
@@ -1780,6 +1872,13 @@ class PublishExecutor:
                         cover_url = str(first_img.get("url") or "").strip()
                         if not cover_url and first_img.get("file_id"):
                             cover_url = f"https://down-vn.img.susercontent.com/file/{first_img['file_id']}"
+
+            if not cover_url:
+                raise AppError(
+                    status_code=502,
+                    code="COVER_UPLOAD_FAILED",
+                    message="Không thể tải ảnh bìa (cover_url rỗng) sau API 07 — hủy lệnh đăng trước biz/post/create.",
+                )
 
             if self._vod_settle_delay_sec > 0:
                 await asyncio.sleep(self._vod_settle_delay_sec)
