@@ -1,0 +1,334 @@
+# ==============================================================================
+# Shopee Video Studio V3 — Production Stack (Oracle Cloud VPS Ubuntu ARM64)
+# Hardware Target: 3 OCPU · 18 GB RAM · 150 GB SSD
+# Architecture Lock: 8 isolated containers on private network `svs_internal`
+#   - ONLY `caddy` publishes host ports (80, 443) and blocks `/internal/*` (404)
+#   - ONLY `migrate` receives `MIGRATION_DATABASE_URL` (role `svs_migrator`)
+#   - `api` & `worker` run strictly with `DATABASE_URL` (role `svs_app`, NOBYPASSRLS)
+#   - `api` runs `--workers 1 --loop uvloop --http httptools` (single-RAM WS Hub)
+#   - `signer-pool` hard-capped at `cpus: "2.0"`, `MAX_SIGNS_PER_WORKER=100`
+#   - `postgres` (PG16) with `shm_size: 2g` & tuned `postgresql.conf`
+#   - Dual Redis: `redis-queue` (AOF ON, noeviction) vs `redis-cache` (AOF OFF, allkeys-lru)
+# ==============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: svs-v3-caddy
+    restart: unless-stopped
+    cpus: "0.25"
+    mem_limit: 256m
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - SVS_DOMAIN=${SVS_DOMAIN:-localhost}
+    volumes:
+      - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./frontend/dist:/srv/frontend:ro
+      - ./downloads:/srv/downloads:ro
+      - svs_v3_caddy_data:/data
+      - svs_v3_caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "caddy", "version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: svs-v3-migrate
+    restart: "no"
+    cpus: "0.50"
+    mem_limit: 512m
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      - APP_ENV=production
+      - MIGRATION_DATABASE_URL
+    depends_on:
+      postgres:
+        condition: service_healthy
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: svs-v3-api
+    restart: unless-stopped
+    cpus: "0.75"
+    mem_limit: 1536m
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --workers
+      - "1"
+      - --loop
+      - uvloop
+      - --http
+      - httptools
+    environment:
+      - APP_ENV=production
+      - APP_VERSION=${APP_VERSION:-3.0.0}
+      - DATABASE_URL
+      - REDIS_QUEUE_URL=redis://redis-queue:6379/0
+      - REDIS_CACHE_URL=redis://redis-cache:6379/0
+      - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-svs:}
+      - SIGNER_POOL_HOST=signer-pool
+      - SIGNER_POOL_PORT=9091
+      - SIGNER_HOST=signer-pool
+      - SIGNER_PORT=9091
+      - SIGNER_POOL_SECRET
+      - INTERNAL_SECRET
+      - SVS_MASTER_KEY
+      - JWT_SECRET
+      - JWT_SECRET_KEY
+      - CORS_ORIGINS=${CORS_ORIGINS:-https://localhost}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD
+      - SMTP_FROM=${SMTP_FROM:-noreply@shopeevideostudio.local}
+      - SMTP_USE_TLS=${SMTP_USE_TLS:-true}
+      - DESKTOP_DOWNLOAD_VERSION=${DESKTOP_DOWNLOAD_VERSION:-3.0.0}
+      - DESKTOP_DOWNLOAD_URL=${DESKTOP_DOWNLOAD_URL:-/downloads/ShopeeVideo.exe}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis-queue:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      signer-pool:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: svs-v3-worker
+    restart: unless-stopped
+    cpus: "0.50"
+    mem_limit: 1024m
+    command: ["arq", "app.workers.arq_settings.WorkerSettings"]
+    environment:
+      - APP_ENV=production
+      - APP_VERSION=${APP_VERSION:-3.0.0}
+      - DATABASE_URL
+      - REDIS_QUEUE_URL=redis://redis-queue:6379/0
+      - REDIS_CACHE_URL=redis://redis-cache:6379/0
+      - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-svs:}
+      - SIGNER_POOL_HOST=signer-pool
+      - SIGNER_POOL_PORT=9091
+      - SIGNER_HOST=signer-pool
+      - SIGNER_PORT=9091
+      - SIGNER_POOL_SECRET
+      - API_INTERNAL_URL=http://api:8000
+      - INTERNAL_API_BASE_URL=http://api:8000
+      - INTERNAL_SECRET
+      - SVS_MASTER_KEY
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD
+      - SMTP_FROM=${SMTP_FROM:-noreply@shopeevideostudio.local}
+      - SMTP_USE_TLS=${SMTP_USE_TLS:-true}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+      redis-queue:
+        condition: service_healthy
+      redis-cache:
+        condition: service_healthy
+      signer-pool:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os; exit(0 if os.path.exists('/proc/1/cmdline') else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+  signer-pool:
+    build:
+      context: ./signer-pool
+      dockerfile: Dockerfile
+    container_name: svs-v3-signer-pool
+    restart: unless-stopped
+    cpus: "2.0"
+    mem_limit: 4g
+    cpu_shares: 512
+    environment:
+      - SVS_SIGNER_WORKERS=2
+      - SIGN_WORKERS=2
+      - SVS_PROVISION_WORKERS=1
+      - PROVISION_WORKERS=1
+      - SVS_MAX_SIGNS_PER_WORKER=100
+      - MAX_SIGNS_PER_WORKER=100
+      - SVS_MAX_PROVISIONS_PER_WORKER=4
+      - SVS_SIGNER_HOST=0.0.0.0
+      - SIGNER_HOST=0.0.0.0
+      - SVS_SIGNER_PORT=9091
+      - SIGNER_PORT=9091
+      - SVS_PROFILES_DIR=/opt/svs/native/profiles
+      - PROFILES_DIR=/opt/svs/native/profiles
+      - SVS_ROOTFS_PATH=/opt/svs/native/arm64_rootfs
+      - SVS_SIGNER_SRC_DIR=/opt/svs/native/signer_src
+      - SVS_S22_ASSETS_DIR=/opt/svs/native/s22_assets
+      - SIGNER_POOL_SECRET
+    volumes:
+      - ${SVS_HOST_PROFILES_DIR:-/opt/svs/native/profiles}:/opt/svs/native/profiles
+      - ${SVS_HOST_ROOTFS_DIR:-/opt/svs/native/arm64_rootfs}:/opt/svs/native/arm64_rootfs:ro
+      - ${SVS_HOST_SIGNER_SRC_DIR:-/opt/svs/native/signer_src}:/opt/svs/native/signer_src:ro
+      - ${SVS_HOST_S22_ASSETS_DIR:-/opt/svs/native/s22_assets}:/opt/svs/native/s22_assets:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; s = socket.create_connection(('127.0.0.1', 9091), timeout=3); s.close()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+  postgres:
+    image: postgres:16
+    container_name: svs-v3-postgres
+    restart: unless-stopped
+    shm_size: 2g
+    cpus: "1.0"
+    mem_limit: 4g
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/postgresql.conf
+    environment:
+      - POSTGRES_DB=${POSTGRES_DB:-svs_v3}
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD
+      - TZ=Asia/Ho_Chi_Minh
+    volumes:
+      - ./infra/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./infra/postgres/init_roles.sql:/docker-entrypoint-initdb.d/01_init_roles.sql:ro
+      - svs_v3_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-svs_v3}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+  redis-queue:
+    image: redis:7-alpine
+    container_name: svs-v3-redis-queue
+    restart: unless-stopped
+    cpus: "0.15"
+    mem_limit: 384m
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - svs_v3_redis_queue:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+  redis-cache:
+    image: redis:7-alpine
+    container_name: svs-v3-redis-cache
+    restart: unless-stopped
+    cpus: "0.15"
+    mem_limit: 640m
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging: *default-logging
+    networks:
+      - svs_internal
+
+networks:
+  svs_internal:
+    driver: bridge
+
+volumes:
+  svs_v3_pgdata:
+  svs_v3_redis_queue:
+  svs_v3_caddy_data:
+  svs_v3_caddy_config:
