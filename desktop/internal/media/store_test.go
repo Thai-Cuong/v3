@@ -203,3 +203,134 @@ func TestOpenAssetStoreAtCreatesUnifiedSubdirectories(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupWithProtectionKeepsProtectedAndPrunesExpired(t *testing.T) {
+	store, err := OpenAssetStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	oldTime := now.Add(-20 * 24 * time.Hour)
+
+	protPath := filepath.Join(store.RenderDir(), "rnd_protected.mp4")
+	expPath := filepath.Join(store.RenderDir(), "rnd_expired.mp4")
+	protBytes := []byte("protected-render-bytes")
+	expBytes := []byte("expired-render-bytes-to-delete")
+
+	if err := os.WriteFile(protPath, protBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(expPath, expBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(protPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(expPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put("rnd_protected", protPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put("rnd_expired", expPath); err != nil {
+		t.Fatal(err)
+	}
+
+	res := store.CleanupWithProtection(14, false, map[string]bool{"rnd_protected": true})
+	if res.RendersRemoved != 1 {
+		t.Fatalf("expected 1 render removed, got %+v", res)
+	}
+	if res.FreedBytes != int64(len(expBytes)) {
+		t.Fatalf("expected freed_bytes=%d, got %d", len(expBytes), res.FreedBytes)
+	}
+	if len(res.RemovedAssetIDs) != 1 || res.RemovedAssetIDs[0] != "rnd_expired" {
+		t.Fatalf("expected removed_asset_ids=[rnd_expired], got %+v", res.RemovedAssetIDs)
+	}
+
+	// Expired render must be removed from disk and assets.json
+	if _, err := os.Stat(expPath); !os.IsNotExist(err) {
+		t.Fatalf("expected rnd_expired.mp4 to be deleted from disk, stat err=%v", err)
+	}
+	if _, ok := store.Get("rnd_expired"); ok {
+		t.Fatal("expected rnd_expired to be removed from in-memory index")
+	}
+
+	// Protected render must remain intact on disk and in assets.json
+	if _, sz, ok := store.Exists("rnd_protected"); !ok || sz != int64(len(protBytes)) {
+		t.Fatalf("expected rnd_protected to stay intact, ok=%v sz=%d", ok, sz)
+	}
+
+	rawIdx, err := os.ReadFile(filepath.Join(store.RootDir(), "assets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted map[string]string
+	if err := json.Unmarshal(rawIdx, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := persisted["rnd_expired"]; ok {
+		t.Fatalf("rnd_expired must be pruned from persisted assets.json: %+v", persisted)
+	}
+	if _, ok := persisted["rnd_protected"]; !ok {
+		t.Fatalf("rnd_protected must remain in persisted assets.json: %+v", persisted)
+	}
+
+	// Backward-compatible Cleanup (nil protection) removes remaining expired render
+	res2 := store.Cleanup(14, false)
+	if res2.RendersRemoved != 1 || len(res2.RemovedAssetIDs) != 1 || res2.RemovedAssetIDs[0] != "rnd_protected" {
+		t.Fatalf("expected Cleanup(14, false) to prune unprotected render, got %+v", res2)
+	}
+}
+
+func TestPruneMissingAssetRemovesOrphanFromIndexAndDisk(t *testing.T) {
+	store, err := OpenAssetStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanPath := filepath.Join(store.MediaDir(), "src_orphan.mp4")
+	keepPath := filepath.Join(store.MediaDir(), "src_keep.mp4")
+	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepPath, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put("src_orphan", orphanPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put("src_keep", keepPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove file directly on disk without restarting store
+	if err := os.Remove(orphanPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := store.Exists("src_orphan"); ok {
+		t.Fatal("store.Exists must detect missing file immediately via os.Stat")
+	}
+
+	store.PruneMissingAsset("src_orphan")
+
+	if _, ok := store.Get("src_orphan"); ok {
+		t.Fatal("src_orphan must be removed from in-memory index after PruneMissingAsset")
+	}
+	if _, _, ok := store.Exists("src_keep"); !ok {
+		t.Fatal("src_keep must remain intact")
+	}
+
+	rawIdx, err := os.ReadFile(filepath.Join(store.RootDir(), "assets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted map[string]string
+	if err := json.Unmarshal(rawIdx, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := persisted["src_orphan"]; ok {
+		t.Fatalf("src_orphan must be pruned from assets.json: %+v", persisted)
+	}
+	if _, ok := persisted["src_keep"]; !ok {
+		t.Fatalf("src_keep must remain in assets.json: %+v", persisted)
+	}
+}

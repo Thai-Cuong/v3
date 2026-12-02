@@ -599,8 +599,9 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		if err := media.ValidateAssetID(dstAsset); err != nil {
 			return false, err.Error(), nil
 		}
-		srcPath, ok := store.Get(srcAsset)
-		if !ok || !store.IsInsideAllowedDir(srcPath) {
+		srcPath, _, ok := store.Exists(srcAsset)
+		if !ok {
+			store.PruneMissingAsset(srcAsset)
 			return false, "source_asset_not_found: " + srcAsset, nil
 		}
 		dstPath := filepath.Join(store.RenderDir(), dstAsset+".mp4")
@@ -704,11 +705,35 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		if v, ok := payload["clean_parts"].(bool); ok {
 			cleanParts = v
 		}
-		res := store.Cleanup(retDays, cleanParts)
+		protectedSet := make(map[string]bool)
+		switch rawProt := payload["protected_asset_ids"].(type) {
+		case []any:
+			for _, item := range rawProt {
+				if id, ok := item.(string); ok {
+					id = strings.TrimSpace(id)
+					if id != "" {
+						protectedSet[id] = true
+					}
+				}
+			}
+		case []string:
+			for _, id := range rawProt {
+				id = strings.TrimSpace(id)
+				if id != "" {
+					protectedSet[id] = true
+				}
+			}
+		}
+		res := store.CleanupWithProtection(retDays, cleanParts, protectedSet)
+		removedIDs := res.RemovedAssetIDs
+		if removedIDs == nil {
+			removedIDs = []string{}
+		}
 		return true, "", map[string]any{
-			"parts_removed":   res.PartsRemoved,
-			"renders_removed": res.RendersRemoved,
-			"freed_bytes":     res.FreedBytes,
+			"parts_removed":     res.PartsRemoved,
+			"renders_removed":   res.RendersRemoved,
+			"freed_bytes":       res.FreedBytes,
+			"removed_asset_ids": removedIDs,
 		}
 
 	case "extract_frame":
@@ -717,8 +742,9 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		if math.IsNaN(sec) || math.IsInf(sec, 0) {
 			return false, "invalid_time_param", nil
 		}
-		srcPath, ok := store.Get(assetID)
-		if !ok || !store.IsInsideAllowedDir(srcPath) {
+		srcPath, _, ok := store.Exists(assetID)
+		if !ok {
+			store.PruneMissingAsset(assetID)
 			return false, "asset_not_found", nil
 		}
 		tmpF, err := os.CreateTemp(store.ThumbDir(), assetID+"_rpc_frame_*.jpg")
@@ -772,8 +798,9 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 			sliceSize = int64(sf)
 		}
 
-		srcPath, ok := store.Get(assetID)
-		if !ok || !store.IsInsideAllowedDir(srcPath) {
+		srcPath, _, ok := store.Exists(assetID)
+		if !ok {
+			store.PruneMissingAsset(assetID)
 			return false, "local_asset_not_found: " + assetID, nil
 		}
 		mutFile, err := os.CreateTemp(store.RenderDir(), assetID+"_pub_*.mp4")
