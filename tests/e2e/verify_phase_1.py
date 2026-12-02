@@ -925,11 +925,11 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     # Browse all 9 pages -> 0 stray API calls, 0 console errors
                     for label in expected_9:
                         await sidebar.get_by_role("button", name=label).click()
-                        await page.get_by_role("heading", name=label).wait_for(state="visible")
+                        await page.get_by_role("heading", name=label, exact=True).wait_for(state="visible")
 
                     # Direct /admin route as normal user falls back safely and makes 0 /admin calls
                     await page.goto(f"{vite_url}/admin", wait_until="networkidle")
-                    await page.get_by_role("heading", name="Tổng quan").wait_for(state="visible")
+                    await page.get_by_role("heading", name="Tổng quan", exact=True).wait_for(state="visible")
                     assert recorder.count_in_phase("happy_user_login_and_browse", "GET", "/api/v3/admin") == 0
 
                     # Open Quota Modal on free plan (1 acc · 2 bài/ngày · 30 lượt)
@@ -1066,7 +1066,8 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     if brain_dir:
                         shutil.copy2(admin_shot_path, brain_dir / "e2e_admin_1920x1080.png")
 
-                    # Suspend userA
+                    # Suspend userA (open background ctx_a session immediately sees 403 revocation on refresh/me)
+                    recorder.set_phase("happy_admin_suspend_revoke", allowed_statuses={403})
                     user_a_id = rls_quota_info["user_a_id"]
                     await admin_page.get_by_test_id(f"admin-user-edit-{user_a_id}").click()
                     u_modal = admin_page.get_by_test_id("admin-user-modal")
