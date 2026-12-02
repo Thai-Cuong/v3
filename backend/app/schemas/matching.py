@@ -1,0 +1,175 @@
+"""Pydantic v2 schemas for Shopee Product Matching (/api/v3/matching/*) with strict 64-bit string IDs."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+SearchMode = Literal["hybrid", "image", "text"]
+MatchStatus = Literal["CONFIRMED", "REVIEW", "REJECTED", "INVALIDATED"]
+
+
+class CropBoxSchema(BaseModel):
+    x: float = Field(default=0.0, ge=0.0)
+    y: float = Field(default=0.0, ge=0.0)
+    w: float = Field(default=1.0, gt=0.0)
+    h: float = Field(default=1.0, gt=0.0)
+
+
+class MatchedShopeeItem(BaseModel):
+    match_id: str | None = None
+    shopee_product_id: str | None = None
+    item_id: str
+    shop_id: str
+    external_id: str
+    title: str = ""
+    shop_name: str = ""
+    is_mall: bool = False
+    price_vnd: int = 0
+    sold_count: int = 0
+    rating_star: float = 0.0
+    comm_rate: float = 0.0
+    offer_link: str = ""
+    image_url: str = ""
+    confidence: float = 0.0
+    image_score: float = 0.0
+    text_score: float = 0.0
+    status: str = "REVIEW"
+    source: str = "hybrid"
+
+
+class MatchingTableRow(BaseModel):
+    id: str
+    product_id: str
+    title: str = ""
+    anchor_keyword: str = ""
+    category_path: str = ""
+    cover_url: str = ""
+    images: list[str] = Field(default_factory=list)
+    selected_image_index: int = 0
+    crop_box: dict[str, Any] | None = None
+    auto_match_status: str = "PENDING"
+    video_count: int = 0
+    confirmed_count: int = 0
+    matches: list[MatchedShopeeItem] = Field(default_factory=list)
+    updated_at: datetime
+
+
+class MatchingTableResponse(BaseModel):
+    items: list[MatchingTableRow] = Field(default_factory=list)
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    total_pages: int = 0
+
+
+class MatchingSearchRequest(BaseModel):
+    product_id: str | None = Field(default=None, max_length=64)
+    mode: SearchMode = "hybrid"
+    keyword: str = Field(default="", max_length=300)
+    image_url: str = Field(default="", max_length=1024)
+    image_b64: str = Field(default="", max_length=12_000_000)
+    image_index: int = Field(default=0, ge=0, le=50)
+    crop_box: CropBoxSchema | None = None
+    account_id: str | None = Field(default=None, max_length=64)
+    limit: int = Field(default=20, ge=1, le=40)
+    target_machine_id: str | None = Field(default=None, max_length=128)
+
+
+class MatchingSearchResponse(BaseModel):
+    product_id: str | None = None
+    mode: SearchMode = "hybrid"
+    cached: bool = False
+    requests_made: int = 0
+    cropped_width: int | None = None
+    cropped_height: int | None = None
+    candidates: list[MatchedShopeeItem] = Field(default_factory=list)
+
+
+class BulkAutoMatchRequest(BaseModel):
+    product_ids: list[str] = Field(default_factory=list, max_length=100)
+    mode: SearchMode = "text"
+    account_id: str | None = Field(default=None, max_length=64)
+    high_confidence_pct: int | None = Field(default=None, ge=1, le=100)
+    target_machine_id: str | None = Field(default=None, max_length=128)
+
+
+class BulkAutoMatchStatusResponse(BaseModel):
+    running: bool = False
+    total: int = 0
+    processed: int = 0
+    auto_confirmed: int = 0
+    review_needed: int = 0
+    errors: int = 0
+    updated_at: str = ""
+
+
+class RefreshCommissionsItem(BaseModel):
+    item_id: str = Field(..., min_length=1, max_length=64)
+    shop_id: str = Field(..., min_length=1, max_length=64)
+
+
+class RefreshCommissionsRequest(BaseModel):
+    items: list[RefreshCommissionsItem] = Field(..., min_length=1, max_length=200)
+    account_id: str | None = Field(default=None, max_length=64)
+    target_machine_id: str | None = Field(default=None, max_length=128)
+
+
+class RefreshedCommissionEntry(BaseModel):
+    item_id: str
+    shop_id: str
+    comm_rate: float = 0.0
+    price_vnd: int = 0
+    title: str = ""
+
+
+class RefreshCommissionsResponse(BaseModel):
+    updated_count: int = 0
+    items: list[RefreshedCommissionEntry] = Field(default_factory=list)
+
+
+class ConfirmMatchRequest(BaseModel):
+    match_id: str = Field(..., min_length=1, max_length=64)
+
+
+class BulkConfirmMatchesRequest(BaseModel):
+    match_ids: list[str] = Field(..., min_length=1, max_length=100)
+
+
+class RejectMatchesRequest(BaseModel):
+    match_ids: list[str] = Field(..., min_length=1, max_length=100)
+
+
+class MatchActionResponse(BaseModel):
+    updated: int = 0
+    confirmed_count: int | None = None
+    match_ids: list[str] = Field(default_factory=list)
+
+
+class SaveMatchShopeeItem(BaseModel):
+    item_id: str = Field(..., min_length=1, max_length=64)
+    shop_id: str = Field(..., min_length=1, max_length=64)
+    title: str = Field(default="", max_length=500)
+    shop_name: str = Field(default="", max_length=255)
+    is_mall: bool = False
+    price_vnd: int = Field(default=0, ge=0)
+    sold_count: int = Field(default=0, ge=0)
+    rating_star: float = Field(default=0.0, ge=0.0, le=5.0)
+    comm_rate: float = Field(default=0.0, ge=0.0, le=99.9999)
+    offer_link: str = Field(default="", max_length=1024)
+    image_url: str = Field(default="", max_length=1024)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class SaveProductMatchesRequest(BaseModel):
+    items: list[SaveMatchShopeeItem] = Field(default_factory=list)
+    selected_image_index: int | None = Field(default=None, ge=0, le=50)
+    crop_box: CropBoxSchema | None = None
+
+
+class SaveProductMatchesResponse(BaseModel):
+    product_id: str
+    confirmed_count: int = 0
+    matches: list[MatchedShopeeItem] = Field(default_factory=list)
