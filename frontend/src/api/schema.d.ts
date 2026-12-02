@@ -1054,6 +1054,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v3/matching/products/{product_id}/refresh-media": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Product Media
+         * @description Refresh a TikTok product's real 800x800 images from 1 linked source video (0 bytes on VPS).
+         */
+        post: operations["refresh_product_media_api_v3_matching_products__product_id__refresh_media_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/matching/refresh-commissions": {
         parameters: {
             query?: never;
@@ -5004,13 +5024,45 @@ export interface components {
              */
             updated_count: number;
         };
+        /** RefreshProductMediaRequest */
+        RefreshProductMediaRequest: {
+            /** Target Machine Id */
+            target_machine_id?: string | null;
+        };
+        /** RefreshProductMediaResponse */
+        RefreshProductMediaResponse: {
+            /**
+             * Cover Url
+             * @default
+             */
+            cover_url: string;
+            /** Images */
+            images?: string[];
+            /** Product Id */
+            product_id: string;
+            /**
+             * Refreshed From Video Id
+             * @default
+             */
+            refreshed_from_video_id: string;
+        };
         /** RefreshVideoUrlRequest */
         RefreshVideoUrlRequest: {
+            /**
+             * Force Page Refetch
+             * @default true
+             */
+            force_page_refetch: boolean;
             /** Target Machine Id */
             target_machine_id?: string | null;
         };
         /** RefreshVideoUrlResponse */
         RefreshVideoUrlResponse: {
+            /**
+             * Cover Url
+             * @default
+             */
+            cover_url: string;
             /**
              * Followed Redirects
              * @default false
@@ -5028,6 +5080,16 @@ export interface components {
             play_api_url: string;
             /** Play Url */
             play_url: string;
+            /**
+             * Products Refreshed
+             * @default 0
+             */
+            products_refreshed: number;
+            /**
+             * Refreshed Via
+             * @default play_api
+             */
+            refreshed_via: string;
             /** Video Id */
             video_id: string;
         };
@@ -8441,6 +8503,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MatchActionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_product_media_api_v3_matching_products__product_id__refresh_media_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+            };
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefreshProductMediaRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefreshProductMediaResponse"];
                 };
             };
             /** @description Validation Error */

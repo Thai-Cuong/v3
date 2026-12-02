@@ -247,8 +247,27 @@ export default function LibraryPage() {
 
   const handleRefreshUrl = async (video: LibraryVideoItem) => {
     try {
-      await refreshUrlMut.mutateAsync({ videoId: video.video_id })
-      pushToast('success', `Đã làm mới link tải video ${video.video_id}.`)
+      const res = await refreshUrlMut.mutateAsync({
+        videoId: video.video_id,
+        body: { force_page_refetch: true },
+      })
+      if (drawerVideo && drawerVideo.video_id === video.video_id) {
+        setDrawerVideo((prev) =>
+          prev && prev.video_id === video.video_id
+            ? {
+                ...prev,
+                play_url: res.play_url || prev.play_url,
+                cover_url: res.cover_url || prev.cover_url,
+              }
+            : prev
+        )
+        setDrawerVideoFailed(false)
+      }
+      const extras: string[] = []
+      if (res.cover_url) extras.push('ảnh bìa')
+      if ((res.products_refreshed ?? 0) > 0) extras.push(`${res.products_refreshed} ảnh SP`)
+      const extraNote = extras.length > 0 ? ` (${extras.join(' & ')})` : ''
+      pushToast('success', `Đã làm mới link tải${extraNote} cho video ${video.video_id}.`)
     } catch (err) {
       pushToast('error', formatLibraryError(err))
     }
@@ -426,7 +445,7 @@ export default function LibraryPage() {
                 },
               },
               {
-                label: 'Làm mới link tải',
+                label: 'Làm mới link & ảnh bìa',
                 icon: <RefreshCw className="h-3.5 w-3.5" />,
                 onClick: () => void handleRefreshUrl(v),
               },
@@ -722,7 +741,7 @@ export default function LibraryPage() {
                 loading={refreshUrlMut.isPending}
                 onClick={() => void handleRefreshUrl(drawerVideo)}
               >
-                <RefreshCw className="h-4 w-4" /> Làm mới link
+                <RefreshCw className="h-4 w-4" /> Làm mới link & ảnh bìa
               </Button>
               {drawerVideo.local_status === 'REMOTE' ? (
                 <Button

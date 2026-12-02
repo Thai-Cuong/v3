@@ -172,6 +172,8 @@ export function useCleanupStorage() {
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: SYSTEM_QUERY_KEYS.diagnostics })
+      void qc.invalidateQueries({ queryKey: ['library'] })
+      void qc.invalidateQueries({ queryKey: ['studio', 'videos'] })
       void qc.invalidateQueries({ queryKey: SYSTEM_QUERY_KEYS.eventsRoot })
     },
   })
