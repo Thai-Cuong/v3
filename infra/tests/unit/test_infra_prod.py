@@ -14,6 +14,7 @@ Verifies all deliverables for P4_T2_infra_prod:
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
 import sys
@@ -364,6 +365,107 @@ def test_start_v3_local_bat_strict_crlf_and_security() -> None:
     assert "INTERNAL_SECRET" in text
     assert 'set "SVS_DEV_MODE=true"' in text
     assert "python -c" not in text.lower()
+
+
+def test_start_v3_local_bat_live_secret_generation_and_persistence(tmp_path: Path) -> None:
+    """Execute START_V3_LOCAL.bat's :gen_secret32 & :persist_local_secrets via cmd.exe on:
+    1) missing .env, 2) 0-byte .env, and 3) copied .env.example (AUD-031).
+    """
+    bat_text = START_BAT_PATH.read_text(encoding="utf-8")
+    gen_idx = bat_text.find("\n:gen_secret32")
+    assert gen_idx != -1
+    subroutines = bat_text[gen_idx + 1 :]
+    secret_keys = (
+        "SVS_MASTER_KEY",
+        "JWT_SECRET",
+        "JWT_SECRET_KEY",
+        "INTERNAL_SECRET",
+        "SIGNER_POOL_SECRET",
+    )
+
+    def _run_case(case_dir: Path) -> dict[str, str]:
+        harness = (
+            "@echo off\r\n"
+            "setlocal EnableExtensions\r\n"
+            f'set "V3_ROOT={case_dir}"\r\n'
+            'if exist "%V3_ROOT%\\.env" (\r\n'
+            '    for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%V3_ROOT%\\.env") do (\r\n'
+            '        if not "%%A"=="" if not defined %%A set "%%A=%%B"\r\n'
+            "    )\r\n"
+            ")\r\n"
+            'if defined JWT_SECRET if not defined JWT_SECRET_KEY set "JWT_SECRET_KEY=%JWT_SECRET%"\r\n'
+            'if defined JWT_SECRET_KEY if not defined JWT_SECRET set "JWT_SECRET=%JWT_SECRET_KEY%"\r\n'
+            'if not defined SVS_MASTER_KEY call :gen_secret32 SVS_MASTER_KEY\r\n'
+            'if not defined JWT_SECRET (\r\n'
+            "    call :gen_secret32 JWT_SECRET\r\n"
+            '    set "JWT_SECRET_KEY=%JWT_SECRET%"\r\n'
+            ")\r\n"
+            'if not defined JWT_SECRET_KEY set "JWT_SECRET_KEY=%JWT_SECRET%"\r\n'
+            'if not defined INTERNAL_SECRET call :gen_secret32 INTERNAL_SECRET\r\n'
+            'if not defined SIGNER_POOL_SECRET call :gen_secret32 SIGNER_POOL_SECRET\r\n'
+            "call :persist_local_secrets\r\n"
+            "exit /b 0\r\n\r\n"
+            + subroutines.replace("\r\n", "\n").replace("\n", "\r\n")
+        )
+        harness_path = case_dir / "test_harness.bat"
+        harness_path.write_bytes(harness.encode("utf-8"))
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in set(secret_keys)
+        }
+        proc = subprocess.run(
+            ["cmd.exe", "/c", str(harness_path)],
+            cwd=str(case_dir),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        assert proc.returncode == 0, f"cmd harness failed: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert proc.stderr.strip() == "", f"Expected 0 stderr, got: {proc.stderr!r}"
+
+        env_file = case_dir / ".env"
+        assert env_file.is_file()
+        parsed: dict[str, str] = {}
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            k, v = stripped.split("=", 1)
+            parsed[k.strip()] = v.strip()
+        for key in secret_keys:
+            val = parsed.get(key, "")
+            assert re.fullmatch(r"[0-9a-f]{64}", val), f"{key} invalid in {case_dir.name}: {val!r}"
+        assert parsed["JWT_SECRET"] == parsed["JWT_SECRET_KEY"]
+        return parsed
+
+    # Case 1: Missing .env (AUD-031 Branch #2)
+    missing_dir = tmp_path / "missing_env"
+    missing_dir.mkdir()
+    missing_vals = _run_case(missing_dir)
+
+    # Case 2: 0-byte .env
+    empty_dir = tmp_path / "empty_env"
+    empty_dir.mkdir()
+    (empty_dir / ".env").write_bytes(b"")
+    _run_case(empty_dir)
+
+    # Case 3: Copied .env.example (AUD-031 Branch #1) + idempotent re-run preserves keys
+    example_dir = tmp_path / "example_env"
+    example_dir.mkdir()
+    (example_dir / ".env").write_text(ENV_EXAMPLE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    first_vals = _run_case(example_dir)
+    assert "svs_app:svs_app_local_dev@" in first_vals["DATABASE_URL"]
+    assert "svs_migrator:svs_migrator_local_dev@" in first_vals["MIGRATION_DATABASE_URL"]
+    second_vals = _run_case(example_dir)
+    for key in secret_keys:
+        assert second_vals[key] == first_vals[key], f"{key} changed across restart!"
+    assert missing_vals["SVS_MASTER_KEY"] != first_vals["SVS_MASTER_KEY"]
 
 
 def test_cors_origins_parses_cleanly_in_pydantic_settings(monkeypatch: pytest.MonkeyPatch) -> None:
