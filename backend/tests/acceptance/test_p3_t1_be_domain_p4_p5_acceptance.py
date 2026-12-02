@@ -653,12 +653,22 @@ class R1StrictDesktopTunnel:
                 "elapsed_ms": 82,
             }
 
-        # Shopee Commission 01: POST https://sv.shopee.vn/api/v1/affiliate/item/list (Group 2 Unsigned)
+        # Shopee Commission 01: POST https://sv.shopee.vn/api/v1/affiliate/item/list (Group 1 SIGNED_MOBILE — 8 Qiling Security Headers per AUD-010)
         if "/api/v1/affiliate/item/list" in url:
             assert method == "POST"
             assert tls_profile == "okhttp4_h1"
-            assert "af-ac-enc-dat" not in hdrs, "UNSIGNED_MOBILE MUST NOT attach af-ac-enc-dat!"
             assert hdrs.get("x-sap-type") == "Set-Cookie"
+            for req_sec_hdr in (
+                "x-sap-ri",
+                "af-ac-enc-dat",
+                "af-ac-enc-sz-token",
+                "sfid",
+                "11223344",
+                "55667788",
+                "99aabbcc",
+                "ddeeff00",
+            ):
+                assert req_sec_hdr in hdrs, f"SIGNED_MOBILE commission/01 MUST attach {req_sec_hdr} (AUD-010)!"
             req_json = json.loads(raw_body.decode("utf-8"))
             assert req_json.get("need_item_info") is True
             shop_item_ids = req_json.get("shop_item_ids")
@@ -1160,7 +1170,7 @@ async def test_r1_tc_5_1_and_5_2_h2_search_body_envelope_cdn_crop_redis_cache_an
         assert ud_after_s2.shopee_requests_used == quota_after_miss
     await db_session.commit()
 
-    # 3. Commission refresh with 25 items -> 2 batches (20 + 5) via Group 2 UNSIGNED_MOBILE (`0` Qiling signs!)
+    # 3. Commission refresh with 25 items -> 2 batches (20 + 5) via Group 1 SIGNED_MOBILE (2 Qiling signs per AUD-010!)
     comm_items = [
         {"item_id": str(SP_ITEM_64_BASE + 100 + idx), "shop_id": str(SP_SHOP_64_BASE + 200 + idx)}
         for idx in range(25)
@@ -1172,7 +1182,9 @@ async def test_r1_tc_5_1_and_5_2_h2_search_body_envelope_cdn_crop_redis_cache_an
     )
     assert comm_res.status_code == 200, comm_res.text
     assert comm_res.json()["updated_count"] == 25
-    assert len(signer.sign_calls) == sign_count_before, "refresh-commissions MUST NOT call Qiling signer!"
+    assert len(signer.sign_calls) == sign_count_before + 2, (
+        "refresh-commissions MUST sign both batches (20 + 5) via Qiling SIGNED_MOBILE (AUD-010)!"
+    )
 
     # 4. TC-5.2: Lock max 5 Shopee products (19-digit string IDs ending in odd digits) -> 6th product blocked!
     five_items = [
