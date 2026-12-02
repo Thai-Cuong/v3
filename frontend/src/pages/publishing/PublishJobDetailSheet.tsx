@@ -23,6 +23,7 @@ import type {
 import { SHOPEE_CAPTION_MAX_LEN } from '@/shared/caption'
 import { useAuth } from '@/shared/authContext'
 import { fmtShortDateTime, fmtVndFull } from '@/shared/format'
+import { safeExternalHttpUrl } from '@/shared/url'
 import type { SemanticTone } from '@/shared/types'
 import { Button, SideSheet, StatusText } from '@/components/ui'
 
@@ -57,7 +58,8 @@ export function publishStatusMeta(
 }
 
 export function resolvePublishedPostUrl(job: PublishJobResponse): string {
-  if (job.published_post_url) return job.published_post_url
+  const safeUrl = safeExternalHttpUrl(job.published_post_url)
+  if (safeUrl) return safeUrl
   if (job.status === 'PUBLISHED' && job.published_post_id) {
     return `https://sv.shopee.vn/share-video?pid=${encodeURIComponent(job.published_post_id)}`
   }
@@ -161,16 +163,19 @@ export default function PublishJobDetailSheet({
               <Trash2 className="h-3.5 w-3.5" /> Xóa / Hủy
             </Button>
             <div className="flex flex-wrap items-center gap-2">
-              {job.status === 'PUBLISHED' && parsed.postUrl ? (
-                <a
-                  href={parsed.postUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 text-[13px] font-medium text-white transition-colors hover:bg-brand-hover"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" /> Mở xem trên Shopee
-                </a>
-              ) : null}
+              {(() => {
+                const safePostUrl = job.status === 'PUBLISHED' ? safeExternalHttpUrl(parsed.postUrl) : undefined
+                return safePostUrl ? (
+                  <a
+                    href={safePostUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 text-[13px] font-medium text-white transition-colors hover:bg-brand-hover"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" /> Mở xem trên Shopee
+                  </a>
+                ) : null
+              })()}
 
               {job.status === 'OUTCOME_UNKNOWN' && (
                 <Button

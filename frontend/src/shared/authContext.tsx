@@ -118,6 +118,7 @@ export function AuthProvider({
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     setToasts((prev) => [...prev.slice(-4), { id, kind, message }])
     window.setTimeout(() => {
+      if (typeof window === 'undefined') return
       setToasts((prev) => prev.filter((t) => t.id !== id))
     }, 4500)
   }, [])

@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { ApiError } from '@/api/client'
+import { safeExternalHttpUrl } from '@/shared/url'
 import { useChannels } from '@/api/queries/channels'
 import { useDesktopDevices } from '@/api/queries/desktop'
 import {
@@ -878,16 +879,20 @@ export default function LibraryPage() {
                 >
                   <Zap className="h-3.5 w-3.5" /> Chạy nhanh Pipeline
                 </Button>
-                {drawerVideo.play_url && (
-                  <a
-                    href={drawerVideo.play_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" /> Mở link nguồn
-                  </a>
-                )}
+                {(() => {
+                  const safePlayUrl = safeExternalHttpUrl(drawerVideo.play_url)
+                  if (!safePlayUrl) return null
+                  return (
+                    <a
+                      href={safePlayUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink-secondary hover:bg-surface-subtle hover:text-ink"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" /> Mở link nguồn
+                    </a>
+                  )
+                })()}
               </div>
             </div>
           </div>

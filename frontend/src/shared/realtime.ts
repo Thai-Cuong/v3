@@ -142,7 +142,11 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
       connecting = true
       try {
         if (needsRefresh || !getAccessToken()) {
-          await refreshSession()
+          const refreshed = await refreshSession()
+          if (!refreshed && needsRefresh) {
+            if (!stopped && !document.hidden) scheduleReconnect()
+            return
+          }
         }
         if (!getAccessToken() || stopped || document.hidden) {
           if (!stopped && !document.hidden) scheduleReconnect()
