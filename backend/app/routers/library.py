@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -22,6 +23,8 @@ from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset, MixPreset, RenderJob
 from app.models.tiktok import DownloadJob, TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
 from app.routers.auth import get_current_user
+from app.routers.channels import load_user_fallback_cookie
+from app.routers.studio import to_go_mix_options
 from app.schemas.library import (
     CreateDownloadsRequest,
     CreateDownloadsResponse,
@@ -91,6 +94,34 @@ def _serialize_download_job(job: DownloadJob) -> DownloadJobItem:
     )
 
 
+_ASSET_ID_SAFE_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def _sanitize_asset_id(raw: str) -> str:
+    cleaned = _ASSET_ID_SAFE_RE.sub("_", raw.strip()).strip("_")
+    return (cleaned or f"asset_{uuid.uuid4().hex[:12]}")[:64]
+
+
+def _resolve_target_machine_id(
+    tunnel: TunnelHubProtocol,
+    user_id: uuid.UUID,
+    explicit_machine_id: str | None,
+) -> str:
+    if explicit_machine_id and explicit_machine_id.strip():
+        return explicit_machine_id.strip()
+    getter = getattr(tunnel, "get_online_devices", None)
+    if callable(getter):
+        devices = getter(user_id)
+        if isinstance(devices, list) and devices:
+            ordered = sorted(
+                (d for d in devices if isinstance(d, dict) and d.get("machine_id")),
+                key=lambda d: str(d.get("connected_at") or ""),
+            )
+            if ordered:
+                return str(ordered[0]["machine_id"]).strip()
+    return ""
+
+
 async def _refresh_video_play_url(
     session: AsyncSession,
     user: User,
@@ -99,11 +130,15 @@ async def _refresh_video_play_url(
     channel_handle: str,
     crawler: TiktokCrawlerService,
     target_machine_id: str | None = None,
-) -> tuple[str, str, int]:
+) -> tuple[str, str, str, int]:
     """Refresh no-watermark MP4 URL via tiktok/02 + tiktok/04 (`follow_redirects=False` -> 302 Location)."""
     play_api_url = video.play_api_url.strip()
     tt_chain = video.tt_chain_token.strip()
     cookie_header = f"tt_chain_token={tt_chain}" if tt_chain else ""
+
+    async with with_tenant_tx(session, user.id):
+        fallback_cookie = await load_user_fallback_cookie(session, user.id)
+    await session.commit()
 
     if not play_api_url and channel_handle:
         detail = await crawler.fetch_video_page_detail(
@@ -111,6 +146,7 @@ async def _refresh_video_play_url(
             user,
             channel_handle,
             video.video_id,
+            fallback_cookie=fallback_cookie,
             target_machine_id=target_machine_id,
         )
         play_api_url = str(detail.get("signed_play_url") or "").strip()
@@ -154,7 +190,7 @@ async def _refresh_video_play_url(
             db_vid.updated_at = datetime.now(UTC)
             await session.flush()
     await session.commit()
-    return direct_url, play_api_url, http_status
+    return direct_url, play_api_url, tt_chain, http_status
 
 
 async def _execute_desktop_download(
@@ -172,21 +208,28 @@ async def _execute_desktop_download(
 ) -> DownloadJob:
     """Dispatch `download` RPC to ShopeeVideo.exe (0 bytes MP4 on VPS) and update media_assets + local_status."""
     play_url = video.play_url.strip()
+    effective_tt_chain = video.tt_chain_token.strip()
+    resolved_machine_id = _resolve_target_machine_id(tunnel, user.id, target_machine_id)
+
     if refresh_url or not play_url:
-        play_url, _, _ = await _refresh_video_play_url(
+        play_url, _, refreshed_tt_chain, _ = await _refresh_video_play_url(
             session,
             user,
             video,
             channel_handle=channel_handle,
             crawler=crawler,
-            target_machine_id=target_machine_id,
+            target_machine_id=resolved_machine_id or None,
         )
+        if refreshed_tt_chain:
+            effective_tt_chain = refreshed_tt_chain
 
     now = datetime.now(UTC)
     async with with_tenant_tx(session, user.id):
         db_job = await session.get(DownloadJob, job.id)
         if db_job is not None:
             db_job.status = "DOWNLOADING"
+            if resolved_machine_id:
+                db_job.device_machine_id = resolved_machine_id
             db_job.error = ""
             db_job.updated_at = now
             await session.flush()
@@ -198,14 +241,13 @@ async def _execute_desktop_download(
         {"job_id": str(job.id), "video_id": video.video_id, "status": "DOWNLOADING"},
     )
 
+    asset_id = _sanitize_asset_id(f"src_{video.video_id}")
     rpc_payload: dict[str, Any] = {
+        "asset_id": asset_id,
+        "cdn_url": play_url,
+        "tt_chain_token": effective_tt_chain,
         "video_id": str(video.video_id),
         "url": play_url,
-        "tt_chain_token": video.tt_chain_token,
-        "headers": {
-            "Referer": "https://www.tiktok.com/",
-            "User-Agent": "curl/8.4.0",
-        },
     }
 
     try:
@@ -213,7 +255,7 @@ async def _execute_desktop_download(
             user_id=user.id,
             action="download",
             payload=rpc_payload,
-            target_machine_id=target_machine_id,
+            target_machine_id=resolved_machine_id or None,
             timeout_sec=300.0,
         )
     except Exception as exc:
@@ -236,9 +278,15 @@ async def _execute_desktop_download(
 
     raw_data = rpc_res.get("data")
     data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else rpc_res
-    asset_id = str(data.get("asset_id") or f"src_{video.video_id}").strip()
-    machine_id = str(data.get("machine_id") or data.get("device_machine_id") or target_machine_id or "pc-default").strip()
-    byte_size = int(data.get("byte_size") or 0)
+    out_asset_id = str(data.get("asset_id") or asset_id).strip()
+    machine_id = str(
+        data.get("machine_id")
+        or data.get("device_machine_id")
+        or resolved_machine_id
+        or target_machine_id
+        or ""
+    ).strip()
+    byte_size = int(data.get("file_size") or data.get("byte_size") or 0)
     md5_val = str(data.get("md5") or "").strip()
     sha256_val = str(data.get("sha256") or "").strip()
     duration_ms = int(data.get("duration_ms") or (video.duration_sec * 1000))
@@ -251,7 +299,7 @@ async def _execute_desktop_download(
             pg_insert(MediaAsset)
             .values(
                 user_id=user.id,
-                asset_id=asset_id,
+                asset_id=out_asset_id,
                 kind="SOURCE",
                 device_machine_id=machine_id,
                 byte_size=byte_size,
@@ -285,7 +333,7 @@ async def _execute_desktop_download(
         if db_vid is not None:
             if db_vid.local_status == "REMOTE":
                 db_vid.local_status = "DOWNLOADED"
-            db_vid.asset_id = asset_id
+            db_vid.asset_id = out_asset_id
             if db_vid.mix_status == "NOT_DOWNLOADED":
                 db_vid.mix_status = "UNMIXED"
             db_vid.updated_at = done_at
@@ -294,7 +342,7 @@ async def _execute_desktop_download(
         if db_job is not None:
             db_job.status = "COMPLETED"
             db_job.device_machine_id = machine_id
-            db_job.asset_id = asset_id
+            db_job.asset_id = out_asset_id
             db_job.byte_size = byte_size
             db_job.error = ""
             db_job.updated_at = done_at
@@ -309,7 +357,7 @@ async def _execute_desktop_download(
             "job_id": str(job.id),
             "video_id": video.video_id,
             "status": "COMPLETED",
-            "asset_id": asset_id,
+            "asset_id": out_asset_id,
             "device_machine_id": machine_id,
             "byte_size": byte_size,
         },
@@ -547,7 +595,7 @@ async def refresh_library_video_url(
                 ch_handle = ch.handle
     await session.commit()
 
-    direct_url, play_api_url, http_status = await _refresh_video_play_url(
+    direct_url, play_api_url, _, http_status = await _refresh_video_play_url(
         session,
         user,
         video,
@@ -845,22 +893,48 @@ async def pipeline_quick_run(
             await session.refresh(rjob)
         await session.commit()
 
-        rpc_res = await tunnel.dispatch(
-            user_id=user.id,
-            action="mix",
-            payload={
-                "video_id": video.video_id,
-                "source_asset_id": video.asset_id,
-                "preset_id": str(preset.id),
-                "preset_name": preset.name,
-                "params": preset.params_json,
-            },
-            target_machine_id=target_mid,
-            timeout_sec=300.0,
-        )
+        dst_asset_id = _sanitize_asset_id(f"rnd_{rjob.id.hex[:16]}")
+        try:
+            rpc_res = await tunnel.dispatch(
+                user_id=user.id,
+                action="mix",
+                payload={
+                    "src_asset_id": source_asset.asset_id,
+                    "dst_asset_id": dst_asset_id,
+                    "options": to_go_mix_options(preset.params_json),
+                },
+                target_machine_id=target_mid,
+                timeout_sec=300.0,
+            )
+        except Exception as exc:
+            err_msg = str(exc)[:500]
+            async with with_tenant_tx(session, user.id):
+                db_rjob = await session.get(RenderJob, rjob.id)
+                if db_rjob is not None:
+                    db_rjob.status = "FAILED"
+                    db_rjob.error = err_msg
+                    db_rjob.updated_at = datetime.now(UTC)
+                db_vid = (
+                    await session.execute(
+                        select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == video.video_id)
+                    )
+                ).scalar_one_or_none()
+                if db_vid is not None:
+                    db_vid.mix_status = "FAILED"
+                    db_vid.updated_at = datetime.now(UTC)
+                await session.flush()
+            await session.commit()
+            raise AppError(
+                status_code=502,
+                code="MIX_FAILED",
+                message=f"Mix video trên PC thất bại: {err_msg}",
+                details={"render_job_id": str(rjob.id)},
+            ) from exc
+
         raw_mix_data = rpc_res.get("data")
         data: dict[str, Any] = raw_mix_data if isinstance(raw_mix_data, dict) else rpc_res
-        out_asset_id = str(data.get("output_asset_id") or data.get("asset_id") or f"rnd_{rjob.id.hex[:12]}").strip()
+        out_asset_id = str(data.get("asset_id") or data.get("output_asset_id") or dst_asset_id).strip()
+        mix_byte_size = int(data.get("file_size") or data.get("byte_size") or 0)
         done_at = datetime.now(UTC)
 
         async with with_tenant_tx(session, user.id):
@@ -871,7 +945,7 @@ async def pipeline_quick_run(
                     asset_id=out_asset_id,
                     kind="RENDER",
                     device_machine_id=target_mid,
-                    byte_size=int(data.get("byte_size") or 0),
+                    byte_size=mix_byte_size,
                     md5=str(data.get("md5") or ""),
                     sha256=str(data.get("sha256") or ""),
                     duration_ms=int(data.get("duration_ms") or 0),
@@ -881,14 +955,14 @@ async def pipeline_quick_run(
                 )
                 .on_conflict_do_update(
                     index_elements=["user_id", "device_machine_id", "asset_id"],
-                    set_={"kind": "RENDER", "byte_size": int(data.get("byte_size") or 0)},
+                    set_={"kind": "RENDER", "byte_size": mix_byte_size},
                 )
             )
             db_rjob = await session.get(RenderJob, rjob.id)
             if db_rjob is not None:
                 db_rjob.status = "COMPLETED"
                 db_rjob.output_asset_id = out_asset_id
-                db_rjob.byte_size = int(data.get("byte_size") or 0)
+                db_rjob.byte_size = mix_byte_size
                 db_rjob.duration_ms = int(data.get("duration_ms") or 0)
                 db_rjob.updated_at = done_at
             db_vid = (

@@ -38,25 +38,18 @@ from app.services.tunnel_hub import get_tunnel_hub
 
 router = APIRouter(prefix="/api/v3/studio", tags=["studio"])
 
-# Standard Android-Clean FFmpeg presets matching D:\APP\MinShopee\api_docs_hub\signature\05_mp4_fingerprint_mutator.md
+# Standard Android-Clean FFmpeg presets matching Go `media.MixOptions` & api_docs_hub/signature/05
 DEFAULT_ANDROID_CLEAN_PRESETS: tuple[dict[str, Any], ...] = (
     {
         "name": "Android Clean Standard",
         "description": "Chuẩn FFmpeg giống MediaCodec Android (xóa metadata AI/Lavf + xóa NALU SEI x264, biến đổi nhẹ hình & tiếng).",
         "is_default": True,
         "params": {
-            "reencode_android": True,
-            "strip_metadata": True,
-            "strip_sei_x264": True,
-            "ffmpeg_flags": ["-map_metadata", "-1", "-fflags", "+bitexact", "-bsf:v", "filter_units=remove_types=6"],
-            "video_codec": "libx264",
+            "android_clean": True,
+            "encoder": "libx264",
+            "preset": "veryfast",
             "fps": 30,
-            "gop_size": 10,
-            "audio_codec": "aac",
-            "audio_sample_rate": 44100,
-            "audio_channels": 2,
-            "audio_bitrate": "128k",
-            "crop_pct": 2.0,
+            "crop_zoom": 2.0,
             "speed": 1.02,
             "brightness": 0.02,
             "contrast": 1.03,
@@ -70,18 +63,11 @@ DEFAULT_ANDROID_CLEAN_PRESETS: tuple[dict[str, Any], ...] = (
         "description": "Biến đổi mạnh Perceptual Hash & Audio Fingerprint (lật ngang, cắt viền 4%, tăng tốc 1.04x, 25fps chuẩn Android).",
         "is_default": False,
         "params": {
-            "reencode_android": True,
-            "strip_metadata": True,
-            "strip_sei_x264": True,
-            "ffmpeg_flags": ["-map_metadata", "-1", "-fflags", "+bitexact", "-bsf:v", "filter_units=remove_types=6"],
-            "video_codec": "libx264",
+            "android_clean": True,
+            "encoder": "libx264",
+            "preset": "veryfast",
             "fps": 25,
-            "gop_size": 10,
-            "audio_codec": "aac",
-            "audio_sample_rate": 44100,
-            "audio_channels": 2,
-            "audio_bitrate": "128k",
-            "crop_pct": 4.0,
+            "crop_zoom": 4.0,
             "speed": 1.04,
             "brightness": 0.03,
             "contrast": 1.05,
@@ -95,14 +81,65 @@ DEFAULT_ANDROID_CLEAN_PRESETS: tuple[dict[str, Any], ...] = (
         "description": "Đổi MD5 nhanh bằng free box sạch + xóa metadata (không re-encode).",
         "is_default": False,
         "params": {
-            "reencode_android": False,
-            "strip_metadata": True,
-            "strip_sei_x264": False,
-            "mutate_free_box": True,
-            "ffmpeg_flags": ["-map_metadata", "-1", "-fflags", "+bitexact", "-c", "copy"],
+            "android_clean": False,
+            "speed": 1.0,
+            "flip_h": False,
         },
     },
 )
+
+_GO_MIX_OPTION_KEYS: frozenset[str] = frozenset(
+    {
+        "android_clean",
+        "flip_h",
+        "mirror",
+        "flip_v",
+        "speed",
+        "crop_zoom",
+        "zoom",
+        "start",
+        "trim_start",
+        "trim_end",
+        "duration",
+        "width",
+        "height",
+        "fps",
+        "fit",
+        "brightness",
+        "contrast",
+        "saturation",
+        "sharpen",
+        "audio_pitch",
+        "volume",
+        "mute",
+        "text",
+        "text_position",
+        "font_size",
+        "text_color",
+        "crf",
+        "preset",
+        "encoder",
+    }
+)
+
+
+def to_go_mix_options(params: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize preset params (including legacy aliases) to Go `media.MixOptions` JSON keys."""
+    if not isinstance(params, dict):
+        return {}
+    out: dict[str, Any] = {}
+    alias_map = {
+        "reencode_android": "android_clean",
+        "crop_pct": "crop_zoom",
+        "video_codec": "encoder",
+    }
+    for k, v in params.items():
+        if v is None:
+            continue
+        target_key = alias_map.get(k, k)
+        if target_key in _GO_MIX_OPTION_KEYS:
+            out[target_key] = v
+    return out
 
 
 def get_tunnel_dep(request: Request) -> TunnelHubProtocol:
@@ -281,16 +318,15 @@ async def _run_mix_for_video(
         },
     )
 
+    dst_asset_id = f"rnd_{rjob.id.hex[:16]}"
     try:
         rpc_res = await tunnel.dispatch(
             user_id=user.id,
             action="mix",
             payload={
-                "video_id": str(video.video_id),
-                "source_asset_id": source_asset.asset_id,
-                "preset_id": str(preset_id) if preset_id else "",
-                "preset_name": preset_name,
-                "params": params,
+                "src_asset_id": source_asset.asset_id,
+                "dst_asset_id": dst_asset_id,
+                "options": to_go_mix_options(params),
             },
             target_machine_id=target_machine_id,
             timeout_sec=300.0,
@@ -337,8 +373,8 @@ async def _run_mix_for_video(
 
     raw_data = rpc_res.get("data")
     data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else rpc_res
-    out_asset_id = str(data.get("output_asset_id") or data.get("asset_id") or f"rnd_{rjob.id.hex[:12]}").strip()
-    byte_size = int(data.get("byte_size") or 0)
+    out_asset_id = str(data.get("asset_id") or data.get("output_asset_id") or dst_asset_id).strip()
+    byte_size = int(data.get("file_size") or data.get("byte_size") or 0)
     duration_ms = int(data.get("duration_ms") or source_asset.duration_ms or 0)
     md5_val = str(data.get("md5") or "").strip()
     sha256_val = str(data.get("sha256") or "").strip()
@@ -598,6 +634,14 @@ async def create_preset(
                 code=ErrorCode.CONFLICT,
                 message=f"Preset '{clean_name}' đã tồn tại.",
             )
+        if body.is_default:
+            other_defaults = (
+                await session.execute(
+                    select(MixPreset).where(MixPreset.user_id == user.id, MixPreset.is_default.is_(True))
+                )
+            ).scalars().all()
+            for other in other_defaults:
+                other.is_default = False
         p = MixPreset(
             user_id=user.id,
             name=clean_name,
@@ -629,12 +673,40 @@ async def update_preset(
         if p is None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy preset mix.")
         if body.name is not None:
-            p.name = body.name.strip()
+            clean_name = body.name.strip()
+            dup = (
+                await session.execute(
+                    select(MixPreset).where(
+                        MixPreset.user_id == user.id,
+                        MixPreset.id != pid,
+                        func.lower(MixPreset.name) == clean_name.lower(),
+                    )
+                )
+            ).scalar_one_or_none()
+            if dup is not None:
+                raise AppError(
+                    status_code=409,
+                    code=ErrorCode.CONFLICT,
+                    message=f"Preset '{clean_name}' đã tồn tại.",
+                )
+            p.name = clean_name
         if body.description is not None:
             p.description = body.description.strip()
         if body.params is not None:
             p.params_json = body.params
         if body.is_default is not None:
+            if body.is_default:
+                other_defaults = (
+                    await session.execute(
+                        select(MixPreset).where(
+                            MixPreset.user_id == user.id,
+                            MixPreset.id != pid,
+                            MixPreset.is_default.is_(True),
+                        )
+                    )
+                ).scalars().all()
+                for other in other_defaults:
+                    other.is_default = False
             p.is_default = body.is_default
         p.updated_at = datetime.now(UTC)
         await session.flush()

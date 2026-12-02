@@ -116,7 +116,7 @@ class FakeRealtimeHub(RealtimeHub):
 
 
 class FakeDomainTunnelHub:
-    """Simulates ShopeeVideo.exe JSON-RPC for TikTok crawl/refresh, download, mix, and Shopee H2/Unsigned calls."""
+    """Simulates ShopeeVideo.exe JSON-RPC (exact Go client.go + TunnelHub flat data contracts)."""
 
     def __init__(self, *, fail_egress: bool = False) -> None:
         self.fail_egress = fail_egress
@@ -125,6 +125,14 @@ class FakeDomainTunnelHub:
 
     def is_online(self, user_id: str | uuid.UUID, machine_id: str) -> bool:
         return (str(user_id), machine_id) in self.online_machines
+
+    def get_online_devices(self, user_id: str | uuid.UUID) -> list[dict[str, Any]]:
+        uid = str(user_id)
+        return [
+            {"machine_id": mid, "hostname": mid, "connected_at": "2026-12-02T00:00:00+00:00", "online": True}
+            for (u, mid) in sorted(self.online_machines)
+            if u == uid
+        ]
 
     async def dispatch(
         self,
@@ -148,34 +156,35 @@ class FakeDomainTunnelHub:
             raise RuntimeError("desktop_offline_simulated")
 
         if action == "download":
-            vid = str(payload.get("video_id") or "")
+            asset_id = str(payload.get("asset_id") or "")
+            cdn_url = str(payload.get("cdn_url") or "")
+            if not asset_id or not cdn_url:
+                raise RuntimeError(f"invalid download payload: asset_id={asset_id!r}, cdn_url={cdn_url!r}")
             return {
-                "ok": True,
-                "data": {
-                    "asset_id": f"src_{vid}",
-                    "machine_id": target_machine_id or "pc-home-01",
-                    "byte_size": 4_250_000,
-                    "md5": "d41d8cd98f00b204e9800998ecf8427e",
-                    "sha256": "e3b0c44298fc1c149afbf4c8996fb924",
-                    "duration_ms": 18500,
-                    "width": 1080,
-                    "height": 1920,
-                },
+                "asset_id": asset_id,
+                "file_size": 4_250_000,
+                "md5": "d41d8cd98f00b204e9800998ecf8427e",
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb924",
+                "duration_ms": 18500,
+                "width": 1080,
+                "height": 1920,
             }
 
         if action == "mix":
-            vid = str(payload.get("video_id") or "")
+            src_asset = str(payload.get("src_asset_id") or "")
+            dst_asset = str(payload.get("dst_asset_id") or "")
+            options = payload.get("options")
+            if not src_asset or not dst_asset or not isinstance(options, dict):
+                raise RuntimeError("invalid mix payload: requires src_asset_id, dst_asset_id, options")
             return {
-                "ok": True,
-                "data": {
-                    "output_asset_id": f"rnd_{vid}_clean",
-                    "byte_size": 4_110_000,
-                    "md5": "11112222333344445555666677778888",
-                    "sha256": "aaaabbbbccccddddeeeeffff00001111",
-                    "duration_ms": 18200,
-                    "width": 1080,
-                    "height": 1920,
-                },
+                "asset_id": dst_asset,
+                "file_size": 4_110_000,
+                "md5": "11112222333344445555666677778888",
+                "sha256": "aaaabbbbccccddddeeeeffff00001111",
+                "duration_ms": 18200,
+                "width": 1080,
+                "height": 1920,
+                "fps": 30,
             }
 
         if action == "http_proxy":
@@ -328,6 +337,29 @@ class FakeDomainTunnelHub:
                     "set_cookies": [],
                     "body_b64": "",
                     "elapsed_ms": 38,
+                }
+
+            # Shopee Cover Image Upload 07: /api/v2/biz/file/image (Unsigned) -> CDN file_id
+            if "/api/v2/biz/file/image" in url:
+                body = {"code": 0, "data": [{"file_id": "vn-11134207-cropped_tn"}]}
+                return {
+                    "status_code": 200,
+                    "final_url": url,
+                    "headers": {"content-type": ["application/json"]},
+                    "set_cookies": [],
+                    "body_b64": base64.b64encode(json.dumps(body).encode("utf-8")).decode("ascii"),
+                    "elapsed_ms": 45,
+                }
+
+            # Public product image download (for image_url search without image_b64)
+            if "cdn.example.com/" in url and url.endswith(".jpg"):
+                return {
+                    "status_code": 200,
+                    "final_url": url,
+                    "headers": {"content-type": ["image/png"]},
+                    "set_cookies": [],
+                    "body_b64": _make_sample_png_b64(400, 300),
+                    "elapsed_ms": 30,
                 }
 
             # Shopee Search 01: get_image_bounding_box
@@ -723,6 +755,11 @@ async def test_tc_5_1_matching_table_lightweight_h2_search_and_redis_cache_zero_
     ]
     assert len(h2_dispatches) == 1
     assert h2_dispatches[0]["payload"]["tls_profile"] == "okhttp4_h2"
+    # Verify 03_unisearch_keyword wire contract: outer {"body": {"cmd": "video_affiliate", ...}}
+    unisearch_sent = json.loads(base64.b64decode(h2_dispatches[0]["payload"]["body_b64"]).decode("utf-8"))
+    assert "body" in unisearch_sent
+    assert unisearch_sent["body"]["cmd"] == "video_affiliate"
+    assert unisearch_sent["body"]["keyword"] == "Áo Polo Nam"
 
     # 3. Second identical search -> cache HIT on redis-cache -> 0 quota deducted!
     s2 = await client.post(
@@ -810,6 +847,21 @@ async def test_tc_5_2_pillow_crop_and_max_5_confirmed_matches_64bit_str(
     img_data = img_res.json()
     assert img_data["cropped_width"] == 200
     assert img_data["cropped_height"] == 150
+    assert any(
+        d["action"] == "http_proxy"
+        and "/api/v2/biz/file/image" in str(d["payload"].get("url"))
+        for d in tunnel.dispatches
+    )
+    img_search_dispatches = [
+        d
+        for d in tunnel.dispatches
+        if d["action"] == "http_proxy" and "/api/v4/search/image_search/image_search" in str(d["payload"].get("url"))
+    ]
+    assert len(img_search_dispatches) == 1
+    # Verify CDN file_id (with _tn stripped) was sent as `md5` field, NOT local MD5
+    img_search_body = base64.b64decode(img_search_dispatches[0]["payload"]["body_b64"]).decode("utf-8")
+    assert "vn-11134207-cropped" in img_search_body
+    assert "vn-11134207-cropped_tn" not in img_search_body
     assert any(
         d["action"] == "http_proxy"
         and "/api/v4/search/get_image_bounding_box" in str(d["payload"].get("url"))
@@ -940,12 +992,17 @@ async def test_tc_5_3_studio_blocks_remote_409_and_routes_downloaded_to_target_m
     mix_data = ok_mix.json()
     assert mix_data["completed"] == 1
     assert mix_data["results"][0]["device_machine_id"] == "pc-render-node-7"
-    assert mix_data["results"][0]["output_asset_id"] == f"rnd_{dl_vid_id}_clean"
+    out_aid = mix_data["results"][0]["output_asset_id"]
+    assert out_aid.startswith("rnd_")
+    assert mix_data["results"][0]["byte_size"] == 4_110_000
 
     mix_dispatches = [d for d in tunnel.dispatches if d["action"] == "mix"]
     assert len(mix_dispatches) == 1
     assert mix_dispatches[0]["target_machine_id"] == "pc-render-node-7"
     assert mix_dispatches[0]["timeout_sec"] == 300.0
+    assert mix_dispatches[0]["payload"]["src_asset_id"] == f"src_{dl_vid_id}"
+    assert mix_dispatches[0]["payload"]["dst_asset_id"] == out_aid
+    assert mix_dispatches[0]["payload"]["options"]["android_clean"] is True
 
     # Verify DB state
     async with with_tenant_tx(db_session, user.id):
@@ -958,7 +1015,7 @@ async def test_tc_5_3_studio_blocks_remote_409_and_routes_downloaded_to_target_m
             await db_session.execute(
                 select(MediaAsset).where(
                     MediaAsset.user_id == user.id,
-                    MediaAsset.asset_id == f"rnd_{dl_vid_id}_clean",
+                    MediaAsset.asset_id == out_aid,
                     MediaAsset.kind == "RENDER",
                 )
             )
@@ -968,8 +1025,9 @@ async def test_tc_5_3_studio_blocks_remote_409_and_routes_downloaded_to_target_m
         ).scalar_one()
     assert vid.local_status == "MIXED"
     assert vid.mix_status == "MIXED"
-    assert vid.latest_render_asset_id == f"rnd_{dl_vid_id}_clean"
+    assert vid.latest_render_asset_id == out_aid
     assert render_asset.device_machine_id == "pc-render-node-7"
+    assert render_asset.byte_size == 4_110_000
     assert rjob.status == "COMPLETED"
     assert any(ev == "mix.progress" and payload.get("status") == "COMPLETED" for _, ev, payload in realtime.events)
 
@@ -1048,3 +1106,105 @@ async def test_rls_isolation_across_phase_4_5_tables(
         assert len((await db_session.execute(select(MixPreset))).scalars().all()) == 0
         assert len((await db_session.execute(select(RenderJob))).scalars().all()) == 0
     await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_r1_regression_fixes_bug_dom_w3_01_to_05(
+    domain_app_bundle: tuple[FastAPI, AsyncClient, FakeDomainTunnelHub, FakeSignerClient, FakeRealtimeHub],
+    create_verified_user: UserFactory,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all 5 R1 defects (BUG-DOM-W3-01..05): online machine resolve, image_url fetch, 409 preset rename, default_video_count."""
+    from app.models.publishing import UserSetting
+
+    _, client, tunnel, _, _ = domain_app_bundle
+    user, token, _ = await create_verified_user(email="r1reg@example.com", plan_code="vip1")
+    headers = {"Authorization": f"Bearer {token}"}
+    acc = await _seed_shopee_account(db_session, user.id)
+    tunnel.online_machines.add((str(user.id), "pc_real_01"))
+
+    # BUG-DOM-W3-05: tiktok.default_video_count inheritance when max_videos omitted
+    async with with_tenant_tx(db_session, user.id):
+        db_session.add(UserSetting(user_id=user.id, key="tiktok.default_video_count", value_json=35))
+        await db_session.flush()
+    await db_session.commit()
+
+    ch_res = await client.post("/api/v3/channels", headers=headers, json={"handle": "@shopdemo"})
+    assert ch_res.status_code == 201
+    assert ch_res.json()["max_videos"] == 35
+    ch_id = ch_res.json()["id"]
+
+    # BUG-DOM-W3-01: download without target_machine_id resolves `pc_real_01`, refreshes tt_chain_token, sends asset_id+cdn_url
+    async with with_tenant_tx(db_session, user.id):
+        db_session.add(
+            TiktokVideo(
+                user_id=user.id,
+                channel_id=uuid.UUID(ch_id),
+                video_id=LONG_VIDEO_ID,
+                description="Need refresh before download",
+                play_url="",
+                play_api_url="",
+                tt_chain_token="",
+                local_status="REMOTE",
+                mix_status="NOT_DOWNLOADED",
+            )
+        )
+        await db_session.flush()
+    await db_session.commit()
+
+    dl_res = await client.post("/api/v3/downloads", headers=headers, json={"video_ids": [LONG_VIDEO_ID]})
+    assert dl_res.status_code == 201
+    dl_data = dl_res.json()
+    assert dl_data["completed"] == 1
+    assert dl_data["jobs"][0]["device_machine_id"] == "pc_real_01"
+    assert dl_data["jobs"][0]["byte_size"] == 4_250_000
+    dl_dispatches = [d for d in tunnel.dispatches if d["action"] == "download"]
+    assert len(dl_dispatches) == 1
+    assert dl_dispatches[0]["target_machine_id"] == "pc_real_01"
+    assert dl_dispatches[0]["payload"]["asset_id"] == f"src_{LONG_VIDEO_ID}"
+    assert dl_dispatches[0]["payload"]["cdn_url"].startswith("https://v19-web-newkey.tiktokcdn.com/nowm/")
+    assert dl_dispatches[0]["payload"]["tt_chain_token"] == "chain_tok_111"
+
+    # BUG-DOM-W3-03: image search using product cover_url WITHOUT image_b64 (mock DNS for cdn.example.com)
+    async def _fake_validate_public_url(url: str, *, require_https: bool = False) -> str:
+        _ = require_https
+        return url
+
+    monkeypatch.setattr("app.services.matcher_engine.async_validate_public_url", _fake_validate_public_url)
+    async with with_tenant_tx(db_session, user.id):
+        db_session.add(
+            TiktokProduct(
+                user_id=user.id,
+                product_id=LONG_PRODUCT_ID,
+                title="Áo Polo URL Search",
+                cover_url="https://cdn.example.com/polo.jpg",
+                images_json=["https://cdn.example.com/polo.jpg"],
+            )
+        )
+        await db_session.flush()
+    await db_session.commit()
+
+    url_search = await client.post(
+        "/api/v3/matching/search",
+        headers=headers,
+        json={"product_id": LONG_PRODUCT_ID, "mode": "image", "account_id": str(acc.id)},
+    )
+    assert url_search.status_code == 200
+    assert url_search.json()["cropped_width"] == 400
+    assert url_search.json()["cropped_height"] == 300
+
+    # BUG-DOM-W3-04: PATCH /api/v3/studio/presets/{id} duplicate name -> 409 CONFLICT (not 500) & is_default demotion
+    p1 = await client.post("/api/v3/studio/presets", headers=headers, json={"name": "Preset Alpha", "is_default": True})
+    p2 = await client.post("/api/v3/studio/presets", headers=headers, json={"name": "Preset Beta", "is_default": True})
+    assert p1.status_code == 201 and p2.status_code == 201
+    p1_id, p2_id = p1.json()["id"], p2.json()["id"]
+
+    dup_patch = await client.patch(f"/api/v3/studio/presets/{p2_id}", headers=headers, json={"name": "Preset Alpha"})
+    assert dup_patch.status_code == 409
+    assert dup_patch.json()["error"]["code"] == ErrorCode.CONFLICT
+
+    all_presets = (await client.get("/api/v3/studio/presets", headers=headers)).json()["items"]
+    defaults = [p["id"] for p in all_presets if p["is_default"]]
+    assert defaults == [p2_id] and p1_id not in defaults
+

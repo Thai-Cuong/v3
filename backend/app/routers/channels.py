@@ -75,14 +75,40 @@ def _parse_uuid(raw: str, label: str = "channel_id") -> uuid.UUID:
         ) from exc
 
 
-async def _load_user_tiktok_defaults(session: AsyncSession, user_id: uuid.UUID) -> tuple[bool, int, str]:
-    """Load user_settings defaults (`tiktok.only_with_products`, `tiktok.min_views`, decrypted fallback cookie)."""
+async def load_user_fallback_cookie(session: AsyncSession, user_id: uuid.UUID) -> str:
+    """Load and decrypt AES-256-GCM TikTok fallback cookie from user_settings."""
+    row = (
+        await session.execute(
+            select(UserSetting).where(
+                UserSetting.user_id == user_id,
+                UserSetting.key == FALLBACK_COOKIE_SETTING_KEY,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None or not isinstance(row.value_json, dict):
+        return ""
+    ct_b64 = row.value_json.get("ciphertext_b64")
+    if not isinstance(ct_b64, str) or not ct_b64:
+        return ""
+    try:
+        return decrypt_secret(base64.b64decode(ct_b64))
+    except Exception:
+        return ""
+
+
+async def _load_user_tiktok_defaults(session: AsyncSession, user_id: uuid.UUID) -> tuple[bool, int, int, str]:
+    """Load user_settings defaults (`tiktok.only_with_products`, `tiktok.min_views`, `tiktok.default_video_count`, decrypted fallback cookie)."""
     rows = (
         await session.execute(
             select(UserSetting).where(
                 UserSetting.user_id == user_id,
                 UserSetting.key.in_(
-                    ("tiktok.only_with_products", "tiktok.min_views", FALLBACK_COOKIE_SETTING_KEY)
+                    (
+                        "tiktok.only_with_products",
+                        "tiktok.min_views",
+                        "tiktok.default_video_count",
+                        FALLBACK_COOKIE_SETTING_KEY,
+                    )
                 ),
             )
         )
@@ -98,6 +124,12 @@ async def _load_user_tiktok_defaults(session: AsyncSession, user_id: uuid.UUID) 
     except (TypeError, ValueError):
         min_views = 0
 
+    raw_count = kv.get("tiktok.default_video_count", 50)
+    try:
+        default_video_count = max(1, min(500, int(raw_count))) if raw_count is not None else 50
+    except (TypeError, ValueError):
+        default_video_count = 50
+
     fallback_cookie = ""
     raw_enc = kv.get(FALLBACK_COOKIE_SETTING_KEY)
     if isinstance(raw_enc, dict) and isinstance(raw_enc.get("ciphertext_b64"), str) and raw_enc["ciphertext_b64"]:
@@ -107,7 +139,7 @@ async def _load_user_tiktok_defaults(session: AsyncSession, user_id: uuid.UUID) 
         except Exception:
             fallback_cookie = ""
 
-    return only_with_products, min_views, fallback_cookie
+    return only_with_products, min_views, default_video_count, fallback_cookie
 
 
 def _serialize_channel(
@@ -159,7 +191,7 @@ async def list_channels(
 ) -> ChannelListResponse:
     effective = await quota_guard.resolve_effective_plan(session, user)
     async with with_tenant_tx(session, user.id):
-        default_only, default_min, _ = await _load_user_tiktok_defaults(session, user.id)
+        default_only, default_min, _, _ = await _load_user_tiktok_defaults(session, user.id)
         stmt = select(TiktokChannel).where(TiktokChannel.user_id == user.id)
         if not include_archived:
             stmt = stmt.where(TiktokChannel.archived_at.is_(None))
@@ -307,6 +339,8 @@ async def bulk_import_channels(
     errors = 0
 
     async with with_tenant_tx(session, user.id):
+        _, _, default_video_count, _ = await _load_user_tiktok_defaults(session, user.id)
+        eff_max_videos = body.max_videos if "max_videos" in body.model_fields_set else default_video_count
         active_rows = (
             await session.execute(
                 select(TiktokChannel).where(
@@ -351,7 +385,7 @@ async def bulk_import_channels(
                 handle=handle,
                 source_url=raw_handle.strip() if "tiktok.com/" in raw_handle.lower() else f"https://www.tiktok.com/@{handle}",
                 display_name=handle,
-                max_videos=body.max_videos,
+                max_videos=eff_max_videos,
                 only_with_products=body.only_with_products,
                 min_views=body.min_views,
             )
@@ -410,7 +444,8 @@ async def create_channel(
 
     effective = await quota_guard.resolve_effective_plan(session, user)
     async with with_tenant_tx(session, user.id):
-        default_only, default_min, _ = await _load_user_tiktok_defaults(session, user.id)
+        default_only, default_min, default_video_count, _ = await _load_user_tiktok_defaults(session, user.id)
+        eff_max_videos = body.max_videos if "max_videos" in body.model_fields_set else default_video_count
         active_count = int(
             (
                 await session.execute(
@@ -457,7 +492,7 @@ async def create_channel(
             handle=handle,
             source_url=body.source_url.strip() or f"https://www.tiktok.com/@{handle}",
             display_name=body.display_name.strip() or handle,
-            max_videos=body.max_videos,
+            max_videos=eff_max_videos,
             only_with_products=body.only_with_products,
             min_views=body.min_views,
             notes=body.notes.strip(),
@@ -478,7 +513,7 @@ async def update_channel(
 ) -> ChannelItem:
     cid = _parse_uuid(channel_id)
     async with with_tenant_tx(session, user.id):
-        default_only, default_min, _ = await _load_user_tiktok_defaults(session, user.id)
+        default_only, default_min, _, _ = await _load_user_tiktok_defaults(session, user.id)
         ch = (
             await session.execute(
                 select(TiktokChannel).where(TiktokChannel.id == cid, TiktokChannel.user_id == user.id)
@@ -548,7 +583,7 @@ async def crawl_channel(
     req = body or CrawlChannelRequest()
 
     async with with_tenant_tx(session, user.id):
-        default_only, default_min, fallback_cookie = await _load_user_tiktok_defaults(session, user.id)
+        default_only, default_min, _, fallback_cookie = await _load_user_tiktok_defaults(session, user.id)
         ch = (
             await session.execute(
                 select(TiktokChannel).where(

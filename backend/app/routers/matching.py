@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import math
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select
@@ -315,8 +316,29 @@ async def search_matching_products(
 
     tp: TiktokProduct | None = None
     crop_dict = body.crop_box.model_dump() if body.crop_box is not None else None
-    if body.product_id:
-        async with with_tenant_tx(session, user.id):
+    eff_mode: Literal["hybrid", "image", "text"] = body.mode
+    eff_limit = body.limit
+
+    async with with_tenant_tx(session, user.id):
+        if "mode" not in body.model_fields_set or "limit" not in body.model_fields_set:
+            s_rows = (
+                await session.execute(
+                    select(UserSetting).where(
+                        UserSetting.user_id == user.id,
+                        UserSetting.key.in_(("matching.default_mode", "shopee.search_result_limit")),
+                    )
+                )
+            ).scalars().all()
+            kv = {r.key: r.value_json for r in s_rows}
+            if "mode" not in body.model_fields_set and isinstance(kv.get("matching.default_mode"), str):
+                cand_mode = str(kv["matching.default_mode"]).strip().lower()
+                if cand_mode in ("hybrid", "image", "text"):
+                    eff_mode = cast(Literal["hybrid", "image", "text"], cand_mode)
+            if "limit" not in body.model_fields_set and kv.get("shopee.search_result_limit") is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    eff_limit = max(1, min(40, int(kv["shopee.search_result_limit"])))
+
+        if body.product_id:
             tp = await _find_tiktok_product(session, user.id, body.product_id)
             if tp is not None:
                 tp.selected_image_index = body.image_index
@@ -324,7 +346,7 @@ async def search_matching_products(
                     tp.crop_box_json = crop_dict
                 tp.updated_at = datetime.now(UTC)
                 await session.flush()
-        await session.commit()
+    await session.commit()
 
     keyword = body.keyword.strip() or (tp.title if tp is not None else "")
     image_url = body.image_url.strip()
@@ -345,25 +367,32 @@ async def search_matching_products(
                 code=ErrorCode.VALIDATION_ERROR,
                 message="Chuỗi image_b64 không hợp lệ.",
             ) from exc
+    elif eff_mode in ("hybrid", "image") and image_url:
+        image_bytes = await matcher.fetch_image_from_url(
+            user,
+            account,
+            image_url,
+            target_machine_id=body.target_machine_id,
+        )
 
     if not keyword and not image_bytes:
         raise AppError(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
-            message="Cần cung cấp keyword hoặc image_b64 để tìm kiếm sản phẩm Shopee.",
+            message="Cần cung cấp keyword, image_url hoặc image_b64 để tìm kiếm sản phẩm Shopee.",
         )
 
     result = await matcher.search_and_rank(
         session,
         user,
         account,
-        mode=body.mode,
+        mode=eff_mode,
         keyword=keyword,
         image_url=image_url,
         image_bytes=image_bytes,
         image_index=body.image_index,
         crop_box=crop_dict,
-        limit=body.limit,
+        limit=eff_limit,
         tiktok_product=tp,
         target_machine_id=body.target_machine_id,
     )
@@ -392,7 +421,7 @@ async def search_matching_products(
     ]
     return MatchingSearchResponse(
         product_id=str(tp.product_id) if tp is not None else body.product_id,
-        mode=body.mode,
+        mode=eff_mode,
         cached=result.cached,
         requests_made=result.requests_made,
         cropped_width=result.cropped_size[0] if result.cropped_size else None,
@@ -423,11 +452,11 @@ async def bulk_auto_match(
         ).scalar_one_or_none()
         threshold_pct = body.high_confidence_pct
         if threshold_pct is None:
-            raw_val = setting_row.value_json if setting_row is not None else 75
+            raw_val = setting_row.value_json if setting_row is not None else 85
             try:
                 threshold_pct = max(1, min(100, int(raw_val)))
             except (TypeError, ValueError):
-                threshold_pct = 75
+                threshold_pct = 85
         threshold = threshold_pct / 100.0
 
         stmt = select(TiktokProduct).where(TiktokProduct.user_id == user.id)

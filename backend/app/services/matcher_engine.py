@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import re
+import secrets
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from app.core.database import with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.core.redis_client import get_redis_cache
 from app.core.security import decrypt_secret
+from app.core.ssrf import SSRFBlockedError, async_validate_public_url
 from app.models.auth import User
 from app.models.matching import ProductMatch, ShopeeProduct
 from app.models.shopee import ShopeeAccount
@@ -185,11 +187,27 @@ def build_bbox_multipart(jpeg_bytes: bytes) -> tuple[bytes, str]:
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+def build_cover_image_multipart(jpeg_bytes: bytes) -> tuple[bytes, str]:
+    """Build multipart/form-data payload for `video_upload/07_upload_cover_image` (`POST /api/v2/biz/file/image`)."""
+    boundary = f"----OkHttpFormBoundary{secrets.token_hex(8)}"
+    parts = [
+        f"--{boundary}\r\n".encode("ascii"),
+        b'Content-Disposition: form-data; name="file"; filename="cover.jpg"\r\n',
+        b"Content-Type: image/jpeg\r\n\r\n",
+        jpeg_bytes,
+        f"\r\n--{boundary}--\r\n".encode("ascii"),
+    ]
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 def build_image_search_multipart(fields: dict[str, str]) -> tuple[bytes, str]:
-    """Build text-only multipart/form-data payload for `product_search/02_image_search`."""
+    """Build text-only multipart/form-data payload for `product_search/02_image_search` (omits empty optional fields)."""
+    optional_keys = frozenset({"cat_id", "sort_type", "is_mall", "is_cod"})
     boundary = f"----ShopeeRNFormBoundary{uuid.uuid4().hex[:16]}"
     chunks: list[bytes] = []
     for k, v in fields.items():
+        if k in optional_keys and not str(v).strip():
+            continue
         chunks.append(f"--{boundary}\r\n".encode("ascii"))
         chunks.append(f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode())
         chunks.append(f"{v}\r\n".encode())
@@ -293,6 +311,104 @@ class MatcherEngine:
         )
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
         return get_settings().prefixed_key(f"match_search:{user_id}:{digest}")
+
+    async def fetch_image_from_url(
+        self,
+        user: User,
+        account: ShopeeAccount,
+        image_url: str,
+        *,
+        target_machine_id: str | None = None,
+    ) -> bytes:
+        """Download public product image URL via EgressClient after SSRF validation (0 Shopee/TikTok quota)."""
+        clean_url = image_url.strip()
+        if not clean_url:
+            raise AppError(status_code=422, code=ErrorCode.VALIDATION_ERROR, message="URL ảnh không được để trống.")
+        try:
+            await async_validate_public_url(clean_url, require_https=False)
+        except SSRFBlockedError as exc:
+            raise AppError(
+                status_code=400,
+                code=ErrorCode.BAD_REQUEST,
+                message=f"URL ảnh bị chặn bởi chính sách chống SSRF: {exc}",
+            ) from exc
+
+        _, proxy_url, egress_mode, _ = _account_request_context(account)
+        resp = await self._gateway._egress.request(
+            user_id=user.id,
+            egress_mode=egress_mode,
+            method="GET",
+            url=clean_url,
+            headers=[
+                ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0"),
+                ("Accept", "image/*,*/*;q=0.8"),
+            ],
+            body_bytes=None,
+            tls_profile="standard",
+            proxy_url=proxy_url or None,
+            target_machine_id=target_machine_id,
+            follow_redirects=False,
+            timeout_sec=20.0,
+        )
+        if resp.status_code < 200 or resp.status_code >= 300 or not resp.body_bytes:
+            raise AppError(
+                status_code=502,
+                code=ErrorCode.BAD_REQUEST,
+                message=f"Không thể tải ảnh sản phẩm từ URL (HTTP {resp.status_code}).",
+                details={"image_url": clean_url, "status_code": resp.status_code},
+            )
+        return resp.body_bytes
+
+    async def upload_search_image(
+        self,
+        session: AsyncSession,
+        user: User,
+        account: ShopeeAccount,
+        jpeg_bytes: bytes,
+        *,
+        target_machine_id: str | None = None,
+    ) -> str:
+        """video_upload/07 (`POST /api/v2/biz/file/image`) — Group 2 UNSIGNED_MOBILE returning CDN `file_id`."""
+        cookie_str, proxy_url, egress_mode, dev = _account_request_context(account)
+        mp_body, mp_ct = build_cover_image_multipart(jpeg_bytes)
+        resp = await self._gateway.request(
+            session,
+            user,
+            method="POST",
+            url="https://sv.shopee.vn/api/v2/biz/file/image",
+            action="shopee.search.upload_image",
+            cookie_str=cookie_str,
+            egress_mode=egress_mode,
+            proxy_url=proxy_url or None,
+            account_id=account.id,
+            device_profile_name=account.device_profile_name,
+            device_info=dev,
+            header_group=HeaderGroup.UNSIGNED_MOBILE,
+            body_bytes=mp_body,
+            content_type=mp_ct,
+            target_machine_id=target_machine_id,
+        )
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = {}
+        file_id = ""
+        if isinstance(payload, dict):
+            data_field = payload.get("data")
+            if isinstance(data_field, list) and data_field and isinstance(data_field[0], dict):
+                file_id = str(data_field[0].get("file_id") or "").strip()
+            elif isinstance(data_field, dict):
+                file_id = str(data_field.get("file_id") or "").strip()
+        if file_id.endswith("_tn"):
+            file_id = file_id[:-3]
+        if not file_id:
+            raise AppError(
+                status_code=502,
+                code=ErrorCode.BAD_REQUEST,
+                message="Upload ảnh lên Shopee CDN không trả về file_id hợp lệ.",
+                details={"status_code": resp.status_code},
+            )
+        return file_id
 
     async def detect_image_bounding_box(
         self,
@@ -413,7 +529,7 @@ class MatcherEngine:
                     is_mall=bool(item_obj.get("shopee_verified") or item_obj.get("is_official_shop") or item_obj.get("is_mall")),
                     price_vnd=_normalize_price_vnd(item_obj.get("price")),
                     sold_count=_safe_int(item_obj.get("historical_sold") or item_obj.get("sold"), 0),
-                    rating_star=round(_safe_float(rating_val, 0.0), 2),
+                    rating_star=min(9.99, max(0.0, round(_safe_float(rating_val, 0.0), 2))),
                     comm_rate=_normalize_comm_rate(item_obj.get("comm_rate")),
                     offer_link=f"https://shopee.vn/product/{shop_id}/{item_id}",
                     image_url=img_ref,
@@ -436,19 +552,21 @@ class MatcherEngine:
         offset: int = 0,
         target_machine_id: str | None = None,
     ) -> list[MatchCandidate]:
-        """product_search/03 (`POST /api/v4/unisearch/search`) — Group 4 SEARCH_H2 + Qiling."""
+        """product_search/03 (`POST /api/v4/unisearch/search`) — Group 4 SEARCH_H2 + Qiling (`{"body": {...}}`)."""
         cookie_str, proxy_url, egress_mode, dev = _account_request_context(account)
         body_json: dict[str, Any] = {
-            "cmd": "video_affiliate",
-            "keyword": keyword.strip(),
-            "limit": limit,
-            "offset": offset,
-            "sort_list": [],
-            "extra_param": [{"key": "need_one_clip_preview_video", "val": "false"}],
-            "common_field": {
-                "search_request_id": str(uuid.uuid4()),
-                "search_session_id": str(uuid.uuid4()),
-            },
+            "body": {
+                "cmd": "video_affiliate",
+                "limit": int(limit),
+                "offset": int(offset),
+                "keyword": keyword.strip(),
+                "sort_list": [],
+                "extra_param": [{"key": "need_one_clip_preview_video", "val": "false"}],
+                "common_field": {
+                    "search_request_id": str(uuid.uuid4()),
+                    "search_session_id": str(uuid.uuid4()),
+                },
+            }
         }
         resp = await self._gateway.request(
             session,
@@ -471,17 +589,16 @@ class MatcherEngine:
             payload = resp.json()
         except Exception:
             payload = {}
-        results = (
-            payload.get("data", {}).get("search_result", [])
-            if isinstance(payload, dict) and isinstance(payload.get("data"), dict)
-            else []
-        )
+        data_dict = _as_dict(payload.get("data")) if isinstance(payload, dict) else {}
+        results = data_dict.get("search_result") or (payload.get("search_result") if isinstance(payload, dict) else None) or []
+        if not isinstance(results, list):
+            results = []
         candidates: list[MatchCandidate] = []
         for idx, row in enumerate(results):
             if not isinstance(row, dict):
                 continue
             info = _as_dict(row.get("item_info")) or row
-            aff = _as_dict(row.get("affiliate"))
+            aff = _as_dict(row.get("affiliate")) or _as_dict(info.get("affiliate"))
             item_id = _str_id(info.get("item_id") or info.get("itemid"))
             shop_id = _str_id(info.get("shop_id") or info.get("shopid"))
             if not item_id or not shop_id:
@@ -491,6 +608,8 @@ class MatcherEngine:
             img_ref = str(info.get("image") or info.get("image_url") or "").strip()
             if img_ref and not img_ref.startswith("http"):
                 img_ref = f"https://down-vn.img.susercontent.com/file/{img_ref}"
+            raw_price = info.get("price") or info.get("price_min") or 0
+            rating_clamped = min(9.99, max(0.0, round(_safe_float(info.get("rating_star"), 0.0), 2)))
             candidates.append(
                 MatchCandidate(
                     item_id=item_id,
@@ -499,9 +618,9 @@ class MatcherEngine:
                     title=title,
                     shop_name=str(info.get("shop_name") or "").strip(),
                     is_mall=bool(info.get("is_mall") or info.get("is_official_shop")),
-                    price_vnd=_normalize_price_vnd(info.get("price")),
+                    price_vnd=_normalize_price_vnd(raw_price),
                     sold_count=_safe_int(info.get("sold") or info.get("historical_sold"), 0),
-                    rating_star=round(_safe_float(info.get("rating_star"), 0.0), 2),
+                    rating_star=rating_clamped,
                     comm_rate=_normalize_comm_rate(aff.get("comm_rate")),
                     offer_link=str(aff.get("offer_link") or f"https://shopee.vn/product/{shop_id}/{item_id}"),
                     image_url=img_ref,
@@ -678,6 +797,14 @@ class MatcherEngine:
 
         if mode in ("hybrid", "image") and image_bytes:
             cropped_jpeg, cropped_size = crop_image_bytes(image_bytes, crop_box)
+            cdn_file_id = await self.upload_search_image(
+                session,
+                user,
+                account,
+                cropped_jpeg,
+                target_machine_id=target_machine_id,
+            )
+            requests_made += 1
             boxes = await self.detect_image_bounding_box(
                 session,
                 user,
@@ -695,12 +822,11 @@ class MatcherEngine:
             else:
                 bbox_str = f"0,0,{cropped_size[0]},{cropped_size[1]}"
 
-            img_md5 = hashlib.md5(cropped_jpeg).hexdigest()
             img_cands = await self.search_by_image(
                 session,
                 user,
                 account,
-                image_md5=img_md5,
+                image_md5=cdn_file_id,
                 bounding_box=bbox_str,
                 limit=limit,
                 target_machine_id=target_machine_id,
