@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiRequest } from '@/api/client'
+import { AUTH_ME_QUERY_KEY, type MeResponse } from '@/api/queries/auth'
 import type { components } from '@/api/schema'
 
 export type DashboardResponse = components['schemas']['DashboardResponse']
@@ -48,9 +49,20 @@ export const SYSTEM_QUERY_KEYS = {
 }
 
 export function useDashboard(enabled = true) {
+  const qc = useQueryClient()
   return useQuery<DashboardResponse>({
     queryKey: SYSTEM_QUERY_KEYS.dashboard,
-    queryFn: () => apiRequest<DashboardResponse>('/dashboard'),
+    queryFn: async () => {
+      const res = await apiRequest<DashboardResponse>('/dashboard')
+      if (res?.daily_quota) {
+        qc.setQueryData<MeResponse>(AUTH_ME_QUERY_KEY, (prev) =>
+          prev
+            ? { ...prev, quota: res.daily_quota as MeResponse['quota'] }
+            : ({ user: undefined, quota: res.daily_quota } as unknown as MeResponse)
+        )
+      }
+      return res
+    },
     enabled,
   })
 }

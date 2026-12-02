@@ -95,6 +95,15 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
           return
         }
       }
+      if (eventType === 'publish.progress') {
+        const rawStatus = typeof payload?.status === 'string' ? payload.status.toUpperCase() : ''
+        if (
+          INTERMEDIATE_PROGRESS_STATUSES.has(rawStatus) ||
+          (typeof payload?.progress === 'number' && payload.progress < 95)
+        ) {
+          return
+        }
+      }
       const queryKeys = EVENT_TO_QUERY_KEYS[eventType]
       if (!queryKeys || queryKeys.length === 0) return
       for (const qk of queryKeys) {

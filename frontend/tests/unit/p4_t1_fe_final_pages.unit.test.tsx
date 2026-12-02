@@ -551,4 +551,217 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
       expect(screen.getByText(/SSRF Guard/i)).toBeInTheDocument()
     })
   })
+
+  it('R1 remediation: syncs ?q= deep-link, persists dirty no_cart_policy, preserves transitions, and emits 1 overview GET on sheet import', async () => {
+    window.history.replaceState(null, '', '/publishing?q=DeepLinkTarget')
+    let overviewCalls = 0
+    let accountPatchBody: Record<string, unknown> | null = null
+
+    const baseJob = {
+      id: 'job-r1',
+      idempotency_key: 'ik-r1',
+      account_id: 'acc-1',
+      account_name: 'Shop Gia Dụng',
+      campaign_id: null,
+      video_id: '7399000111222333444',
+      local_asset_id: 'asset-r1',
+      caption: 'DeepLinkTarget video caption',
+      products: [],
+      status: 'SCHEDULED',
+      checkpoint: 'QUEUED',
+      attempt_count: 0,
+      next_retry_at: null,
+      target_date: '2026-12-02',
+      scheduled_at: '2026-12-02T10:00:00+07:00',
+      executed_at: null,
+      published_post_id: '',
+      published_post_url: '',
+      response_code: null,
+      error_code: '',
+      error_message: '',
+      created_at: '2026-12-02T01:00:00Z',
+      updated_at: '2026-12-02T01:00:00Z',
+      transitions: [],
+    }
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method || 'GET').toUpperCase()
+      if (url.startsWith('/api/v3/publishing/overview')) {
+        overviewCalls += 1
+        return jsonResp({
+          jobs: [baseJob],
+          campaigns: [],
+          accounts: [
+            {
+              id: 'acc-1',
+              name: 'Shop Gia Dụng',
+              spc_u: '123456',
+              username: 'giadung',
+              nickname: 'Gia Dụng',
+              cookie_status: 'LIVE',
+              enabled: true,
+              can_post_video: true,
+              can_attach_cart: true,
+              no_cart_policy: 'block',
+              daily_quota: 10,
+              published_today: 0,
+              scheduled_pending: 1,
+            },
+          ],
+          channels: [],
+          ready_videos: [
+            {
+              id: 'rv-1',
+              video_id: '7399000111222333444',
+              channel_handle: 'reviewhay',
+              description: 'Review máy sấy',
+              cover_url: '',
+              duration_sec: 15,
+              local_status: 'MIXED',
+              asset_id: 'asset-r1',
+              latest_render_asset_id: 'render-r1',
+              mix_status: 'MIXED',
+              matched_products: [
+                {
+                  item_id: '998877665544',
+                  shop_id: '112233',
+                  title: 'Quạt mini cầm tay',
+                  custom_name: '',
+                  image_url: '',
+                  price_vnd: 99000,
+                  comm_rate: 5,
+                  shop_name: 'Shop Mini',
+                  offer_link: '',
+                  source_tab: 2,
+                  mcn_campaign_token: '',
+                },
+              ],
+            },
+          ],
+          daily_quota_by_account: [],
+        })
+      }
+      if (url === '/api/v3/accounts/acc-1' && method === 'PATCH') {
+        accountPatchBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>
+        return jsonResp({ id: 'acc-1', no_cart_policy: 'post_without_cart' })
+      }
+      if (url === '/api/v3/publishing/jobs' && method === 'POST') {
+        return jsonResp({ ...baseJob, id: 'job-created' }, 201)
+      }
+      if (url === '/api/v3/publishing/jobs/job-r1/execute?dry_run=true' && method === 'POST') {
+        return jsonResp({
+          ok: true,
+          dry_run: true,
+          job: {
+            ...baseJob,
+            status: 'DRYRUN_OK',
+            transitions: [
+              {
+                id: 1,
+                from_status: 'SCHEDULED',
+                to_status: 'DRYRUN_OK',
+                checkpoint: 'PRECHECKED',
+                note: 'Dry run passed',
+                created_at: '2026-12-02T03:00:00Z',
+              },
+            ],
+          },
+          steps_completed: ['PRECHECK_OK'],
+        })
+      }
+      if (url === '/api/v3/publishing/sheets/preview' && method === 'POST') {
+        return jsonResp({
+          ok: true,
+          source_type: 'google_sheets',
+          total_rows: 1,
+          valid_rows: 1,
+          warning_rows: 0,
+          error_rows: 0,
+          rows: [
+            {
+              row_number: 2,
+              account_name: 'Shop Gia Dụng',
+              account_id: 'acc-1',
+              video_source: '7399000111222333444',
+              video_id: '7399000111222333444',
+              shop_id: '112233',
+              item_id: '998877665544',
+              caption: 'Sheet row',
+              preset_mix: 'KHONG_MIX',
+              scheduled_raw: '',
+              scheduled_at: null,
+              target_date: '2026-12-02',
+              idempotency_note: '',
+              validation_status: 'VALID',
+              errors: [],
+              warnings: [],
+            },
+          ],
+          issues: [],
+        })
+      }
+      if (url === '/api/v3/publishing/sheets/import' && method === 'POST') {
+        return jsonResp({
+          ok: true,
+          source_type: 'google_sheets',
+          total_rows: 1,
+          created_count: 1,
+          skipped_count: 0,
+          quota_blocked_count: 0,
+          error_count: 0,
+          jobs: [baseJob],
+          results: [{ row_number: 2, ok: true, job_id: 'job-r1', target_date: '2026-12-02' }],
+        })
+      }
+      return jsonResp({ ok: true })
+    }) as typeof fetch
+
+    renderPage(<PublishingPage />)
+
+    // Deep-link ?q= populates search bar
+    const searchInput = await screen.findByPlaceholderText(/Tìm tài khoản, caption/i)
+    expect((searchInput as HTMLInputElement).value).toBe('DeepLinkTarget')
+    await screen.findByText('DeepLinkTarget video caption')
+
+    // Execute dry-run -> open detail sheet -> cached transition stays visible even after overview refetch
+    fireEvent.click(screen.getByRole('button', { name: /Chạy thử \(Dry-run\)/i }))
+    await waitFor(() => {
+      expect(screen.getByText(/DRYRUN_OK/i)).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Xem chi tiết bài đăng' }))
+    await waitFor(() => {
+      expect(screen.getByText(/Lịch sử chuyển trạng thái \(1\)/i)).toBeInTheDocument()
+      expect(screen.getByText('Dry run passed')).toBeInTheDocument()
+    })
+    fireEvent.keyDown(window, { key: 'Escape' })
+
+    // Create Job Modal shows matched cart item preview & persists dirty no_cart_policy
+    fireEvent.click(screen.getByRole('button', { name: /Tạo bài đăng/i }))
+    const createDialog = await screen.findByRole('dialog')
+    expect(within(createDialog).getByText('Quạt mini cầm tay')).toBeInTheDocument()
+    expect(within(createDialog).getByText('998877665544')).toBeInTheDocument()
+    fireEvent.change(within(createDialog).getByLabelText('Chính sách không có giỏ hàng'), {
+      target: { value: 'post_without_cart' },
+    })
+    fireEvent.click(within(createDialog).getByRole('button', { name: /Lưu bài đăng/i }))
+    await waitFor(() => {
+      expect(accountPatchBody).toEqual({ no_cart_policy: 'post_without_cart' })
+    })
+
+    // Sheet import emits only 1 overview refetch (no duplicate GET)
+    fireEvent.click(screen.getByRole('tab', { name: /Nhập Excel\/Sheets/i }))
+    const urlInput = await screen.findByPlaceholderText(/docs\.google\.com\/spreadsheets/i)
+    fireEvent.change(urlInput, {
+      target: { value: 'https://docs.google.com/spreadsheets/d/xyz/edit' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Xem trước/i }))
+    const importBtn = await screen.findByRole('button', { name: /Nhập lịch đăng \(1\)/i })
+    const callsBeforeImport = overviewCalls
+    fireEvent.click(importBtn)
+    await waitFor(() => {
+      expect(screen.getByText(/Kết quả nhập:/i)).toBeInTheDocument()
+    })
+    expect(overviewCalls - callsBeforeImport).toBe(1)
+  })
 })

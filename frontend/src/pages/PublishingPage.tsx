@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   CalendarClock,
@@ -16,7 +17,8 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react'
-import { ApiError } from '@/api/client'
+import { ApiError, apiRequest } from '@/api/client'
+import { ACCOUNTS_QUERY_KEYS } from '@/api/queries/accounts'
 import {
   useCreateCampaign,
   useCreatePublishJob,
@@ -32,6 +34,7 @@ import {
   useUpdateCampaign,
   type PublishCampaignResponse,
   type PublishJobResponse,
+  type PublishJobTransitionItem,
 } from '@/api/queries/publishing'
 import {
   DEFAULT_CAPTION_TEMPLATE,
@@ -128,11 +131,19 @@ function formatApiErrorMessage(err: unknown): string {
 
 export default function PublishingPage() {
   const { pushToast } = useAuth()
+  const qc = useQueryClient()
   const initialParams = useMemo(
     () => new URLSearchParams(typeof window !== 'undefined' ? window.location.search : ''),
     []
   )
-  const initialQuery = useMemo(() => readLocationQuery(), [])
+  const initialQuery = useMemo(
+    () =>
+      readLocationQuery(
+        typeof window !== 'undefined' ? window.location.search : '',
+        typeof window !== 'undefined' ? window.location.hash : ''
+      ),
+    []
+  )
 
   const [tab, setTab] = useState<PubTab>(() => {
     const t = initialParams.get('tab')
@@ -178,10 +189,19 @@ export default function PublishingPage() {
 
   // Detail SideSheet
   const [detailJobId, setDetailJobId] = useState<string | null>(null)
+  const [transitionsByJobId, setTransitionsByJobId] = useState<
+    Record<string, PublishJobTransitionItem[]>
+  >({})
   const [dryRunReport, setDryRunReport] = useState<{
     jobId: string
     steps: string[]
   } | null>(null)
+
+  const recordJobTransitions = (job: PublishJobResponse | null | undefined) => {
+    if (job && Array.isArray(job.transitions) && job.transitions.length > 0) {
+      setTransitionsByJobId((prev) => ({ ...prev, [job.id]: job.transitions! }))
+    }
+  }
 
   // Create Job Modal
   const [jobModalOpen, setJobModalOpen] = useState(false)
@@ -193,6 +213,7 @@ export default function PublishingPage() {
   const [jobScheduledAt, setJobScheduledAt] = useState('')
   const [jobAttachCart, setJobAttachCart] = useState(true)
   const [jobNoCartPolicy, setJobNoCartPolicy] = useState<'block' | 'post_without_cart'>('block')
+  const [jobNoCartDirty, setJobNoCartDirty] = useState(false)
   const [jobFormError, setJobFormError] = useState('')
 
   // Reschedule Modal
@@ -221,6 +242,7 @@ export default function PublishingPage() {
   const [campCaption, setCampCaption] = useState(DEFAULT_CAPTION_TEMPLATE)
   const [campAutoAttach, setCampAutoAttach] = useState(true)
   const [campNoCartPolicy, setCampNoCartPolicy] = useState<'block' | 'post_without_cart'>('block')
+  const [campNoCartDirty, setCampNoCartDirty] = useState(false)
   const [campEnabled, setCampEnabled] = useState(true)
   const [campError, setCampError] = useState('')
   const [scheduleFeedback, setScheduleFeedback] = useState<string | null>(null)
@@ -232,10 +254,16 @@ export default function PublishingPage() {
     label: string
   } | null>(null)
 
-  const detailJob = useMemo(
-    () => (detailJobId ? jobs.find((j) => j.id === detailJobId) ?? null : null),
-    [jobs, detailJobId]
-  )
+  const detailJob = useMemo(() => {
+    if (!detailJobId) return null
+    const found = jobs.find((j) => j.id === detailJobId) ?? null
+    if (!found) return null
+    const cached = transitionsByJobId[found.id]
+    if ((!found.transitions || found.transitions.length === 0) && cached && cached.length > 0) {
+      return { ...found, transitions: cached }
+    }
+    return found
+  }, [jobs, detailJobId, transitionsByJobId])
   const detailAccount = useMemo(
     () => (detailJob ? accounts.find((a) => a.id === detailJob.account_id) ?? null : null),
     [accounts, detailJob]
@@ -256,6 +284,18 @@ export default function PublishingPage() {
       maxLength: SHOPEE_CAPTION_MAX_LEN,
     })
   }, [jobCaption, selectedReadyVideo])
+
+  const campCaptionPreview = useMemo(
+    () =>
+      formatShopeeCaption({
+        template: campCaption,
+        productTitle: 'Sản phẩm Shopee nổi bật',
+        videoCaption: 'Video review sản phẩm',
+        defaultHashtags: DEFAULT_HASHTAGS,
+        maxLength: SHOPEE_CAPTION_MAX_LEN,
+      }),
+    [campCaption]
+  )
 
   const counts = useMemo(
     () => ({
@@ -299,6 +339,11 @@ export default function PublishingPage() {
   }, [jobs])
 
   // Handlers
+  const resolveAccountPolicy = (accId: string): 'block' | 'post_without_cart' => {
+    const found = accounts.find((a) => a.id === accId)
+    return found?.no_cart_policy === 'post_without_cart' ? 'post_without_cart' : 'block'
+  }
+
   const openCreateJobModal = () => {
     const defaultAcc = accounts[0]
     setJobAccountId(defaultAcc?.id || '')
@@ -312,6 +357,7 @@ export default function PublishingPage() {
     setJobNoCartPolicy(
       defaultAcc?.no_cart_policy === 'post_without_cart' ? 'post_without_cart' : 'block'
     )
+    setJobNoCartDirty(false)
     setJobFormError('')
     setJobModalOpen(true)
   }
@@ -353,6 +399,14 @@ export default function PublishingPage() {
     }
 
     try {
+      const selectedAcc = accounts.find((a) => a.id === jobAccountId)
+      if (jobNoCartDirty && selectedAcc && selectedAcc.no_cart_policy !== jobNoCartPolicy) {
+        await apiRequest(`/accounts/${encodeURIComponent(jobAccountId)}`, {
+          method: 'PATCH',
+          body: { no_cart_policy: jobNoCartPolicy },
+        })
+        void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+      }
       const created = await createJobMut.mutateAsync({
         account_id: jobAccountId,
         video_id: jobVideoId || null,
@@ -365,6 +419,7 @@ export default function PublishingPage() {
         products,
         scheduled_at: scheduledIso,
       })
+      recordJobTransitions(created)
       pushToast('success', `Đã tạo bài đăng #${created.video_id || created.id.slice(0, 8)}`)
       setJobModalOpen(false)
     } catch (err) {
@@ -377,6 +432,7 @@ export default function PublishingPage() {
   const handleExecuteJob = async (job: PublishJobResponse, dryRun: boolean) => {
     try {
       const res = await executeJobMut.mutateAsync({ jobId: job.id, dryRun })
+      recordJobTransitions(res.job)
       if (dryRun) {
         const steps = res.steps_completed ?? []
         setDryRunReport({ jobId: job.id, steps })
@@ -417,10 +473,11 @@ export default function PublishingPage() {
       return
     }
     try {
-      await rescheduleMut.mutateAsync({
+      const updated = await rescheduleMut.mutateAsync({
         jobId: rescheduleTarget.id,
         body: { scheduled_at: dt.toISOString() },
       })
+      recordJobTransitions(updated)
       pushToast('success', 'Đã đổi lịch đăng bài thành công.')
       setRescheduleTarget(null)
     } catch (err) {
@@ -448,7 +505,7 @@ export default function PublishingPage() {
       return
     }
     try {
-      await outcomeReviewMut.mutateAsync({
+      const updated = await outcomeReviewMut.mutateAsync({
         jobId: outcomeTarget.id,
         body: {
           decision: outcomeDecision,
@@ -458,6 +515,7 @@ export default function PublishingPage() {
           note: outcomeNote.trim(),
         },
       })
+      recordJobTransitions(updated)
       pushToast(
         'success',
         outcomeDecision === 'PUBLISHED'
@@ -474,6 +532,7 @@ export default function PublishingPage() {
 
   const openCampaignModal = (camp?: PublishCampaignResponse) => {
     setCampError('')
+    setCampNoCartDirty(false)
     if (camp) {
       setEditingCamp(camp)
       setCampName(camp.name)
@@ -485,11 +544,13 @@ export default function PublishingPage() {
       setCampJitter(String(camp.jitter_minutes ?? 15))
       setCampCaption(camp.caption_template || DEFAULT_CAPTION_TEMPLATE)
       setCampAutoAttach(Boolean(camp.auto_attach_product))
+      setCampNoCartPolicy(resolveAccountPolicy(camp.account_id))
       setCampEnabled(Boolean(camp.enabled))
     } else {
+      const defaultAccId = accounts[0]?.id || ''
       setEditingCamp(null)
       setCampName('')
-      setCampAccountId(accounts[0]?.id || '')
+      setCampAccountId(defaultAccId)
       setCampChannels([])
       setCampDailyQuota('5')
       setCampStart('08:00')
@@ -497,7 +558,7 @@ export default function PublishingPage() {
       setCampJitter('15')
       setCampCaption(DEFAULT_CAPTION_TEMPLATE)
       setCampAutoAttach(true)
-      setCampNoCartPolicy('block')
+      setCampNoCartPolicy(resolveAccountPolicy(defaultAccId))
       setCampEnabled(true)
     }
     setCampModalOpen(true)
@@ -523,6 +584,14 @@ export default function PublishingPage() {
       enabled: campEnabled,
     }
     try {
+      const selectedAcc = accounts.find((a) => a.id === campAccountId)
+      if (campNoCartDirty && selectedAcc && selectedAcc.no_cart_policy !== campNoCartPolicy) {
+        await apiRequest(`/accounts/${encodeURIComponent(campAccountId)}`, {
+          method: 'PATCH',
+          body: { no_cart_policy: campNoCartPolicy },
+        })
+        void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+      }
       if (editingCamp) {
         await updateCampMut.mutateAsync({ campaignId: editingCamp.id, body: payload })
         pushToast('success', `Đã cập nhật chiến dịch "${payload.name}".`)
@@ -1145,13 +1214,7 @@ export default function PublishingPage() {
       )}
 
       {/* TAB 4: EXCEL / GOOGLE SHEETS */}
-      {tab === 'sheets' && (
-        <SheetImportTab
-          onImported={() => {
-            void overviewQuery.refetch()
-          }}
-        />
-      )}
+      {tab === 'sheets' && <SheetImportTab />}
 
       {/* DETAIL SIDESHEET */}
       <PublishJobDetailSheet
@@ -1210,7 +1273,12 @@ export default function PublishingPage() {
               <Select
                 aria-label="Chọn tài khoản Shopee"
                 value={jobAccountId}
-                onChange={(e) => setJobAccountId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value
+                  setJobAccountId(nextId)
+                  setJobNoCartPolicy(resolveAccountPolicy(nextId))
+                  setJobNoCartDirty(false)
+                }}
               >
                 <option value="">-- Chọn tài khoản --</option>
                 {accounts.map((acc) => (
@@ -1253,9 +1321,10 @@ export default function PublishingPage() {
               <Select
                 aria-label="Chính sách không có giỏ hàng"
                 value={jobNoCartPolicy}
-                onChange={(e) =>
+                onChange={(e) => {
                   setJobNoCartPolicy(e.target.value as 'block' | 'post_without_cart')
-                }
+                  setJobNoCartDirty(true)
+                }}
               >
                 <option value="block">Chặn đăng (block)</option>
                 <option value="post_without_cart">
@@ -1300,22 +1369,42 @@ export default function PublishingPage() {
             />
           </FormField>
 
-          <div className="flex items-center justify-between rounded-xl border border-line bg-surface-subtle/50 px-4 py-3">
-            <div>
-              <div className="text-[13px] font-medium text-ink">
-                Tự động gắn giỏ hàng sản phẩm Shopee đã khớp
+          <div className="flex flex-col gap-2.5 rounded-xl border border-line bg-surface-subtle/50 px-4 py-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[13px] font-medium text-ink">
+                  Tự động gắn giỏ hàng sản phẩm Shopee đã khớp
+                </div>
+                <div className="text-[12px] text-ink-muted">
+                  {selectedReadyVideo?.matched_products?.length
+                    ? `Đã tìm thấy ${selectedReadyVideo.matched_products.length} sản phẩm đã xác nhận cho video này.`
+                    : 'Video chưa có sản phẩm khớp hoặc đang dùng tệp cục bộ.'}
+                </div>
               </div>
-              <div className="text-[12px] text-ink-muted">
-                {selectedReadyVideo?.matched_products?.length
-                  ? `Đã tìm thấy ${selectedReadyVideo.matched_products.length} sản phẩm đã xác nhận cho video này.`
-                  : 'Video chưa có sản phẩm khớp hoặc đang dùng tệp cục bộ.'}
-              </div>
+              <Switch
+                checked={jobAttachCart}
+                onChange={setJobAttachCart}
+                label="Gắn sản phẩm giỏ hàng"
+              />
             </div>
-            <Switch
-              checked={jobAttachCart}
-              onChange={setJobAttachCart}
-              label="Gắn sản phẩm giỏ hàng"
-            />
+
+            {jobAttachCart && (selectedReadyVideo?.matched_products?.length ?? 0) > 0 && (
+              <ul className="divide-y divide-line-subtle rounded-lg border border-line bg-surface px-3 py-1">
+                {(selectedReadyVideo?.matched_products ?? []).slice(0, 5).map((p) => (
+                  <li
+                    key={`${p.shop_id}:${p.item_id}`}
+                    className="flex items-center justify-between gap-2 py-1.5 text-[12px]"
+                  >
+                    <span className="truncate font-medium text-ink">
+                      {p.custom_name || p.title || `SP #${p.item_id}`}
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] text-ink-muted">
+                      {p.item_id}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </form>
       </Dialog>
@@ -1484,7 +1573,12 @@ export default function PublishingPage() {
               <Select
                 aria-label="Tài khoản chiến dịch"
                 value={campAccountId}
-                onChange={(e) => setCampAccountId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value
+                  setCampAccountId(nextId)
+                  setCampNoCartPolicy(resolveAccountPolicy(nextId))
+                  setCampNoCartDirty(false)
+                }}
               >
                 <option value="">-- Chọn tài khoản --</option>
                 {accounts.map((acc) => (
@@ -1564,7 +1658,10 @@ export default function PublishingPage() {
             </FormField>
           )}
 
-          <FormField label="Mẫu Caption chiến dịch">
+          <FormField
+            label="Mẫu Caption chiến dịch"
+            hint={`Xem trước sau khi rút gọn chuẩn Shopee (${campCaptionPreview.length}/${SHOPEE_CAPTION_MAX_LEN} ký tự): ${campCaptionPreview.text}`}
+          >
             <Textarea
               value={campCaption}
               onChange={(e) => setCampCaption(e.target.value)}
@@ -1577,9 +1674,10 @@ export default function PublishingPage() {
               <Select
                 aria-label="Chính sách giỏ hàng chiến dịch"
                 value={campNoCartPolicy}
-                onChange={(e) =>
+                onChange={(e) => {
                   setCampNoCartPolicy(e.target.value as 'block' | 'post_without_cart')
-                }
+                  setCampNoCartDirty(true)
+                }}
               >
                 <option value="block">Chặn đăng (block)</option>
                 <option value="post_without_cart">Vẫn đăng video thường (post_without_cart)</option>

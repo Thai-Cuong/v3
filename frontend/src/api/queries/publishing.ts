@@ -6,6 +6,8 @@ import {
   normalizeApiError,
   refreshSession,
 } from '@/api/client'
+import { AUTH_ME_QUERY_KEY } from '@/api/queries/auth'
+import { SYSTEM_QUERY_KEYS } from '@/api/queries/system'
 import type { components } from '@/api/schema'
 
 export type PublishJobStatus = components['schemas']['PublishJobResponse']['status']
@@ -189,7 +191,8 @@ export function useExecutePublishJob() {
       ),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: PUBLISHING_QUERY_KEYS.root })
-      void qc.invalidateQueries({ queryKey: ['dashboard'] })
+      void qc.invalidateQueries({ queryKey: SYSTEM_QUERY_KEYS.dashboard })
+      void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
 }
@@ -204,7 +207,8 @@ export function useOutcomeReviewPublishJob() {
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: PUBLISHING_QUERY_KEYS.root })
-      void qc.invalidateQueries({ queryKey: ['dashboard'] })
+      void qc.invalidateQueries({ queryKey: SYSTEM_QUERY_KEYS.dashboard })
+      void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })
 }

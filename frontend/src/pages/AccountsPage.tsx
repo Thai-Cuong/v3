@@ -80,7 +80,9 @@ export default function AccountsPage() {
 
   const [filter, setFilter] = useState<AccountFilter>('ALL')
   const [egressFilter, setEgressFilter] = useState<'ALL' | 'pc_tunnel' | 'proxy'>('ALL')
-  const [search, setSearch] = useState(() => readLocationQuery().q || '')
+  const [search, setSearch] = useState(
+    () => readLocationQuery(window.location.search, window.location.hash).q || ''
+  )
   const [selectedIds, setSelectedIds] = useState<string[]>([])
 
   // Modals & Detail Drawer
