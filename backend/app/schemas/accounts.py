@@ -362,3 +362,22 @@ class DeleteAccountVideoResponse(BaseModel):
     account_id: str
     post_id: str
     error: str = ""
+
+
+class BulkDeleteAccountVideosRequest(BaseModel):
+    post_ids: list[str] = Field(..., min_length=1, max_length=100)
+    target_machine_id: str | None = None
+
+
+class BulkDeleteAccountVideoFailure(BaseModel):
+    post_id: str
+    error: str = ""
+
+
+class BulkDeleteAccountVideosResponse(BaseModel):
+    account_id: str
+    requested: int
+    deleted_count: int
+    failed_count: int
+    deleted_post_ids: list[str] = Field(default_factory=list)
+    failures: list[BulkDeleteAccountVideoFailure] = Field(default_factory=list)

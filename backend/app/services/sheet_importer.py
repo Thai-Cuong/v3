@@ -83,7 +83,10 @@ _RE_SHOPEE_PROD_PATH = re.compile(r"/product/(\d+)/(\d+)")
 _RE_SHOP_ITEM_PAIR = re.compile(r"^(\d+)[:/.,\s]+(\d+)$")
 _RE_DIGITS_ONLY = re.compile(r"^\d{6,20}$")
 _RE_TIKTOK_VIDEO_URL = re.compile(r"/video/(\d{6,22})")
-_RE_RAW_PLACEHOLDER = re.compile(r"\{\s*(?:product_title|video_caption|hashtags)\s*\}", re.IGNORECASE)
+_RE_RAW_PLACEHOLDER = re.compile(
+    r"\{\s*(?:product_title|product_name|video_caption|video_desc|hashtags)\s*\}",
+    re.IGNORECASE,
+)
 
 _DATETIME_FORMATS: tuple[str, ...] = (
     "%Y-%m-%d %H:%M:%S",

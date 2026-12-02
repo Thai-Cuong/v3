@@ -33,6 +33,7 @@ class MatchedShopeeItem(BaseModel):
     comm_rate: float = 0.0
     offer_link: str = ""
     image_url: str = ""
+    images: list[str] = Field(default_factory=list)
     confidence: float = 0.0
     image_score: float = 0.0
     text_score: float = 0.0
@@ -160,6 +161,7 @@ class SaveMatchShopeeItem(BaseModel):
     comm_rate: float = Field(default=0.0, ge=0.0, le=99.9999)
     offer_link: str = Field(default="", max_length=1024)
     image_url: str = Field(default="", max_length=1024)
+    images: list[str] = Field(default_factory=list, max_length=8)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
@@ -184,3 +186,41 @@ class RefreshProductMediaResponse(BaseModel):
     cover_url: str = ""
     images: list[str] = Field(default_factory=list)
     refreshed_from_video_id: str = ""
+
+
+class DetectedBoundingBox(BaseModel):
+    index: int = 0
+    left: float = Field(ge=0.0, le=1.0)
+    top: float = Field(ge=0.0, le=1.0)
+    width: float = Field(gt=0.0, le=1.0)
+    height: float = Field(gt=0.0, le=1.0)
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    w: int = Field(gt=0)
+    h: int = Field(gt=0)
+    score: float = Field(default=0.0, ge=0.0)
+    label: str = ""
+
+
+class DetectImageBoxesRequest(BaseModel):
+    tiktok_product_id: str | None = Field(default=None, max_length=64)
+    image_index: int = Field(default=0, ge=0, le=50)
+    image_url: str | None = Field(default=None, max_length=1024)
+    video_id: str | None = Field(default=None, max_length=64)
+    account_id: str | None = Field(default=None, max_length=64)
+    target_machine_id: str | None = Field(default=None, max_length=128)
+
+
+class DetectImageBoxesResponse(BaseModel):
+    image_url: str
+    img_w: int
+    img_h: int
+    cached: bool = False
+    boxes: list[DetectedBoundingBox] = Field(default_factory=list)
+
+
+class ShopeeItemImagesResponse(BaseModel):
+    shop_id: str
+    item_id: str
+    images: list[str] = Field(default_factory=list)
+    source: Literal["db", "cache", "pdp"] = "pdp"

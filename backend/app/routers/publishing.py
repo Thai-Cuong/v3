@@ -42,12 +42,16 @@ from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo, TiktokV
 from app.routers.auth import get_current_user
 from app.schemas.publishing import (
     AccountDailyQuotaItem,
+    BatchCreatePublishJobsRequest,
+    BatchCreatePublishJobsResponse,
     CreateCampaignRequest,
     CreatePublishJobRequest,
     DeleteCampaignResponse,
     DeletePublishJobResponse,
     ExecutePublishJobResponse,
     OutcomeReviewRequest,
+    PreviewSlotsRequest,
+    PreviewSlotsResponse,
     PublishCampaignResponse,
     PublishingAccountSummary,
     PublishingChannelSummary,
@@ -72,9 +76,12 @@ from app.schemas.publishing import (
     UpdateCampaignRequest,
 )
 from app.services.caption_builder import (
+    _KNOWN_PLACEHOLDER_RE,
     DEFAULT_CAPTION_TEMPLATE,
     DEFAULT_HASHTAGS,
+    MAX_SHOPEE_CAPTION_LENGTH,
     build_publish_caption,
+    truncate_caption_safe,
 )
 from app.services.egress_client import TunnelHubProtocol
 from app.services.media_gc import prune_superseded_renders_for_completed_job
@@ -242,6 +249,8 @@ def _serialize_campaign(
     account: ShopeeAccount | None = None,
     published_today: int = 0,
     scheduled_count: int = 0,
+    last_scheduled_count: int = 0,
+    last_schedule_notes: list[str] | None = None,
 ) -> PublishCampaignResponse:
     handles = [str(h) for h in (camp.channel_handles_json or []) if str(h).strip()]
     return PublishCampaignResponse(
@@ -261,6 +270,8 @@ def _serialize_campaign(
         enabled=camp.enabled,
         published_today=published_today,
         scheduled_count=scheduled_count,
+        last_scheduled_count=last_scheduled_count,
+        last_schedule_notes=list(last_schedule_notes or []),
         created_at=_iso_req(camp.created_at),
         updated_at=_iso_req(camp.updated_at),
     )
@@ -324,6 +335,136 @@ def _parse_hhmm(hhmm: str, default_hour: int, default_minute: int) -> tuple[int,
     return default_hour, default_minute
 
 
+def _compute_spread_plan(
+    target_day: date,
+    count: int,
+    *,
+    start_hhmm: str,
+    end_hhmm: str,
+    jitter_minutes: int,
+    seed: int | None = None,
+    strict_window: bool = False,
+) -> dict[str, Any]:
+    """Compute non-colliding spread slots across `[start_hhmm, end_hhmm]` on `target_day` (VN TZ).
+
+    Shrinks `effective_jitter` to `min(requested_jitter, int(avg_interval * 0.35))` when `count > 1`
+    so slots remain strictly ordered without collisions, and flags `too_dense` when `avg_interval < 5.0`.
+    """
+    sh, sm = _parse_hhmm(start_hhmm, 8, 0)
+    eh, em = _parse_hhmm(end_hhmm, 22, 0)
+    start_dt = datetime.combine(target_day, time(sh, sm), tzinfo=VN_TZ)
+    end_dt = datetime.combine(target_day, time(eh, em), tzinfo=VN_TZ)
+    if end_dt <= start_dt:
+        if strict_window:
+            raise AppError(
+                status_code=422,
+                code=ErrorCode.VALIDATION_ERROR,
+                message="Giờ kết thúc phải lớn hơn giờ bắt đầu.",
+            )
+        end_dt = start_dt + timedelta(hours=12)
+
+    if target_day == vn_today():
+        now_plus_2 = (datetime.now(VN_TZ) + timedelta(minutes=2)).replace(second=0, microsecond=0)
+        if start_dt < now_plus_2:
+            start_dt = min(end_dt, now_plus_2)
+
+    total_minutes = max(0.0, (end_dt - start_dt).total_seconds() / 60.0)
+    requested_jitter = max(0, min(int(jitter_minutes), 60))
+
+    if count <= 0:
+        return {
+            "slots": [],
+            "avg_interval_minutes": 0.0,
+            "requested_jitter": requested_jitter,
+            "effective_jitter": 0,
+            "jitter_clamped": False,
+            "too_dense": False,
+            "warning_level": "none",
+            "summary_text": "",
+        }
+
+    avg_interval = (total_minutes / count) if count > 1 else total_minutes
+    if count > 1:
+        effective_jitter = min(requested_jitter, max(0, int(avg_interval * 0.35)))
+    else:
+        effective_jitter = min(requested_jitter, max(0, int(total_minutes // 2)))
+
+    jitter_clamped = effective_jitter < requested_jitter
+    too_dense = bool(count > 1 and avg_interval < 5.0)
+    warning_level: Literal["none", "info", "danger"] = (
+        "danger" if too_dense else ("info" if jitter_clamped else "none")
+    )
+
+    rng = random.Random(seed) if seed is not None else random.Random()
+    total_min_int = int(total_minutes)
+    slot_offsets: list[int] = []
+
+    if total_min_int <= 0:
+        slot_offsets = [0 for _ in range(count)]
+    elif count == 1:
+        base_offset = total_min_int // 2
+        delta_j = rng.randint(-effective_jitter, effective_jitter) if effective_jitter > 0 else 0
+        slot_offsets = [max(0, min(total_min_int, base_offset + delta_j))]
+    elif total_min_int >= count:
+        prev = -1
+        for idx in range(count):
+            base_offset = int(round((idx + 0.5) * (total_minutes / count)))
+            delta_j = rng.randint(-effective_jitter, effective_jitter) if effective_jitter > 0 else 0
+            min_allowed = prev + 1
+            max_allowed = total_min_int - (count - 1 - idx)
+            chosen = max(min_allowed, min(max_allowed, base_offset + delta_j))
+            slot_offsets.append(chosen)
+            prev = chosen
+    else:
+        # Very dense window (< 1 min per video): distribute across seconds so timestamps stay non-decreasing
+        step_sec = max(0.0, (end_dt - start_dt).total_seconds() / max(1, count))
+        slots_sec = [start_dt + timedelta(seconds=int(round((idx + 0.5) * step_sec))) for idx in range(count)]
+        slots_sec.sort()
+        summary_text = (
+            f"Cảnh báo: Mật độ đăng quá dày (~{avg_interval:.1f} phút/video, dưới 5 phút/video). "
+            "Hãy giãn khung giờ hoặc giảm số bài."
+        )
+        return {
+            "slots": slots_sec,
+            "avg_interval_minutes": round(avg_interval, 2),
+            "requested_jitter": requested_jitter,
+            "effective_jitter": effective_jitter,
+            "jitter_clamped": jitter_clamped,
+            "too_dense": too_dense,
+            "warning_level": warning_level,
+            "summary_text": summary_text,
+        }
+
+    slots = [start_dt + timedelta(minutes=off) for off in slot_offsets]
+    slots.sort()
+
+    if too_dense:
+        summary_text = (
+            f"Cảnh báo: Mật độ đăng quá dày (~{avg_interval:.1f} phút/video, dưới 5 phút/video). "
+            "Hãy giãn khung giờ hoặc giảm số bài."
+        )
+    elif jitter_clamped:
+        summary_text = (
+            f"Trung bình ~{avg_interval:.1f} phút/video. "
+            f"Lệch giờ tự co từ ±{requested_jitter} xuống ±{effective_jitter} phút để không trùng mốc."
+        )
+    else:
+        summary_text = (
+            f"Phân bố {count} mốc đăng (~{avg_interval:.1f} phút/video, lệch giờ ±{effective_jitter} phút)."
+        )
+
+    return {
+        "slots": slots,
+        "avg_interval_minutes": round(avg_interval, 2),
+        "requested_jitter": requested_jitter,
+        "effective_jitter": effective_jitter,
+        "jitter_clamped": jitter_clamped,
+        "too_dense": too_dense,
+        "warning_level": warning_level,
+        "summary_text": summary_text,
+    }
+
+
 def _generate_spread_times(
     target_day: date,
     count: int,
@@ -331,30 +472,18 @@ def _generate_spread_times(
     start_hhmm: str,
     end_hhmm: str,
     jitter_minutes: int,
+    seed: int | None = None,
 ) -> list[datetime]:
-    """Spread `count` timestamps across `[start_hhmm, end_hhmm]` on `target_day` (VN TZ) with random jitter."""
-    if count <= 0:
-        return []
-    sh, sm = _parse_hhmm(start_hhmm, 8, 0)
-    eh, em = _parse_hhmm(end_hhmm, 22, 0)
-    start_dt = datetime.combine(target_day, time(sh, sm), tzinfo=VN_TZ)
-    end_dt = datetime.combine(target_day, time(eh, em), tzinfo=VN_TZ)
-    if end_dt <= start_dt:
-        end_dt = start_dt + timedelta(hours=12)
-
-    total_minutes = max(1, int((end_dt - start_dt).total_seconds() // 60))
-    jitter = max(0, min(int(jitter_minutes), 60))
-
-    slots: list[datetime] = []
-    for idx in range(count):
-        base_offset = total_minutes // 2 if count == 1 else int(round((idx + 0.5) * (total_minutes / count)))
-        delta_j = random.randint(-jitter, jitter) if jitter > 0 else 0
-        clamped_min = max(0, min(total_minutes, base_offset + delta_j))
-        slot_dt = start_dt + timedelta(minutes=clamped_min)
-        slots.append(slot_dt)
-
-    slots.sort()
-    return slots
+    """Spread `count` timestamps across `[start_hhmm, end_hhmm]` on `target_day` (VN TZ) with safe jitter."""
+    plan = _compute_spread_plan(
+        target_day,
+        count,
+        start_hhmm=start_hhmm,
+        end_hhmm=end_hhmm,
+        jitter_minutes=jitter_minutes,
+        seed=seed,
+    )
+    return cast(list[datetime], plan["slots"])
 
 
 def _resolve_publish_executor(request: Request) -> PublishExecutor:
@@ -683,7 +812,7 @@ async def create_publish_job(
                 raise AppError(
                     status_code=404,
                     code=ErrorCode.NOT_FOUND,
-                    message="Không tìm thấy chiến dịch đăng bài.",
+                    message="Không tìm thấy lịch tự động.",
                 )
 
         resolved_asset_id = payload.local_asset_id.strip()
@@ -775,39 +904,72 @@ async def create_publish_job(
         return _serialize_job(job, account_name=account.name, transitions=[transition])
 
 
-@router.patch("/jobs/{job_id}/reschedule", response_model=PublishJobResponse)
-async def reschedule_publish_job(
-    job_id: str,
-    payload: ReschedulePublishJobRequest,
+@router.post("/preview-slots", response_model=PreviewSlotsResponse)
+async def preview_publish_slots(
+    payload: PreviewSlotsRequest,
+    current_user: User = Depends(get_current_user),
+) -> PreviewSlotsResponse:
+    """Preview spread timestamps with safe effective_jitter shrinking & < 5 min/video density warning."""
+    _ = current_user
+    target_day = payload.target_date or vn_today()
+    plan = _compute_spread_plan(
+        target_day,
+        payload.count,
+        start_hhmm=payload.start_time_hhmm,
+        end_hhmm=payload.end_time_hhmm,
+        jitter_minutes=payload.jitter_minutes,
+        seed=payload.seed,
+        strict_window=True,
+    )
+    slot_dts = cast(list[datetime], plan["slots"])
+    return PreviewSlotsResponse(
+        target_date=target_day.isoformat(),
+        slots=[dt.isoformat() for dt in slot_dts],
+        display_times=[dt.astimezone(VN_TZ).strftime("%H:%M") for dt in slot_dts],
+        avg_interval_minutes=float(plan["avg_interval_minutes"]),
+        requested_jitter=int(plan["requested_jitter"]),
+        effective_jitter=int(plan["effective_jitter"]),
+        jitter_clamped=bool(plan["jitter_clamped"]),
+        too_dense=bool(plan["too_dense"]),
+        warning_level=cast(Literal["none", "info", "danger"], plan["warning_level"]),
+        summary_text=str(plan["summary_text"]),
+    )
+
+
+@router.post("/jobs/batch", response_model=BatchCreatePublishJobsResponse, status_code=201)
+async def batch_create_publish_jobs(
+    payload: BatchCreatePublishJobsRequest,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
-) -> PublishJobResponse:
-    job_uuid = _parse_uuid(job_id, "job_id")
+) -> BatchCreatePublishJobsResponse:
+    """Create multiple scheduled PublishJobs in one request matching exact previewed slots & daily quota `D`."""
+    account_uuid = _parse_uuid(payload.account_id, "account_id")
+    campaign_uuid = _parse_uuid(payload.campaign_id, "campaign_id") if payload.campaign_id else None
     effective_plan = await quota_guard.resolve_effective_plan(session, current_user)
 
-    new_sched = payload.scheduled_at
-    if new_sched.tzinfo is None:
-        new_sched = new_sched.replace(tzinfo=VN_TZ)
-    new_target_day = vn_date_of(new_sched)
+    unique_vid_ids: list[str] = []
+    seen_v: set[str] = set()
+    for raw_vid in payload.video_ids:
+        clean = str(raw_vid).strip()
+        if clean and clean not in seen_v:
+            seen_v.add(clean)
+            unique_vid_ids.append(clean)
+    if not unique_vid_ids:
+        raise AppError(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message="Cần chọn ít nhất 1 video hợp lệ để lên lịch đăng.",
+        )
 
     async with _tenant_commit_tx(session, current_user.id):
-        job = await session.get(PublishJob, job_uuid)
-        if job is None:
-            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lệnh đăng bài.")
-        if job.status not in RESCHEDULABLE_STATUSES:
-            raise AppError(
-                status_code=409,
-                code=ErrorCode.CONFLICT,
-                message=f"Không thể đổi lịch bài đăng ở trạng thái '{job.status}'.",
-            )
-
-        account = await session.get(ShopeeAccount, job.account_id)
+        account = await session.get(ShopeeAccount, account_uuid)
         if account is None or account.archived_at is not None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy tài khoản Shopee.")
 
-        settings_map = await _load_publish_settings(session, current_user.id)
-        setting_daily_quota = _extract_setting_int(settings_map, "publish.default_daily_quota")
-        eff_limit = _compute_effective_account_limit(effective_plan, account.daily_quota, setting_daily_quota)
+        if campaign_uuid is not None:
+            camp = await session.get(PublishCampaign, campaign_uuid)
+            if camp is None:
+                raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
 
         if effective_plan.plan_expired:
             first_acc_id = (
@@ -826,75 +988,329 @@ async def reschedule_publish_job(
                 raise AppError(
                     status_code=403,
                     code=ErrorCode.PLAN_EXPIRED,
-                    message="Gói VIP đã hết hạn. Chỉ tài khoản Shopee đầu tiên được phép lên lịch.",
+                    message="Gói VIP đã hết hạn. Chỉ tài khoản Shopee đầu tiên được phép tạo bài đăng.",
+                    details={"account_id": str(account.id), "allowed_account_id": str(first_acc_id)},
+                )
+
+        settings_map = await _load_publish_settings(session, current_user.id)
+        setting_daily_quota = _extract_setting_int(settings_map, "publish.default_daily_quota")
+        eff_limit = _compute_effective_account_limit(effective_plan, account.daily_quota, setting_daily_quota)
+        default_hashtags = str(settings_map.get("publish.default_hashtags") or DEFAULT_HASHTAGS)
+        caption_tpl = (
+            payload.caption_template.strip()
+            or str(settings_map.get("publish.caption_template") or DEFAULT_CAPTION_TEMPLATE)
+        )
+
+        # Resolve slots (use caller's previewed scheduled_slots verbatim if provided)
+        resolved_slots: list[datetime] = []
+        if payload.scheduled_slots:
+            for dt in payload.scheduled_slots:
+                resolved_slots.append(dt.replace(tzinfo=VN_TZ) if dt.tzinfo is None else dt)
+        if len(resolved_slots) < len(unique_vid_ids):
+            extra = _generate_spread_times(
+                payload.target_date,
+                len(unique_vid_ids),
+                start_hhmm=payload.start_time_hhmm,
+                end_hhmm=payload.end_time_hhmm,
+                jitter_minutes=payload.jitter_minutes,
+            )
+            if not resolved_slots:
+                resolved_slots = extra
+            else:
+                resolved_slots.extend(extra[len(resolved_slots) :])
+
+        # Load videos in one query under FORCE RLS
+        vid_rows = (
+            await session.execute(
+                select(TiktokVideo).where(
+                    TiktokVideo.user_id == current_user.id,
+                    TiktokVideo.video_id.in_(unique_vid_ids),
+                )
+            )
+        ).scalars().all()
+        vid_by_id = {str(v.video_id): v for v in vid_rows}
+
+        matched_map = (
+            await _load_confirmed_products_for_videos(session, current_user.id, list(vid_by_id.keys()))
+            if payload.auto_attach_product
+            else {}
+        )
+
+        # Track remaining quota per target_date under advisory lock
+        remaining_by_day: dict[date, int] = {}
+
+        async def _remaining_for_day(day: date) -> int:
+            if day in remaining_by_day:
+                return remaining_by_day[day]
+            await _acquire_publish_quota_lock(session, account.id, day)
+            pub_cnt = int(
+                (
+                    await session.execute(
+                        select(UsageDailyAccount.publish_count).where(
+                            UsageDailyAccount.user_id == current_user.id,
+                            UsageDailyAccount.account_id == account.id,
+                            UsageDailyAccount.usage_date == day,
+                        )
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
+            pend_cnt = int(
+                (
+                    await session.execute(
+                        select(func.count(PublishJob.id)).where(
+                            PublishJob.user_id == current_user.id,
+                            PublishJob.account_id == account.id,
+                            PublishJob.target_date == day,
+                            PublishJob.status.in_(ACTIVE_PUBLISH_STATUSES),
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            rem = max(0, eff_limit - (pub_cnt + pend_cnt))
+            remaining_by_day[day] = rem
+            return rem
+
+        created_jobs: list[PublishJobResponse] = []
+        errors: list[str] = []
+        skipped_count = 0
+
+        for idx, vid_id in enumerate(unique_vid_ids):
+            vid = vid_by_id.get(vid_id)
+            if vid is None:
+                skipped_count += 1
+                errors.append(f"Không tìm thấy video {vid_id}.")
+                continue
+
+            asset_id = (vid.latest_render_asset_id or vid.asset_id or "").strip()
+            if not asset_id or vid.local_status == "REMOTE":
+                skipped_count += 1
+                errors.append(f"Video {vid_id} chưa được tải/Mix về máy tính.")
+                continue
+
+            slot_dt = resolved_slots[idx]
+            slot_day = vn_date_of(slot_dt)
+            rem = await _remaining_for_day(slot_day)
+            if rem <= 0:
+                skipped_count += 1
+                errors.append(
+                    f"Tài khoản '{account.name}' đã hết hạn mức đăng bài ngày {slot_day.isoformat()} (giới hạn {eff_limit})."
+                )
+                continue
+
+            prods = matched_map.get(vid_id, [])[:MAX_CART_PRODUCTS]
+            first_title = prods[0].title if prods else ""
+            caption = build_publish_caption(
+                caption_tpl,
+                product_title=first_title,
+                video_caption=vid.description,
+                hashtags=default_hashtags,
+            )
+
+            job = PublishJob(
+                user_id=current_user.id,
+                idempotency_key="",
+                account_id=account.id,
+                campaign_id=campaign_uuid,
+                tiktok_video_id=vid.video_id,
+                local_asset_id=asset_id,
+                caption=caption,
+                shopee_products_json=[p.model_dump() for p in prods],
+                status="SCHEDULED",
+                checkpoint="QUEUED",
+                target_date=slot_day,
+                scheduled_at=slot_dt,
+            )
+            session.add(job)
+            await session.flush()
+
+            transition = PublishJobTransition(
+                user_id=current_user.id,
+                job_id=job.id,
+                from_status="",
+                to_status="SCHEDULED",
+                checkpoint="QUEUED",
+                note=f"Batch scheduled for {slot_day.isoformat()}",
+            )
+            session.add(transition)
+            await session.flush()
+            remaining_by_day[slot_day] = rem - 1
+            created_jobs.append(_serialize_job(job, account_name=account.name, transitions=[transition]))
+
+        return BatchCreatePublishJobsResponse(
+            created_count=len(created_jobs),
+            skipped_count=skipped_count,
+            jobs=created_jobs,
+            errors=errors,
+        )
+
+
+@router.patch("/jobs/{job_id}/reschedule", response_model=PublishJobResponse)
+async def reschedule_publish_job(
+    job_id: str,
+    payload: ReschedulePublishJobRequest,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> PublishJobResponse:
+    job_uuid = _parse_uuid(job_id, "job_id")
+    if payload.scheduled_at is None and payload.caption is None:
+        raise AppError(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message="Cần cung cấp thời gian đăng mới hoặc mô tả mới.",
+        )
+
+    effective_plan = await quota_guard.resolve_effective_plan(session, current_user)
+    new_sched = payload.scheduled_at
+    new_target_day: date | None = None
+    if new_sched is not None:
+        if new_sched.tzinfo is None:
+            new_sched = new_sched.replace(tzinfo=VN_TZ)
+        new_target_day = vn_date_of(new_sched)
+
+    async with _tenant_commit_tx(session, current_user.id):
+        job = await session.get(PublishJob, job_uuid)
+        if job is None:
+            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lệnh đăng bài.")
+        if job.status not in RESCHEDULABLE_STATUSES:
+            raise AppError(
+                status_code=409,
+                code=ErrorCode.CONFLICT,
+                message=f"Không thể cập nhật bài đăng ở trạng thái '{job.status}'.",
+            )
+
+        account = await session.get(ShopeeAccount, job.account_id)
+        if account is None or account.archived_at is not None:
+            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy tài khoản Shopee.")
+
+        settings_map = await _load_publish_settings(session, current_user.id)
+
+        if new_sched is not None and new_target_day is not None:
+            setting_daily_quota = _extract_setting_int(settings_map, "publish.default_daily_quota")
+            eff_limit = _compute_effective_account_limit(effective_plan, account.daily_quota, setting_daily_quota)
+
+            if effective_plan.plan_expired:
+                first_acc_id = (
+                    await session.execute(
+                        select(ShopeeAccount.id)
+                        .where(
+                            ShopeeAccount.user_id == current_user.id,
+                            ShopeeAccount.archived_at.is_(None),
+                            ShopeeAccount.enabled.is_(True),
+                        )
+                        .order_by(ShopeeAccount.created_at.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if first_acc_id is not None and first_acc_id != account.id:
+                    raise AppError(
+                        status_code=403,
+                        code=ErrorCode.PLAN_EXPIRED,
+                        message="Gói VIP đã hết hạn. Chỉ tài khoản Shopee đầu tiên được phép lên lịch.",
+                        details={
+                            "account_id": str(account.id),
+                            "allowed_account_id": str(first_acc_id),
+                            "plan_expired": True,
+                        },
+                    )
+
+            # Check target_date quota EXCLUDING this job itself to prevent self double-counting!
+            await _acquire_publish_quota_lock(session, account.id, new_target_day)
+            published_count = int(
+                (
+                    await session.execute(
+                        select(UsageDailyAccount.publish_count).where(
+                            UsageDailyAccount.user_id == current_user.id,
+                            UsageDailyAccount.account_id == account.id,
+                            UsageDailyAccount.usage_date == new_target_day,
+                        )
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
+            other_pending_count = int(
+                (
+                    await session.execute(
+                        select(func.count(PublishJob.id)).where(
+                            PublishJob.user_id == current_user.id,
+                            PublishJob.account_id == account.id,
+                            PublishJob.target_date == new_target_day,
+                            PublishJob.status.in_(ACTIVE_PUBLISH_STATUSES),
+                            PublishJob.id != job.id,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            used_other = published_count + other_pending_count
+            if used_other >= eff_limit:
+                raise AppError(
+                    status_code=429,
+                    code=ErrorCode.PUBLISH_QUOTA_EXCEEDED,
+                    message=f"Tài khoản Shopee đã đạt giới hạn đăng bài cho ngày {new_target_day.isoformat()}.",
                     details={
                         "account_id": str(account.id),
-                        "allowed_account_id": str(first_acc_id),
-                        "plan_expired": True,
+                        "target_date": new_target_day.isoformat(),
+                        "used": used_other,
+                        "limit": eff_limit,
+                        "reset_at": next_vn_midnight_iso(new_target_day),
+                        "plan_expired": effective_plan.plan_expired,
                     },
                 )
 
-        # Check target_date quota EXCLUDING this job itself to prevent self double-counting!
-        await _acquire_publish_quota_lock(session, account.id, new_target_day)
-        published_count = int(
-            (
-                await session.execute(
-                    select(UsageDailyAccount.publish_count).where(
-                        UsageDailyAccount.user_id == current_user.id,
-                        UsageDailyAccount.account_id == account.id,
-                        UsageDailyAccount.usage_date == new_target_day,
-                    )
-                )
-            ).scalar_one_or_none()
-            or 0
-        )
-        other_pending_count = int(
-            (
-                await session.execute(
-                    select(func.count(PublishJob.id)).where(
-                        PublishJob.user_id == current_user.id,
-                        PublishJob.account_id == account.id,
-                        PublishJob.target_date == new_target_day,
-                        PublishJob.status.in_(ACTIVE_PUBLISH_STATUSES),
-                        PublishJob.id != job.id,
-                    )
-                )
-            ).scalar_one()
-            or 0
-        )
-        used_other = published_count + other_pending_count
-        if used_other >= eff_limit:
-            raise AppError(
-                status_code=429,
-                code=ErrorCode.PUBLISH_QUOTA_EXCEEDED,
-                message=f"Tài khoản Shopee đã đạt giới hạn đăng bài cho ngày {new_target_day.isoformat()}.",
-                details={
-                    "account_id": str(account.id),
-                    "target_date": new_target_day.isoformat(),
-                    "used": used_other,
-                    "limit": eff_limit,
-                    "reset_at": next_vn_midnight_iso(new_target_day),
-                    "plan_expired": effective_plan.plan_expired,
-                },
-            )
-
         prev_status = job.status
         prev_day = job.target_date
-        job.scheduled_at = new_sched
-        job.target_date = new_target_day
-        job.status = "SCHEDULED"
-        job.next_retry_at = None
-        job.error_code = ""
-        job.error_message = ""
+        notes_parts: list[str] = []
+
+        if new_sched is not None and new_target_day is not None:
+            job.scheduled_at = new_sched
+            job.target_date = new_target_day
+            job.status = "SCHEDULED"
+            job.next_retry_at = None
+            job.error_code = ""
+            job.error_message = ""
+            notes_parts.append(f"Rescheduled from {prev_day.isoformat()} to {new_target_day.isoformat()}")
+
+        if payload.caption is not None:
+            raw_cap = payload.caption.strip()
+            if _KNOWN_PLACEHOLDER_RE.search(raw_cap):
+                first_prod_title = ""
+                if isinstance(job.shopee_products_json, list) and job.shopee_products_json:
+                    p0 = job.shopee_products_json[0]
+                    if isinstance(p0, dict):
+                        first_prod_title = str(p0.get("title") or p0.get("custom_name") or "")
+                video_desc = ""
+                if job.tiktok_video_id:
+                    vid_row = (
+                        await session.execute(
+                            select(TiktokVideo.description).where(
+                                TiktokVideo.user_id == current_user.id,
+                                TiktokVideo.video_id == job.tiktok_video_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    video_desc = str(vid_row or "")
+                default_hashtags = str(settings_map.get("publish.default_hashtags") or DEFAULT_HASHTAGS)
+                job.caption = build_publish_caption(
+                    raw_cap,
+                    product_title=first_prod_title,
+                    video_caption=video_desc,
+                    hashtags=default_hashtags,
+                )
+            else:
+                job.caption = truncate_caption_safe(raw_cap, max_length=MAX_SHOPEE_CAPTION_LENGTH)
+            notes_parts.append("Updated caption")
+
         job.updated_at = datetime.now(UTC)
 
         transition = PublishJobTransition(
             user_id=current_user.id,
             job_id=job.id,
             from_status=prev_status,
-            to_status="SCHEDULED",
+            to_status=job.status,
             checkpoint=job.checkpoint,
-            note=f"Rescheduled from {prev_day.isoformat()} to {new_target_day.isoformat()}",
+            note="; ".join(notes_parts),
         )
         session.add(transition)
         await session.flush()
@@ -1147,6 +1563,7 @@ async def create_campaign(
 ) -> PublishCampaignResponse:
     account_uuid = _parse_uuid(payload.account_id, "account_id")
     handles = [h.strip().lstrip("@").lower() for h in payload.channel_handles if h.strip()]
+    effective_plan = await quota_guard.resolve_effective_plan(session, current_user)
 
     async with _tenant_commit_tx(session, current_user.id):
         account = await session.get(ShopeeAccount, account_uuid)
@@ -1168,7 +1585,31 @@ async def create_campaign(
         )
         session.add(camp)
         await session.flush()
-        return _serialize_campaign(camp, account=account)
+
+        last_sched_count = 0
+        last_sched_notes: list[str] = []
+        if camp.enabled and payload.auto_schedule_today:
+            settings_map = await _load_publish_settings(session, current_user.id)
+            sched_res = await _schedule_single_campaign_tx(
+                session,
+                user=current_user,
+                effective_plan=effective_plan,
+                campaign=camp,
+                target_day=vn_today(),
+                max_count=None,
+                settings_map=settings_map,
+                raise_on_quota_full=False,
+            )
+            last_sched_count = sched_res.created_count
+            last_sched_notes = list(sched_res.notes)
+
+        return _serialize_campaign(
+            camp,
+            account=account,
+            scheduled_count=last_sched_count,
+            last_scheduled_count=last_sched_count,
+            last_schedule_notes=last_sched_notes,
+        )
 
 
 @router.patch("/campaigns/{campaign_id}", response_model=PublishCampaignResponse)
@@ -1182,7 +1623,7 @@ async def update_campaign(
     async with _tenant_commit_tx(session, current_user.id):
         camp = await session.get(PublishCampaign, camp_uuid)
         if camp is None:
-            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy chiến dịch.")
+            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
 
         if payload.account_id is not None:
             new_acc_uuid = _parse_uuid(payload.account_id, "account_id")
@@ -1227,7 +1668,7 @@ async def delete_campaign(
     async with _tenant_commit_tx(session, current_user.id):
         camp = await session.get(PublishCampaign, camp_uuid)
         if camp is None:
-            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy chiến dịch.")
+            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
         await session.execute(
             delete(PublishCampaign).where(
                 PublishCampaign.user_id == current_user.id,
@@ -1239,6 +1680,7 @@ async def delete_campaign(
 
 
 @router.patch("/campaigns/{campaign_id}/toggle", response_model=PublishCampaignResponse)
+@router.post("/campaigns/{campaign_id}/toggle", response_model=PublishCampaignResponse)
 async def toggle_campaign(
     campaign_id: str,
     payload: ToggleCampaignRequest | None = None,
@@ -1246,15 +1688,53 @@ async def toggle_campaign(
     session: AsyncSession = Depends(get_db_session),
 ) -> PublishCampaignResponse:
     camp_uuid = _parse_uuid(campaign_id, "campaign_id")
+    effective_plan = await quota_guard.resolve_effective_plan(session, current_user)
     async with _tenant_commit_tx(session, current_user.id):
         camp = await session.get(PublishCampaign, camp_uuid)
         if camp is None:
-            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy chiến dịch.")
+            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
         camp.enabled = (not camp.enabled) if (payload is None or payload.enabled is None) else payload.enabled
         camp.updated_at = datetime.now(UTC)
         acc = await session.get(ShopeeAccount, camp.account_id)
         await session.flush()
-        return _serialize_campaign(camp, account=acc)
+
+        last_sched_count = 0
+        last_sched_notes: list[str] = []
+        auto_sched = True if payload is None else payload.auto_schedule_today
+        if camp.enabled and auto_sched:
+            settings_map = await _load_publish_settings(session, current_user.id)
+            sched_res = await _schedule_single_campaign_tx(
+                session,
+                user=current_user,
+                effective_plan=effective_plan,
+                campaign=camp,
+                target_day=vn_today(),
+                max_count=None,
+                settings_map=settings_map,
+                raise_on_quota_full=False,
+            )
+            last_sched_count = sched_res.created_count
+            last_sched_notes = list(sched_res.notes)
+
+        total_sched = int(
+            (
+                await session.execute(
+                    select(func.count(PublishJob.id)).where(
+                        PublishJob.user_id == current_user.id,
+                        PublishJob.campaign_id == camp.id,
+                        PublishJob.status.in_(ACTIVE_PUBLISH_STATUSES),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        return _serialize_campaign(
+            camp,
+            account=acc,
+            scheduled_count=total_sched,
+            last_scheduled_count=last_sched_count,
+            last_schedule_notes=last_sched_notes,
+        )
 
 
 async def _schedule_single_campaign_tx(
@@ -1396,7 +1876,7 @@ async def _schedule_single_campaign_tx(
                 created_count=0,
                 skipped_count=0,
                 quota_blocked_count=quota_blocked,
-                notes=["Không tìm thấy kênh TikTok khớp danh sách channel_handles của chiến dịch."],
+                notes=["Không tìm thấy kênh TikTok khớp danh sách kênh của lịch tự động."],
             )
         vid_stmt = vid_stmt.where(TiktokVideo.channel_id.in_(chan_ids))
 
@@ -1520,7 +2000,7 @@ async def schedule_campaign(
     async with _tenant_commit_tx(session, current_user.id):
         camp = await session.get(PublishCampaign, camp_uuid)
         if camp is None:
-            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy chiến dịch.")
+            raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
         settings_map = await _load_publish_settings(session, current_user.id)
         return await _schedule_single_campaign_tx(
             session,

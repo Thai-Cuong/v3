@@ -40,6 +40,7 @@ OPTIONAL_ROUTER_MODULES: tuple[str, ...] = (
 OPTIONAL_HUB_FACTORIES: tuple[tuple[str, str, str], ...] = (
     ("app.services.tunnel_hub", "get_tunnel_hub", "tunnel_hub"),
     ("app.services.realtime_hub", "get_realtime_hub", "realtime_hub"),
+    ("app.services.auto_prepare", "get_auto_prepare_manager", "auto_prepare_manager"),
 )
 
 
@@ -106,6 +107,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        auto_prep = getattr(app.state, "auto_prepare_manager", None)
+        if auto_prep is not None and callable(getattr(auto_prep, "shutdown", None)):
+            await auto_prep.shutdown()
         await close_redis()
         await close_db()
 

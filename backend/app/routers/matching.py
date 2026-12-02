@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
+import io
 import json
 import math
 import uuid
@@ -12,7 +14,8 @@ from decimal import Decimal
 from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, select
+from PIL import Image
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +35,9 @@ from app.schemas.matching import (
     BulkAutoMatchStatusResponse,
     BulkConfirmMatchesRequest,
     ConfirmMatchRequest,
+    DetectedBoundingBox,
+    DetectImageBoxesRequest,
+    DetectImageBoxesResponse,
     MatchActionResponse,
     MatchedShopeeItem,
     MatchingSearchRequest,
@@ -46,12 +52,19 @@ from app.schemas.matching import (
     RejectMatchesRequest,
     SaveProductMatchesRequest,
     SaveProductMatchesResponse,
+    ShopeeItemImagesResponse,
 )
+from app.services.auto_prepare import AutoPrepareManager, get_auto_prepare_manager
+from app.services.egress_client import TunnelHubProtocol
 from app.services.matcher_engine import (
+    MATCH_CACHE_TTL_SEC,
     MAX_CONFIRMED_MATCHES,
+    MAX_SHOPEE_PRODUCT_IMAGES,
     MatcherEngine,
+    extract_shopee_images,
     get_matcher_engine,
     is_image_fetch_recoverable_error,
+    normalize_detected_boxes,
 )
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.shopee_gateway import ShopeeGateway
@@ -62,6 +75,7 @@ from app.services.tiktok_crawler import (
     _normalize_product_image_url,
     get_tiktok_crawler,
 )
+from app.services.tunnel_hub import get_tunnel_hub
 
 router = APIRouter(prefix="/api/v3/matching", tags=["matching"])
 
@@ -90,6 +104,20 @@ def get_crawler_dep(request: Request) -> TiktokCrawlerService:
     if isinstance(custom, TiktokCrawlerService):
         return custom
     return get_tiktok_crawler()
+
+
+def get_tunnel_dep(request: Request) -> TunnelHubProtocol:
+    custom = getattr(request.app.state, "tunnel_hub", None)
+    if custom is not None and isinstance(custom, TunnelHubProtocol):
+        return custom
+    return get_tunnel_hub()
+
+
+def get_auto_prepare_dep(request: Request) -> AutoPrepareManager:
+    custom = getattr(request.app.state, "auto_prepare_manager", None)
+    if isinstance(custom, AutoPrepareManager):
+        return custom
+    return get_auto_prepare_manager()
 
 
 def _clean_product_images(raw_images: Any, raw_cover: str = "") -> tuple[str, list[str]]:
@@ -359,6 +387,8 @@ async def _find_tiktok_product(
 
 
 def _serialize_match(pm: ProductMatch, sp: ShopeeProduct) -> MatchedShopeeItem:
+    raw_imgs = sp.images_json if isinstance(sp.images_json, list) else []
+    album = extract_shopee_images({"images": raw_imgs}, primary_url=sp.image_url)
     return MatchedShopeeItem(
         match_id=str(pm.id),
         shopee_product_id=str(sp.id),
@@ -373,7 +403,8 @@ def _serialize_match(pm: ProductMatch, sp: ShopeeProduct) -> MatchedShopeeItem:
         rating_star=float(sp.rating_star),
         comm_rate=float(sp.comm_rate),
         offer_link=sp.offer_link,
-        image_url=sp.image_url,
+        image_url=sp.image_url or (album[0] if album else ""),
+        images=album,
         confidence=float(pm.confidence),
         image_score=float(pm.image_score),
         text_score=float(pm.text_score),
@@ -683,6 +714,7 @@ async def search_matching_products(
             comm_rate=c.comm_rate,
             offer_link=c.offer_link,
             image_url=c.image_url,
+            images=list(c.images) if c.images else ([c.image_url] if c.image_url else []),
             confidence=c.confidence,
             image_score=c.image_score,
             text_score=c.text_score,
@@ -699,6 +731,244 @@ async def search_matching_products(
         cropped_width=result.cropped_size[0] if result.cropped_size else None,
         cropped_height=result.cropped_size[1] if result.cropped_size else None,
         candidates=cands_out,
+    )
+
+
+@router.post("/detect-boxes", response_model=DetectImageBoxesResponse)
+async def detect_image_boxes(
+    body: DetectImageBoxesRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    matcher: MatcherEngine = Depends(get_matcher_dep),
+    crawler: TiktokCrawlerService = Depends(get_crawler_dep),
+) -> DetectImageBoxesResponse:
+    """Detect candidate object bounding boxes via Shopee `get_image_bounding_box` with 20-min redis-cache."""
+    resolved_url = (body.image_url or "").strip()
+    tp: TiktokProduct | None = None
+    did_media_rescue = False
+
+    async with with_tenant_tx(session, user.id):
+        if body.tiktok_product_id:
+            tp = await _find_tiktok_product(session, user.id, body.tiktok_product_id)
+            if tp is None:
+                raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy sản phẩm TikTok.")
+            if not resolved_url:
+                clean_cover, clean_images = _clean_product_images(tp.images_json, tp.cover_url)
+                resolved_url = _pick_image_at_index(clean_images, clean_cover, body.image_index)
+        elif body.video_id and not resolved_url:
+            vid = (
+                await session.execute(
+                    select(TiktokVideo).where(
+                        TiktokVideo.user_id == user.id,
+                        TiktokVideo.video_id == body.video_id.strip(),
+                    )
+                )
+            ).scalar_one_or_none()
+            if vid is None:
+                raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy video TikTok.")
+            resolved_url = (vid.cover_url or "").strip()
+
+    if tp is not None and _needs_image_rescue(resolved_url):
+        did_media_rescue = True
+        with contextlib.suppress(AppError):
+            refreshed = await _refresh_product_media_from_source_video(
+                session,
+                user,
+                tp.product_id,
+                crawler=crawler,
+                target_machine_id=body.target_machine_id,
+            )
+            resolved_url = _pick_image_at_index(refreshed.images, refreshed.cover_url, body.image_index)
+
+    if not resolved_url:
+        raise AppError(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message="Cần cung cấp tiktok_product_id, video_id hoặc image_url hợp lệ để nhận diện vật thể.",
+        )
+
+    url_hash = hashlib.sha256(resolved_url.encode("utf-8")).hexdigest()
+    cache_key = get_settings().prefixed_key(f"img_boxes:{url_hash}")
+    rc = get_redis_cache()
+    cached_raw = await rc.get(cache_key)
+    if isinstance(cached_raw, str) and cached_raw:
+        with contextlib.suppress(Exception):
+            cached_obj = json.loads(cached_raw)
+            if isinstance(cached_obj, dict) and isinstance(cached_obj.get("boxes"), list):
+                return DetectImageBoxesResponse(
+                    image_url=str(cached_obj.get("image_url") or resolved_url),
+                    img_w=int(cached_obj.get("img_w") or 1),
+                    img_h=int(cached_obj.get("img_h") or 1),
+                    cached=True,
+                    boxes=[DetectedBoundingBox(**b) for b in cached_obj["boxes"] if isinstance(b, dict)],
+                )
+
+    async with with_tenant_tx(session, user.id):
+        account = await _resolve_shopee_account(session, user, body.account_id)
+
+    try:
+        image_bytes = await matcher.fetch_image_from_url(
+            user,
+            account,
+            resolved_url,
+            target_machine_id=body.target_machine_id,
+        )
+    except AppError as exc:
+        if not did_media_rescue and tp is not None and is_image_fetch_recoverable_error(exc):
+            refreshed = await _refresh_product_media_from_source_video(
+                session,
+                user,
+                tp.product_id,
+                crawler=crawler,
+                target_machine_id=body.target_machine_id,
+            )
+            rescued_url = _pick_image_at_index(refreshed.images, refreshed.cover_url, body.image_index)
+            if not rescued_url or _needs_image_rescue(rescued_url):
+                raise
+            resolved_url = rescued_url
+            url_hash = hashlib.sha256(resolved_url.encode("utf-8")).hexdigest()
+            cache_key = get_settings().prefixed_key(f"img_boxes:{url_hash}")
+            image_bytes = await matcher.fetch_image_from_url(
+                user,
+                account,
+                resolved_url,
+                target_machine_id=body.target_machine_id,
+            )
+        else:
+            raise
+
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img_w, img_h = img.size
+            rgb_buf = io.BytesIO()
+            img.convert("RGB").save(rgb_buf, format="JPEG", quality=90)
+            jpeg_bytes = rgb_buf.getvalue()
+    except Exception as exc:
+        raise AppError(
+            status_code=422,
+            code=ErrorCode.VALIDATION_ERROR,
+            message=f"Không thể đọc kích thước ảnh đầu vào: {exc}",
+        ) from exc
+
+    raw_boxes = await matcher.detect_image_bounding_box(
+        session,
+        user,
+        account,
+        jpeg_bytes,
+        target_machine_id=body.target_machine_id,
+    )
+    normalized = normalize_detected_boxes(raw_boxes, img_w, img_h)
+    boxes_out = [DetectedBoundingBox(**b) for b in normalized]
+
+    cache_payload = {
+        "image_url": resolved_url,
+        "img_w": int(img_w),
+        "img_h": int(img_h),
+        "boxes": [b.model_dump() for b in boxes_out],
+    }
+    await rc.set(cache_key, json.dumps(cache_payload, ensure_ascii=False), ex=MATCH_CACHE_TTL_SEC)
+
+    return DetectImageBoxesResponse(
+        image_url=resolved_url,
+        img_w=int(img_w),
+        img_h=int(img_h),
+        cached=False,
+        boxes=boxes_out,
+    )
+
+
+@router.get("/shopee-item/{shop_id}/{item_id}/images", response_model=ShopeeItemImagesResponse)
+async def get_shopee_item_images(
+    shop_id: str,
+    item_id: str,
+    account_id: str | None = Query(default=None),
+    target_machine_id: str | None = Query(default=None),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    matcher: MatcherEngine = Depends(get_matcher_dep),
+) -> ShopeeItemImagesResponse:
+    """Lazy-fetch up to 8 Shopee product images (DB -> 20m redis-cache -> pure-Python PDP `if-none-match-`, 0 Qiling)."""
+    clean_shop = shop_id.strip()
+    clean_item = item_id.strip()
+    if not clean_shop or not clean_item:
+        raise AppError(status_code=422, code=ErrorCode.VALIDATION_ERROR, message="Thiếu shop_id hoặc item_id.")
+
+    db_images: list[str] = []
+    db_sp_id: uuid.UUID | None = None
+    async with with_tenant_tx(session, user.id):
+        sp = (
+            await session.execute(
+                select(ShopeeProduct).where(
+                    ShopeeProduct.user_id == user.id,
+                    ShopeeProduct.shop_id == clean_shop,
+                    ShopeeProduct.item_id == clean_item,
+                )
+            )
+        ).scalar_one_or_none()
+        if sp is not None:
+            db_sp_id = sp.id
+            raw_imgs = sp.images_json if isinstance(sp.images_json, list) else []
+            db_images = extract_shopee_images({"images": raw_imgs}, primary_url=sp.image_url)
+
+    if len(db_images) >= 2:
+        return ShopeeItemImagesResponse(shop_id=clean_shop, item_id=clean_item, images=db_images, source="db")
+
+    cache_key = get_settings().prefixed_key(f"shopee_pdp_imgs:{clean_shop}:{clean_item}")
+    rc = get_redis_cache()
+    cached_raw = await rc.get(cache_key)
+    if isinstance(cached_raw, str) and cached_raw:
+        with contextlib.suppress(Exception):
+            cached_imgs = json.loads(cached_raw)
+            if isinstance(cached_imgs, list) and cached_imgs:
+                norm_cached = extract_shopee_images({"images": cached_imgs})
+                if norm_cached:
+                    if db_sp_id is not None and len(norm_cached) > len(db_images):
+                        async with with_tenant_tx(session, user.id):
+                            sp_upd = await session.get(ShopeeProduct, db_sp_id)
+                            if sp_upd is not None:
+                                sp_upd.images_json = norm_cached
+                                sp_upd.updated_at = datetime.now(UTC)
+                                await session.flush()
+                        await session.commit()
+                    return ShopeeItemImagesResponse(
+                        shop_id=clean_shop,
+                        item_id=clean_item,
+                        images=norm_cached,
+                        source="cache",
+                    )
+
+    account: ShopeeAccount | None = None
+    with contextlib.suppress(AppError):
+        async with with_tenant_tx(session, user.id):
+            account = await _resolve_shopee_account(session, user, account_id)
+
+    pdp_images = await matcher.fetch_shopee_pdp_images(
+        user,
+        account,
+        shop_id=clean_shop,
+        item_id=clean_item,
+        target_machine_id=target_machine_id,
+    )
+    final_images = pdp_images if pdp_images else db_images
+
+    if pdp_images:
+        await rc.set(cache_key, json.dumps(pdp_images, ensure_ascii=False), ex=MATCH_CACHE_TTL_SEC)
+        if db_sp_id is not None:
+            async with with_tenant_tx(session, user.id):
+                sp_upd = await session.get(ShopeeProduct, db_sp_id)
+                if sp_upd is not None:
+                    sp_upd.images_json = pdp_images
+                    if not sp_upd.image_url and pdp_images:
+                        sp_upd.image_url = pdp_images[0]
+                    sp_upd.updated_at = datetime.now(UTC)
+                    await session.flush()
+            await session.commit()
+
+    return ShopeeItemImagesResponse(
+        shop_id=clean_shop,
+        item_id=clean_item,
+        images=final_images,
+        source="pdp" if pdp_images else "db",
     )
 
 
@@ -937,6 +1207,9 @@ async def confirm_match(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     realtime: RealtimeHub = Depends(get_realtime_dep),
+    tunnel: TunnelHubProtocol = Depends(get_tunnel_dep),
+    crawler: TiktokCrawlerService = Depends(get_crawler_dep),
+    auto_prepare: AutoPrepareManager = Depends(get_auto_prepare_dep),
 ) -> MatchActionResponse:
     mid = _parse_uuid(body.match_id, "match_id")
     async with with_tenant_tx(session, user.id):
@@ -1003,9 +1276,18 @@ async def confirm_match(
                 meta_json={},
             )
         )
+        confirmed_tp_id = pm.tiktok_product_id
         await session.flush()
     await session.commit()
     await realtime.emit(user.id, "matching.updated", {"match_id": str(mid), "status": "CONFIRMED"})
+    with contextlib.suppress(Exception):
+        await auto_prepare.schedule_for_confirmed_products(
+            user=user,
+            tiktok_product_uuids=[confirmed_tp_id],
+            tunnel=tunnel,
+            realtime=realtime,
+            crawler=crawler,
+        )
     return MatchActionResponse(updated=1, confirmed_count=confirmed_count, match_ids=[str(mid)])
 
 
@@ -1015,9 +1297,13 @@ async def bulk_confirm_matches(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     realtime: RealtimeHub = Depends(get_realtime_dep),
+    tunnel: TunnelHubProtocol = Depends(get_tunnel_dep),
+    crawler: TiktokCrawlerService = Depends(get_crawler_dep),
+    auto_prepare: AutoPrepareManager = Depends(get_auto_prepare_dep),
 ) -> MatchActionResponse:
     mids = [_parse_uuid(m, "match_id") for m in body.match_ids]
     confirmed_ids: list[str] = []
+    confirmed_tp_uuids: list[uuid.UUID] = []
     async with with_tenant_tx(session, user.id):
         rows = list(
             (
@@ -1034,6 +1320,7 @@ async def bulk_confirm_matches(
         for pm in rows:
             if pm.status == "CONFIRMED":
                 confirmed_ids.append(str(pm.id))
+                confirmed_tp_uuids.append(pm.tiktok_product_id)
                 continue
             current_confirmed = int(
                 (
@@ -1074,8 +1361,18 @@ async def bulk_confirm_matches(
             )
             await session.flush()
             confirmed_ids.append(str(pm.id))
+            confirmed_tp_uuids.append(pm.tiktok_product_id)
     await session.commit()
     await realtime.emit(user.id, "matching.updated", {"bulk_confirmed": len(confirmed_ids)})
+    if confirmed_tp_uuids:
+        with contextlib.suppress(Exception):
+            await auto_prepare.schedule_for_confirmed_products(
+                user=user,
+                tiktok_product_uuids=confirmed_tp_uuids,
+                tunnel=tunnel,
+                realtime=realtime,
+                crawler=crawler,
+            )
     return MatchActionResponse(updated=len(confirmed_ids), match_ids=confirmed_ids)
 
 
@@ -1125,12 +1422,16 @@ async def reject_matches(
 
 
 @router.post("/{product_id}/save-matches", response_model=SaveProductMatchesResponse)
+@router.put("/products/{product_id}/matches", response_model=SaveProductMatchesResponse)
 async def save_product_matches(
     product_id: str,
     body: SaveProductMatchesRequest,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
     realtime: RealtimeHub = Depends(get_realtime_dep),
+    tunnel: TunnelHubProtocol = Depends(get_tunnel_dep),
+    crawler: TiktokCrawlerService = Depends(get_crawler_dep),
+    auto_prepare: AutoPrepareManager = Depends(get_auto_prepare_dep),
 ) -> SaveProductMatchesResponse:
     """Atomically lock up to 5 Shopee products (64-bit str IDs) for a TikTok product (TC-5.2)."""
     # Deduplicate by (shop_id, item_id) while preserving order
@@ -1190,41 +1491,47 @@ async def save_product_matches(
             iid = it.item_id.strip()
             sid = it.shop_id.strip()
             ext = f"{sid}:{iid}"
-            sp_stmt = (
-                pg_insert(ShopeeProduct)
-                .values(
-                    user_id=user.id,
-                    external_id=ext,
-                    item_id=iid,
-                    shop_id=sid,
-                    shop_name=it.shop_name,
-                    is_mall=it.is_mall,
-                    title=it.title,
-                    price_vnd=it.price_vnd,
-                    sold_count=it.sold_count,
-                    rating_star=Decimal(str(it.rating_star)),
-                    comm_rate=Decimal(str(it.comm_rate)),
-                    offer_link=it.offer_link or f"https://shopee.vn/product/{sid}/{iid}",
-                    image_url=it.image_url,
-                    updated_at=now,
-                )
-                .on_conflict_do_update(
-                    index_elements=["user_id", "external_id"],
-                    set_={
-                        "title": it.title if it.title else ShopeeProduct.title,
-                        "shop_name": it.shop_name if it.shop_name else ShopeeProduct.shop_name,
-                        "is_mall": it.is_mall,
-                        "price_vnd": it.price_vnd if it.price_vnd > 0 else ShopeeProduct.price_vnd,
-                        "sold_count": it.sold_count if it.sold_count > 0 else ShopeeProduct.sold_count,
-                        "rating_star": Decimal(str(it.rating_star)),
-                        "comm_rate": Decimal(str(it.comm_rate)),
-                        "offer_link": it.offer_link or f"https://shopee.vn/product/{sid}/{iid}",
-                        "image_url": it.image_url if it.image_url else ShopeeProduct.image_url,
-                        "updated_at": now,
-                    },
-                )
-                .returning(ShopeeProduct)
+            it_images = extract_shopee_images({"images": list(it.images)}, primary_url=it.image_url)
+            base_sp_insert = pg_insert(ShopeeProduct).values(
+                user_id=user.id,
+                external_id=ext,
+                item_id=iid,
+                shop_id=sid,
+                shop_name=it.shop_name,
+                is_mall=it.is_mall,
+                title=it.title,
+                price_vnd=it.price_vnd,
+                sold_count=it.sold_count,
+                rating_star=Decimal(str(it.rating_star)),
+                comm_rate=Decimal(str(it.comm_rate)),
+                offer_link=it.offer_link or f"https://shopee.vn/product/{sid}/{iid}",
+                image_url=it.image_url or (it_images[0] if it_images else ""),
+                images_json=it_images[:MAX_SHOPEE_PRODUCT_IMAGES],
+                updated_at=now,
             )
+            sp_stmt = base_sp_insert.on_conflict_do_update(
+                index_elements=["user_id", "external_id"],
+                set_={
+                    "title": it.title if it.title else ShopeeProduct.title,
+                    "shop_name": it.shop_name if it.shop_name else ShopeeProduct.shop_name,
+                    "is_mall": it.is_mall,
+                    "price_vnd": it.price_vnd if it.price_vnd > 0 else ShopeeProduct.price_vnd,
+                    "sold_count": it.sold_count if it.sold_count > 0 else ShopeeProduct.sold_count,
+                    "rating_star": Decimal(str(it.rating_star)),
+                    "comm_rate": Decimal(str(it.comm_rate)),
+                    "offer_link": it.offer_link or f"https://shopee.vn/product/{sid}/{iid}",
+                    "image_url": it.image_url if it.image_url else ShopeeProduct.image_url,
+                    "images_json": case(
+                        (
+                            func.jsonb_array_length(ShopeeProduct.images_json)
+                            > func.jsonb_array_length(base_sp_insert.excluded.images_json),
+                            ShopeeProduct.images_json,
+                        ),
+                        else_=base_sp_insert.excluded.images_json,
+                    ),
+                    "updated_at": now,
+                },
+            ).returning(ShopeeProduct)
             sp = (await session.execute(sp_stmt)).scalar_one()
             keep_sp_ids.append(sp.id)
 
@@ -1302,6 +1609,15 @@ async def save_product_matches(
         "matching.updated",
         {"product_id": str(tp.product_id), "confirmed_count": len(saved_matches)},
     )
+    if saved_matches:
+        with contextlib.suppress(Exception):
+            await auto_prepare.schedule_for_confirmed_products(
+                user=user,
+                tiktok_product_uuids=[tp.id],
+                tunnel=tunnel,
+                realtime=realtime,
+                crawler=crawler,
+            )
     return SaveProductMatchesResponse(
         product_id=str(tp.product_id),
         confirmed_count=len(saved_matches),

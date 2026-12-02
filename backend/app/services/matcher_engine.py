@@ -7,14 +7,16 @@ import io
 import json
 import re
 import secrets
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal, cast
+from urllib.parse import urlencode
 
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,8 +35,139 @@ from app.services.shopee_headers import DEFAULT_DEVICE_SDK, DeviceInfo, HeaderGr
 
 MATCH_CACHE_TTL_SEC = 1200  # 20 minutes per TC-5.1
 MAX_CONFIRMED_MATCHES = 5   # Max 5 Shopee products per TikTok product per TC-5.2
+MAX_SHOPEE_PRODUCT_IMAGES = 8
+SHOPEE_CDN_FILE_PREFIX = "https://down-vn.img.susercontent.com/file/"
+PDP_AF_AC_CLI_ID = "34b3055fd7b9089bae7b8f6ac2f26ca6"
 COMMISSION_BATCH_SIZE = 20
 RECOVERABLE_IMAGE_FETCH_STATUSES: frozenset[int] = frozenset({401, 403, 404, 410})
+
+
+def normalize_shopee_image_url(raw: Any) -> str:
+    """Normalize a Shopee image hash or URL into a full `https://down-vn.img.susercontent.com/file/<hash>` URL."""
+    if not isinstance(raw, str):
+        return ""
+    ref = raw.strip()
+    if not ref:
+        return ""
+    if ref.startswith("http://") or ref.startswith("https://"):
+        return ref
+    return f"{SHOPEE_CDN_FILE_PREFIX}{ref.lstrip('/')}"
+
+
+def extract_shopee_images(
+    item_obj: dict[str, Any] | None,
+    primary_url: str = "",
+    *,
+    max_images: int = MAX_SHOPEE_PRODUCT_IMAGES,
+) -> list[str]:
+    """Extract up to `max_images` deduplicated Shopee product image URLs from search/PDP item objects."""
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _add(val: Any) -> None:
+        if len(out) >= max_images:
+            return
+        url = normalize_shopee_image_url(val)
+        if url and url not in seen:
+            seen.add(url)
+            out.append(url)
+
+    if primary_url:
+        _add(primary_url)
+    if isinstance(item_obj, dict):
+        raw_list = item_obj.get("images")
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                _add(entry)
+        _add(item_obj.get("image"))
+        _add(item_obj.get("image_url"))
+    return out
+
+
+def calc_pdp_if_none_match(query_str: str) -> str:
+    """Pure-Python Shopee PDP `if-none-match-` signature (`55b03-md5("55b03" + md5(qs) + "55b03")`, 0 Qiling)."""
+    q_md5 = hashlib.md5((query_str or "").encode()).hexdigest()
+    inner = hashlib.md5(f"55b03{q_md5}55b03".encode()).hexdigest()
+    return f"55b03-{inner}"
+
+
+def normalize_detected_boxes(
+    raw_boxes: list[dict[str, Any]],
+    img_w: int,
+    img_h: int,
+) -> list[dict[str, Any]]:
+    """Normalize Shopee bounding boxes from pixel (>1.0) or normalized ([0..1]) across `{left,top,width,height}`,
+    `{x,y,w,h}`, and `{xmin,ymin,xmax,ymax}` into `{index, left, top, width, height, x, y, w, h, score, label}`.
+    """
+    safe_w = max(1, int(img_w))
+    safe_h = max(1, int(img_h))
+    parsed: list[dict[str, Any]] = []
+
+    for raw in raw_boxes:
+        if not isinstance(raw, dict):
+            continue
+        if "xmin" in raw or "xmax" in raw or "ymin" in raw or "ymax" in raw:
+            x1 = _safe_float(raw.get("xmin"), 0.0)
+            y1 = _safe_float(raw.get("ymin"), 0.0)
+            x2 = _safe_float(raw.get("xmax"), 0.0)
+            y2 = _safe_float(raw.get("ymax"), 0.0)
+            rx, ry, rw, rh = x1, y1, max(0.0, x2 - x1), max(0.0, y2 - y1)
+            is_pixel = max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0
+        else:
+            rx = _safe_float(raw.get("left", raw.get("x", 0.0)), 0.0)
+            ry = _safe_float(raw.get("top", raw.get("y", 0.0)), 0.0)
+            rw = _safe_float(raw.get("width", raw.get("w", 0.0)), 0.0)
+            rh = _safe_float(raw.get("height", raw.get("h", 0.0)), 0.0)
+            is_pixel = max(abs(rx), abs(ry), abs(rw), abs(rh)) > 1.0
+
+        if rw <= 0.0 or rh <= 0.0:
+            continue
+
+        if is_pixel:
+            n_left = rx / safe_w
+            n_top = ry / safe_h
+            n_width = rw / safe_w
+            n_height = rh / safe_h
+        else:
+            n_left = rx
+            n_top = ry
+            n_width = rw
+            n_height = rh
+
+        n_left = max(0.0, min(1.0, n_left))
+        n_top = max(0.0, min(1.0, n_top))
+        n_width = max(0.0, min(1.0 - n_left, n_width))
+        n_height = max(0.0, min(1.0 - n_top, n_height))
+        if n_width <= 0.0 or n_height <= 0.0:
+            continue
+
+        px_x = max(0, min(safe_w - 1, int(round(n_left * safe_w))))
+        px_y = max(0, min(safe_h - 1, int(round(n_top * safe_h))))
+        px_w = max(1, min(safe_w - px_x, int(round(n_width * safe_w))))
+        px_h = max(1, min(safe_h - px_y, int(round(n_height * safe_h))))
+
+        score = max(0.0, round(_safe_float(raw.get("score"), 0.0), 4))
+        label = str(raw.get("label") or raw.get("category") or "product").strip() or "product"
+        parsed.append(
+            {
+                "index": 0,
+                "left": round(n_left, 4),
+                "top": round(n_top, 4),
+                "width": round(n_width, 4),
+                "height": round(n_height, 4),
+                "x": px_x,
+                "y": px_y,
+                "w": px_w,
+                "h": px_h,
+                "score": score,
+                "label": label,
+            }
+        )
+
+    parsed.sort(key=lambda b: b["score"], reverse=True)
+    for idx, box in enumerate(parsed):
+        box["index"] = idx
+    return parsed
 
 
 def is_image_fetch_recoverable_error(exc: Exception) -> bool:
@@ -256,6 +389,7 @@ class MatchCandidate:
     comm_rate: float = 0.0
     offer_link: str = ""
     image_url: str = ""
+    images: list[str] = field(default_factory=list)
     image_score: float = 0.0
     text_score: float = 0.0
     confidence: float = 0.0
@@ -275,6 +409,7 @@ class MatchCandidate:
             "comm_rate": self.comm_rate,
             "offer_link": self.offer_link,
             "image_url": self.image_url,
+            "images": list(self.images),
             "image_score": self.image_score,
             "text_score": self.text_score,
             "confidence": self.confidence,
@@ -525,9 +660,10 @@ class MatcherEngine:
             if not item_id or not shop_id:
                 continue
             img_score = round(max(0.45, 0.96 - idx * 0.03), 4)
-            img_ref = str(item_obj.get("image") or item_obj.get("image_url") or "").strip()
-            if img_ref and not img_ref.startswith("http"):
-                img_ref = f"https://down-vn.img.susercontent.com/file/{img_ref}"
+            img_ref = normalize_shopee_image_url(item_obj.get("image") or item_obj.get("image_url") or "")
+            img_album = extract_shopee_images(item_obj, primary_url=img_ref)
+            if not img_ref and img_album:
+                img_ref = img_album[0]
             item_rating = _as_dict(item_obj.get("item_rating"))
             rating_val = item_rating.get("rating_star") if item_rating else item_obj.get("rating_star")
             candidates.append(
@@ -544,6 +680,7 @@ class MatcherEngine:
                     comm_rate=_normalize_comm_rate(item_obj.get("comm_rate")),
                     offer_link=f"https://shopee.vn/product/{shop_id}/{item_id}",
                     image_url=img_ref,
+                    images=img_album,
                     image_score=img_score,
                     text_score=0.0,
                     confidence=img_score,
@@ -616,9 +753,10 @@ class MatcherEngine:
                 continue
             title = str(info.get("name") or info.get("title") or "").strip()
             t_score = max(_text_similarity(keyword, title), round(max(0.4, 0.90 - idx * 0.03), 4))
-            img_ref = str(info.get("image") or info.get("image_url") or "").strip()
-            if img_ref and not img_ref.startswith("http"):
-                img_ref = f"https://down-vn.img.susercontent.com/file/{img_ref}"
+            img_ref = normalize_shopee_image_url(info.get("image") or info.get("image_url") or "")
+            img_album = extract_shopee_images(info, primary_url=img_ref)
+            if not img_ref and img_album:
+                img_ref = img_album[0]
             raw_price = info.get("price") or info.get("price_min") or 0
             rating_clamped = min(9.99, max(0.0, round(_safe_float(info.get("rating_star"), 0.0), 2)))
             candidates.append(
@@ -635,6 +773,7 @@ class MatcherEngine:
                     comm_rate=_normalize_comm_rate(aff.get("comm_rate")),
                     offer_link=str(aff.get("offer_link") or f"https://shopee.vn/product/{shop_id}/{item_id}"),
                     image_url=img_ref,
+                    images=img_album,
                     image_score=0.0,
                     text_score=t_score,
                     confidence=t_score,
@@ -756,6 +895,90 @@ class MatcherEngine:
 
         return updated_items
 
+    async def fetch_shopee_pdp_images(
+        self,
+        user: User,
+        account: ShopeeAccount | None,
+        *,
+        shop_id: str,
+        item_id: str,
+        target_machine_id: str | None = None,
+    ) -> list[str]:
+        """pdp_floating_window/01 (`GET mall.shopee.vn/api/v4/pdp/get`) with pure-Python `if-none-match-` (0 Qiling)."""
+        shop_val: int | str = int(shop_id) if shop_id.isdigit() else shop_id
+        item_val: int | str = int(item_id) if item_id.isdigit() else item_id
+        # Alphabetical query params per 01_mall_pdp_get.md
+        params: dict[str, Any] = {
+            "_pft": 536870911,
+            "apm_fs": "true",
+            "apm_p": "7",
+            "apm_pid": "shopee/@shopee-rn/product-page/PRODUCT_PAGE",
+            "apm_ts": int(time.time() * 1000),
+            "incoming_pdp_page_scenario": 0,
+            "incoming_pdp_page_source": 0,
+            "item_id": item_val,
+            "pdp_source": 0,
+            "pdp_type": 0,
+            "shop_id": shop_val,
+            "tz_offset_in_minutes": 420,
+        }
+        qs = urlencode(params)
+        url = f"https://mall.shopee.vn/api/v4/pdp/get?{qs}"
+        if_none_match = calc_pdp_if_none_match(qs)
+
+        raw_cookie = ""
+        proxy_url = ""
+        egress_mode: Literal["pc_tunnel", "proxy"] = "proxy"
+        if account is not None:
+            raw_cookie, proxy_url, egress_mode, _ = _account_request_context(account)
+
+        cookie_parts = [p for p in (raw_cookie.strip(), "language=vi", "shopee_app_version=38527") if p]
+        cookie_val = "; ".join(cookie_parts)
+        m_csrf = re.search(r"csrftoken=([^;\s]+)", cookie_val)
+        csrf_token = m_csrf.group(1) if m_csrf else ""
+
+        headers: list[tuple[str, str]] = [
+            ("Host", "mall.shopee.vn"),
+            ("User-Agent", "okhttp/3.12.4 app_type=1 platform=native_android os_ver=34 appver=38527"),
+            ("Content-Type", "application/json; charset=UTF-8"),
+            ("X-API-SOURCE", "rn"),
+            ("x-shopee-language", "vi"),
+            ("x-sap-type", "Set-Cookie"),
+            ("X-CSRFToken", csrf_token),
+            ("client-info", "device_id=95352996d50ca3be;device_model=SM-S908U1;os=0;os_version=34;client_version=38527"),
+            ("Client-Request-Id", f"{uuid.uuid4()}.10"),
+            ("language", "vi"),
+            ("x-shopee-client-timezone", "Asia/Ho_Chi_Minh"),
+            ("if-none-match-", if_none_match),
+            ("af-ac-cli-id", PDP_AF_AC_CLI_ID),
+            ("Cookie", cookie_val),
+        ]
+
+        resp = await self._gateway._egress.request(
+            user_id=user.id,
+            egress_mode=egress_mode,
+            method="GET",
+            url=url,
+            headers=headers,
+            body_bytes=None,
+            tls_profile="okhttp4_h1",
+            proxy_url=proxy_url or None,
+            target_machine_id=target_machine_id,
+            follow_redirects=False,
+            timeout_sec=15.0,
+        )
+        if resp.status_code != 200:
+            return []
+        try:
+            payload = resp.json()
+        except Exception:
+            return []
+        if not isinstance(payload, dict):
+            return []
+        data_obj = _as_dict(payload.get("data"))
+        item_obj = _as_dict(data_obj.get("item")) or _as_dict(payload.get("item"))
+        return extract_shopee_images(item_obj)
+
     async def _upsert_candidates_and_matches(
         self,
         session: AsyncSession,
@@ -771,39 +994,45 @@ class MatcherEngine:
         now = datetime.now(UTC)
         async with with_tenant_tx(session, user.id):
             for cand in candidates:
-                sp_stmt = (
-                    pg_insert(ShopeeProduct)
-                    .values(
-                        user_id=user.id,
-                        external_id=cand.external_id,
-                        item_id=cand.item_id,
-                        shop_id=cand.shop_id,
-                        shop_name=cand.shop_name,
-                        is_mall=cand.is_mall,
-                        title=cand.title,
-                        price_vnd=cand.price_vnd,
-                        sold_count=cand.sold_count,
-                        rating_star=Decimal(str(cand.rating_star)),
-                        comm_rate=Decimal(str(cand.comm_rate)),
-                        offer_link=cand.offer_link,
-                        image_url=cand.image_url,
-                        updated_at=now,
-                    )
-                    .on_conflict_do_update(
-                        index_elements=["user_id", "external_id"],
-                        set_={
-                            "title": cand.title,
-                            "price_vnd": cand.price_vnd,
-                            "sold_count": cand.sold_count,
-                            "rating_star": Decimal(str(cand.rating_star)),
-                            "comm_rate": Decimal(str(cand.comm_rate)),
-                            "offer_link": cand.offer_link,
-                            "image_url": cand.image_url,
-                            "updated_at": now,
-                        },
-                    )
-                    .returning(ShopeeProduct.id)
+                cand_images = cand.images or ([cand.image_url] if cand.image_url else [])
+                base_insert = pg_insert(ShopeeProduct).values(
+                    user_id=user.id,
+                    external_id=cand.external_id,
+                    item_id=cand.item_id,
+                    shop_id=cand.shop_id,
+                    shop_name=cand.shop_name,
+                    is_mall=cand.is_mall,
+                    title=cand.title,
+                    price_vnd=cand.price_vnd,
+                    sold_count=cand.sold_count,
+                    rating_star=Decimal(str(cand.rating_star)),
+                    comm_rate=Decimal(str(cand.comm_rate)),
+                    offer_link=cand.offer_link,
+                    image_url=cand.image_url,
+                    images_json=cand_images[:MAX_SHOPEE_PRODUCT_IMAGES],
+                    updated_at=now,
                 )
+                sp_stmt = base_insert.on_conflict_do_update(
+                    index_elements=["user_id", "external_id"],
+                    set_={
+                        "title": cand.title,
+                        "price_vnd": cand.price_vnd,
+                        "sold_count": cand.sold_count,
+                        "rating_star": Decimal(str(cand.rating_star)),
+                        "comm_rate": Decimal(str(cand.comm_rate)),
+                        "offer_link": cand.offer_link,
+                        "image_url": cand.image_url,
+                        "images_json": case(
+                            (
+                                func.jsonb_array_length(ShopeeProduct.images_json)
+                                > func.jsonb_array_length(base_insert.excluded.images_json),
+                                ShopeeProduct.images_json,
+                            ),
+                            else_=base_insert.excluded.images_json,
+                        ),
+                        "updated_at": now,
+                    },
+                ).returning(ShopeeProduct.id)
                 sp_id = (await session.execute(sp_stmt)).scalar_one()
 
                 if tiktok_product is not None:
@@ -965,6 +1194,12 @@ class MatcherEngine:
                     existing.comm_rate = max(existing.comm_rate, c.comm_rate)
                     if c.offer_link:
                         existing.offer_link = c.offer_link
+                    if c.images:
+                        merged_imgs = list(existing.images)
+                        for u in c.images:
+                            if u not in merged_imgs and len(merged_imgs) < MAX_SHOPEE_PRODUCT_IMAGES:
+                                merged_imgs.append(u)
+                        existing.images = merged_imgs
                     existing.confidence = round(min(1.0, existing.image_score * 0.6 + c.text_score * 0.4), 4)
                     existing.source = "hybrid"
                 else:
