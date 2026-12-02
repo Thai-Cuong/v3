@@ -124,7 +124,7 @@ function makeAccount(overrides: Partial<ShopeeAccountRow> = {}): ShopeeAccountRo
     timeline_has_more: false,
     timeline_next_cursor: '',
     unread_notifications: 2,
-    mcn_id: 'mcn_77',
+    mcn_id: '770088',
     mcn_name: 'MCN Top Studio',
     mcn_status: 'pending',
     mcn_fee_rate: 5,
@@ -477,8 +477,9 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
 
     let copyCookieCalls = 0
     let precheckCalls = 0
-    let mcnReplyCalls = 0
-    let markReadCalls = 0
+    let mcnReplyPayload: Record<string, unknown> | null = null
+    let markReadBodyRaw: string | null = null
+    let notificationsRefreshCalls = 0
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -497,7 +498,8 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
           },
           finance: {
             mcn_pending: [
-              { mcn_id: 'mcn_77', mcn_name: 'MCN Top Studio', request_id: 'req_9', request_type: '1', fee_rate: 5 },
+              { mcn_id: '770088', mcn_name: 'MCN Top Studio', request_id: '991122', request_type: '1', fee_rate: 5 },
+              { mcn_id: 'invalid_non_numeric', mcn_name: 'Invalid MCN', request_id: 'bad_req', request_type: '1' },
             ],
           },
           permissions: {},
@@ -520,8 +522,8 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
         return jsonResp({ account: acc, cookie_status: 'LIVE', cookie_error: '', precheck_ready: true, requests_made: 3 })
       }
       if (url === '/api/v3/accounts/acc-drawer/mcn-reply' && method === 'POST') {
-        mcnReplyCalls += 1
-        return jsonResp({ ok: true, mcn_id: 'mcn_77', request_id: 'req_9', status_code: 200 })
+        mcnReplyPayload = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null
+        return jsonResp({ ok: true, mcn_id: '770088', request_id: '991122', status_code: 200 })
       }
       if (url.startsWith('/api/v3/accounts/acc-drawer/performance')) {
         return jsonResp({
@@ -532,6 +534,35 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
           gmv: 25000000,
           est_commission: 2500000,
           net_commission: 2100000,
+        })
+      }
+      if (url === '/api/v3/accounts/acc-drawer/notifications?refresh=true' && method === 'GET') {
+        notificationsRefreshCalls += 1
+        return jsonResp({
+          account_id: 'acc-drawer',
+          unread_count: 2,
+          items: [
+            {
+              action_id: 'n1',
+              action_cate: 1,
+              action_type: 1,
+              title: 'Thanh toán hoa hồng',
+              content: 'Hoa hồng tháng đã được duyệt.',
+              createtime: 1733000000,
+              is_unread: true,
+              url: '',
+            },
+            {
+              action_id: 'n2',
+              action_cate: 1,
+              action_type: 1,
+              title: 'Thông báo mới từ Shopee',
+              content: 'Đã cập nhật từ refresh=true.',
+              createtime: 1733003600,
+              is_unread: true,
+              url: '',
+            },
+          ],
         })
       }
       if (url === '/api/v3/accounts/acc-drawer/notifications' && method === 'GET') {
@@ -553,7 +584,7 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
         })
       }
       if (url === '/api/v3/accounts/acc-drawer/notifications/mark-read' && method === 'POST') {
-        markReadCalls += 1
+        markReadBodyRaw = typeof init?.body === 'string' ? init.body : null
         return jsonResp({ ok: true, marked_count: 1 })
       }
       if (url.startsWith('/api/v3/accounts/acc-drawer/videos') && method === 'GET') {
@@ -602,18 +633,35 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
     fireEvent.click(screen.getByTestId('full-precheck'))
     await waitFor(() => expect(precheckCalls).toBe(1))
 
+    // Only the valid numeric MCN invite is rendered; non-numeric invite is filtered out
+    expect(screen.getAllByTestId('mcn-invite-item')).toHaveLength(1)
     fireEvent.click(screen.getByTestId('mcn-reply-accept'))
-    await waitFor(() => expect(mcnReplyCalls).toBe(1))
+    await waitFor(() => {
+      expect(mcnReplyPayload).toMatchObject({
+        mcn_id: '770088',
+        request_id: '991122',
+        request_type: '1',
+        is_accept: true,
+      })
+    })
 
     // Tab 2: Performance
     fireEvent.click(screen.getByTestId('drawer-tab-performance'))
     expect(await screen.findByTestId('perf-orders')).toHaveTextContent('88')
 
-    // Tab 3: Notifications -> mark-read
+    // Tab 3: Notifications -> passive load (0 refresh=true), then explicit refresh=true & mark-read with JSON body {}
     fireEvent.click(screen.getByTestId('drawer-tab-notifications'))
     expect(await screen.findByText('Thanh toán hoa hồng')).toBeInTheDocument()
+    expect(notificationsRefreshCalls).toBe(0)
+
+    fireEvent.click(screen.getByTestId('refresh-notifications'))
+    expect(await screen.findByText('Thông báo mới từ Shopee')).toBeInTheDocument()
+    expect(notificationsRefreshCalls).toBe(1)
+
     fireEvent.click(screen.getByTestId('mark-notifications-read'))
-    await waitFor(() => expect(markReadCalls).toBe(1))
+    await waitFor(() => {
+      expect(markReadBodyRaw).toBe('{}')
+    })
 
     // Tab 4: Videos
     fireEvent.click(screen.getByTestId('drawer-tab-videos'))

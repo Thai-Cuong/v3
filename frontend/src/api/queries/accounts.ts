@@ -30,6 +30,7 @@ export type BulkDeleteAccountsRequest = components['schemas']['BulkDeleteAccount
 export type BulkDeleteAccountsResponse = components['schemas']['BulkDeleteAccountsResponse']
 export type McnReplyRequest = components['schemas']['McnReplyRequest']
 export type McnReplyResponse = components['schemas']['McnReplyResponse']
+export type MarkNotificationsReadRequest = components['schemas']['MarkNotificationsReadRequest']
 export type MarkNotificationsReadResponse = components['schemas']['MarkNotificationsReadResponse']
 export type DeleteAccountVideoResponse = components['schemas']['DeleteAccountVideoResponse']
 export type AccountPerfRange = AccountPerformanceResponse['range']
@@ -246,9 +247,9 @@ export function useFullPrecheckAccount() {
 
 export function useSyncAccount() {
   const qc = useQueryClient()
-  return useMutation<AccountCheckResponse, Error, string>({
+  return useMutation<ShopeeAccountRow, Error, string>({
     mutationFn: (accountId) =>
-      apiRequest<AccountCheckResponse>(`/accounts/${encodeURIComponent(accountId)}/sync`, {
+      apiRequest<ShopeeAccountRow>(`/accounts/${encodeURIComponent(accountId)}/sync`, {
         method: 'POST',
       }),
     onSuccess: () => {
@@ -285,16 +286,43 @@ export function useMcnReply() {
   })
 }
 
+export function useRefreshAccountNotifications() {
+  const qc = useQueryClient()
+  return useMutation<AccountNotificationsResponse, Error, string>({
+    mutationFn: (accountId) =>
+      apiRequest<AccountNotificationsResponse>(
+        `/accounts/${encodeURIComponent(accountId)}/notifications?refresh=true`
+      ),
+    onSuccess: (data, accountId) => {
+      qc.setQueryData<AccountNotificationsResponse>(
+        ACCOUNTS_QUERY_KEYS.notifications(accountId),
+        data
+      )
+      void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.detail(accountId) })
+      void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.list })
+    },
+  })
+}
+
 export function useMarkNotificationsRead() {
   const qc = useQueryClient()
-  return useMutation<MarkNotificationsReadResponse, Error, string>({
-    mutationFn: (accountId) =>
-      apiRequest<MarkNotificationsReadResponse>(
+  return useMutation<
+    MarkNotificationsReadResponse,
+    Error,
+    string | { accountId: string; body?: MarkNotificationsReadRequest }
+  >({
+    mutationFn: (arg) => {
+      const accountId = typeof arg === 'string' ? arg : arg.accountId
+      const payload: MarkNotificationsReadRequest =
+        typeof arg === 'string' ? {} : (arg.body ?? {})
+      return apiRequest<MarkNotificationsReadResponse>(
         `/accounts/${encodeURIComponent(accountId)}/notifications/mark-read`,
         {
           method: 'POST',
+          body: payload,
         }
-      ),
+      )
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
     },

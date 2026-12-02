@@ -23,6 +23,7 @@ import {
   useFullPrecheckAccount,
   useMarkNotificationsRead,
   useMcnReply,
+  useRefreshAccountNotifications,
   useSyncAccount,
   type AccountPerfRange,
 } from '@/api/queries/accounts'
@@ -82,10 +83,11 @@ function cookieStatusLabel(status: string | undefined): { label: string; tone: '
   }
 }
 
+const DIGITS_ONLY_RE = /^\d+$/
+
 function extractMcnInvites(
   finance?: Record<string, unknown>,
-  permissions?: Record<string, unknown>,
-  fallbackMcn?: { mcn_id?: string; mcn_name?: string; mcn_pending_count?: number }
+  permissions?: Record<string, unknown>
 ): ParsedMcnInvite[] {
   const rawList =
     (Array.isArray(finance?.mcn_pending) ? finance.mcn_pending : null) ??
@@ -98,27 +100,24 @@ function extractMcnInvites(
     const rec = item as Record<string, unknown>
     const basic = (rec.mcnBasicInfo as Record<string, unknown> | undefined) ?? {}
     const detail = (rec.invitationDetail as Record<string, unknown> | undefined) ?? {}
-    const mcnId = String(rec.mcn_id ?? basic.mcnId ?? '')
-    const requestId = String(rec.request_id ?? detail.requestId ?? '')
-    if (!mcnId && !requestId) continue
+    const mcnId = String(rec.mcn_id ?? basic.mcnId ?? '').trim()
+    const requestId = String(rec.request_id ?? detail.requestId ?? '').trim()
+    if (!DIGITS_ONLY_RE.test(mcnId) || !DIGITS_ONLY_RE.test(requestId)) continue
     parsed.push({
-      mcn_id: mcnId || 'mcn',
+      mcn_id: mcnId,
       mcn_name: String(rec.mcn_name ?? basic.mcnName ?? `MCN #${mcnId}`),
-      request_id: requestId || 'req',
-      request_type: String(rec.request_type ?? detail.requestType ?? '1'),
-      fee_rate: typeof rec.fee_rate === 'number' ? rec.fee_rate : typeof detail.feeRate === 'number' ? detail.feeRate : undefined,
+      request_id: requestId,
+      request_type: String(rec.request_type ?? detail.requestType ?? '1').trim() || '1',
+      fee_rate:
+        typeof rec.fee_rate === 'number'
+          ? rec.fee_rate
+          : typeof detail.feeRate === 'number'
+            ? detail.feeRate
+            : undefined,
       message: typeof rec.message === 'string' ? rec.message : undefined,
     })
   }
 
-  if (parsed.length === 0 && (fallbackMcn?.mcn_pending_count ?? 0) > 0 && fallbackMcn?.mcn_id) {
-    parsed.push({
-      mcn_id: fallbackMcn.mcn_id,
-      mcn_name: fallbackMcn.mcn_name || `MCN #${fallbackMcn.mcn_id}`,
-      request_id: fallbackMcn.mcn_id,
-      request_type: '1',
-    })
-  }
   return parsed
 }
 
@@ -152,6 +151,7 @@ export default function AccountDetailDrawer({
   const fullPrecheckMutation = useFullPrecheckAccount()
   const syncMutation = useSyncAccount()
   const mcnReplyMutation = useMcnReply()
+  const refreshNotificationsMutation = useRefreshAccountNotifications()
   const markReadMutation = useMarkNotificationsRead()
   const deleteVideoMutation = useDeleteAccountVideo()
 
@@ -166,13 +166,8 @@ export default function AccountDetailDrawer({
   }, [acc?.perf_range])
 
   const mcnInvites = useMemo(
-    () =>
-      extractMcnInvites(detail?.finance, detail?.permissions, {
-        mcn_id: acc?.mcn_id,
-        mcn_name: acc?.mcn_name,
-        mcn_pending_count: acc?.mcn_pending_count,
-      }),
-    [detail?.finance, detail?.permissions, acc?.mcn_id, acc?.mcn_name, acc?.mcn_pending_count]
+    () => extractMcnInvites(detail?.finance, detail?.permissions),
+    [detail?.finance, detail?.permissions]
   )
 
   const handleCopyCookie = async () => {
@@ -240,10 +235,23 @@ export default function AccountDetailDrawer({
     }
   }
 
+  const handleRefreshNotifications = async () => {
+    if (!accountId) return
+    try {
+      const res = await refreshNotificationsMutation.mutateAsync(accountId)
+      pushToast(
+        'success',
+        `Đã tải mới ${res.items?.length ?? 0} thông báo (${res.unread_count} chưa đọc).`
+      )
+    } catch (err) {
+      pushToast('error', formatAccountApiError(err))
+    }
+  }
+
   const handleMarkNotificationsRead = async () => {
     if (!accountId) return
     try {
-      const res = await markReadMutation.mutateAsync(accountId)
+      const res = await markReadMutation.mutateAsync({ accountId, body: {} })
       pushToast('success', `Đã đánh dấu ${res.marked_count} thông báo là đã đọc.`)
     } catch (err) {
       pushToast('error', formatAccountApiError(err))
@@ -536,20 +544,32 @@ export default function AccountDetailDrawer({
               {/* TAB 3: Thông báo */}
               {tab === 'notifications' && (
                 <div className="flex flex-col gap-3" data-testid="drawer-panel-notifications">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-[13px] font-semibold text-ink">
                       Thông báo từ Shopee ({notificationsQuery.data?.unread_count ?? 0} chưa đọc)
                     </div>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-testid="mark-notifications-read"
-                      loading={markReadMutation.isPending}
-                      onClick={() => void handleMarkNotificationsRead()}
-                    >
-                      <CheckCheck className="h-3.5 w-3.5" />
-                      Đánh dấu tất cả đã đọc
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid="refresh-notifications"
+                        loading={refreshNotificationsMutation.isPending}
+                        onClick={() => void handleRefreshNotifications()}
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        Làm mới
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="mark-notifications-read"
+                        loading={markReadMutation.isPending}
+                        onClick={() => void handleMarkNotificationsRead()}
+                      >
+                        <CheckCheck className="h-3.5 w-3.5" />
+                        Đánh dấu tất cả đã đọc
+                      </Button>
+                    </div>
                   </div>
 
                   {notificationsQuery.isPending ? (
