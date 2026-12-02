@@ -41,7 +41,12 @@ from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokVideo
 from app.services.caption_builder import build_publish_caption
-from app.services.egress_client import EgressClient, EgressResponse
+from app.services.egress_client import EgressClient, EgressResponse, TunnelHubProtocol
+from app.services.media_gc import (
+    is_missing_local_asset_error,
+    prune_superseded_renders_for_completed_job,
+    trigger_missing_asset_sync,
+)
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.shopee_gateway import ShopeeGateway, get_shopee_gateway
 from app.services.shopee_headers import (
@@ -480,6 +485,11 @@ class PublishExecutor:
 
     def _get_session_factory(self) -> async_sessionmaker[AsyncSession]:
         return self._session_factory or get_session_factory()
+
+    def _get_gc_tunnel(self) -> TunnelHubProtocol:
+        if self._execution_mode == "worker":
+            return _WorkerTunnelAdapter(self._tunnel_proxy_client)
+        return self._tunnel_hub or get_tunnel_hub()
 
     async def _dispatch_desktop(
         self,
@@ -2137,6 +2147,16 @@ class PublishExecutor:
             )
             steps_completed.append("08_post_create")
 
+            # M1: Best-effort prune superseded renders once this PublishJob completes
+            if job_video_id:
+                await prune_superseded_renders_for_completed_job(
+                    session,
+                    user_id,
+                    tiktok_video_id=job_video_id,
+                    job_local_asset_id=resolved_asset_id,
+                    tunnel=self._get_gc_tunnel(),
+                )
+
             await self._emit_progress(
                 user_id=user_id,
                 job_id=job_id,
@@ -2163,11 +2183,27 @@ class PublishExecutor:
         except (TunnelOfflineError, TunnelRpcError, AppError) as exc:
             err_code = exc.code if isinstance(exc, AppError) else "DESKTOP_ERROR"
             err_msg = exc.message if isinstance(exc, AppError) else str(exc)
+            missing_asset = is_missing_local_asset_error(err_msg)
+            if missing_asset and current_checkpoint != "PUBLISH_SENT":
+                err_code = "LOCAL_ASSET_MISSING"
+                err_msg = (
+                    f"Tệp video cục bộ không còn tồn tại trên máy tính ({err_msg}). "
+                    "Hệ thống đã tự động đồng bộ lại trạng thái thư viện."
+                )
+                if self._execution_mode != "worker":
+                    await trigger_missing_asset_sync(
+                        self._tunnel_hub or get_tunnel_hub(),
+                        user_id=user_id,
+                        machine_id=target_machine_id,
+                        realtime_hub=self._realtime_hub,
+                        session_factory=self._get_session_factory(),
+                    )
             if current_checkpoint == "PUBLISH_SENT":
                 target_status = "OUTCOME_UNKNOWN"
                 retry_at = None
             elif (
                 not dry_run
+                and not missing_asset
                 and current_checkpoint == "CLAIMED"
                 and (job_attempt_count + 1) < 3
                 and err_code in ("DESKTOP_OFFLINE", "DESKTOP_RPC_TIMEOUT")

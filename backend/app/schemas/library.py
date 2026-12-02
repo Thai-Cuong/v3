@@ -53,6 +53,7 @@ class LibraryVideoListResponse(BaseModel):
 
 class RefreshVideoUrlRequest(BaseModel):
     target_machine_id: str | None = Field(default=None, max_length=128)
+    force_page_refetch: bool = True
 
 
 class RefreshVideoUrlResponse(BaseModel):
@@ -61,6 +62,9 @@ class RefreshVideoUrlResponse(BaseModel):
     play_api_url: str = ""
     http_status: int = 302
     followed_redirects: bool = False
+    cover_url: str = ""
+    products_refreshed: int = 0
+    refreshed_via: str = "play_api"
 
 
 class DownloadJobItem(BaseModel):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import uuid
 from datetime import UTC, datetime
@@ -33,6 +34,11 @@ from app.schemas.studio import (
     UpdateMixPresetRequest,
 )
 from app.services.egress_client import TunnelHubProtocol
+from app.services.media_gc import (
+    is_missing_local_asset_error,
+    prune_superseded_renders,
+    trigger_missing_asset_sync,
+)
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.tunnel_hub import get_tunnel_hub
 
@@ -350,6 +356,13 @@ async def _run_mix_for_video(
                 db_vid.updated_at = now
             await session.flush()
         await session.commit()
+        if is_missing_local_asset_error(err_msg):
+            await trigger_missing_asset_sync(
+                tunnel,
+                user_id=user.id,
+                machine_id=target_machine_id,
+                realtime_hub=realtime,
+            )
         await realtime.emit(
             user.id,
             "mix.progress",
@@ -434,6 +447,16 @@ async def _run_mix_for_video(
             db_vid.updated_at = done_at
         await session.flush()
     await session.commit()
+
+    # M1: Best-effort prune superseded renders on online PCs (protects active PublishJobs, keeps render_jobs)
+    with contextlib.suppress(Exception):
+        await prune_superseded_renders(
+            session,
+            user.id,
+            video_id=video.video_id,
+            keep_asset_id=out_asset_id,
+            tunnel=tunnel,
+        )
 
     await realtime.emit(
         user.id,

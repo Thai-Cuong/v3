@@ -198,7 +198,7 @@ export default function SettingsPage() {
       pushToast(
         res.ok ? 'success' : 'warning',
         res.message ||
-          `Đã dọn ${res.parts_removed} tệp tạm, ${res.renders_removed} bản render (${fmtBytes(res.freed_bytes)}).`
+          `Đã dọn ${res.parts_removed} tệp tạm, ${res.renders_removed} bản Mix cũ (${fmtBytes(res.freed_bytes)}).`
       )
       setConfirmCleanupOpen(false)
     } catch (err) {
@@ -499,7 +499,7 @@ export default function SettingsPage() {
               loading={cleanupMut.isPending}
               onClick={() => setConfirmCleanupOpen(true)}
             >
-              <Trash2 className="h-3.5 w-3.5" /> Dọn tệp tạm PC
+              <Trash2 className="h-3.5 w-3.5" /> Dọn tệp tạm & Mix cũ PC
             </Button>
           </>
         }
@@ -594,8 +594,8 @@ export default function SettingsPage() {
       <ConfirmDialog
         open={confirmCleanupOpen}
         onOpenChange={setConfirmCleanupOpen}
-        title="Dọn tệp tạm trên máy tính (PC)?"
-        description="Gửi lệnh dọn các tệp tải dở (.part) và bản render cũ tới ứng dụng ShopeeVideo.exe đang trực tuyến."
+        title="Dọn tệp tạm & Mix cũ trên máy tính (PC)?"
+        description="Gửi lệnh dọn các tệp tải dở (.part) và bản Mix cũ tới ShopeeVideo.exe. Giữ an toàn toàn bộ video đang có lịch hẹn đăng bài; tự đồng bộ lại trạng thái thư viện sau khi dọn."
         confirmLabel="Dọn ngay"
         loading={cleanupMut.isPending}
         onConfirm={handleCleanupStorage}

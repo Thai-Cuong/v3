@@ -34,6 +34,17 @@ from app.services.shopee_headers import DEFAULT_DEVICE_SDK, DeviceInfo, HeaderGr
 MATCH_CACHE_TTL_SEC = 1200  # 20 minutes per TC-5.1
 MAX_CONFIRMED_MATCHES = 5   # Max 5 Shopee products per TikTok product per TC-5.2
 COMMISSION_BATCH_SIZE = 20
+RECOVERABLE_IMAGE_FETCH_STATUSES: frozenset[int] = frozenset({401, 403, 404, 410})
+
+
+def is_image_fetch_recoverable_error(exc: Exception) -> bool:
+    """Return True when `fetch_image_from_url` failed with HTTP 401/403/404/410 (shop changed/deleted product image)."""
+    if not isinstance(exc, AppError) or not isinstance(exc.details, dict):
+        return False
+    if not exc.details.get("image_url"):
+        return False
+    status = exc.details.get("status_code")
+    return isinstance(status, int) and status in RECOVERABLE_IMAGE_FETCH_STATUSES
 
 _WORD_RE = re.compile(r"[0-9a-zA-ZÀ-ỹ]+")
 
