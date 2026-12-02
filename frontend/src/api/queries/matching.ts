@@ -19,6 +19,8 @@ export type RejectMatchesRequest = components['schemas']['RejectMatchesRequest']
 export type SaveMatchShopeeItem = components['schemas']['SaveMatchShopeeItem']
 export type SaveProductMatchesRequest = components['schemas']['SaveProductMatchesRequest']
 export type SaveProductMatchesResponse = components['schemas']['SaveProductMatchesResponse']
+export type RefreshProductMediaRequest = components['schemas']['RefreshProductMediaRequest']
+export type RefreshProductMediaResponse = components['schemas']['RefreshProductMediaResponse']
 
 export interface MatchingTableParams {
   page?: number
@@ -212,6 +214,33 @@ export function useSaveProductMatches() {
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: MATCHING_QUERY_KEYS.root })
       void qc.invalidateQueries({ queryKey: ['library'] })
+    },
+  })
+}
+
+export function useRefreshProductMedia() {
+  const qc = useQueryClient()
+  return useMutation<
+    RefreshProductMediaResponse,
+    Error,
+    string | { productId: string; targetMachineId?: string }
+  >({
+    mutationFn: (input) => {
+      const productId = typeof input === 'string' ? input : input.productId
+      const targetMachineId = typeof input === 'string' ? undefined : input.targetMachineId
+      const body: RefreshProductMediaRequest = targetMachineId
+        ? { target_machine_id: targetMachineId }
+        : {}
+      return apiRequest<RefreshProductMediaResponse>(
+        `/matching/products/${encodeURIComponent(productId)}/refresh-media`,
+        {
+          method: 'POST',
+          body,
+        }
+      )
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: MATCHING_QUERY_KEYS.root })
     },
   })
 }

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiRequest } from '@/api/client'
 import type { components } from '@/api/schema'
 import { AUTH_ME_QUERY_KEY } from './auth'
+import { MATCHING_QUERY_KEYS } from './matching'
 
 export type LibraryVideoItem = components['schemas']['LibraryVideoItem']
 export type LibraryVideoListResponse = components['schemas']['LibraryVideoListResponse']
@@ -102,7 +103,7 @@ export function useRefreshLibraryVideoUrl() {
   return useMutation<
     RefreshVideoUrlResponse,
     Error,
-    { videoId: string; body?: RefreshVideoUrlRequest }
+    { videoId: string; body?: Partial<RefreshVideoUrlRequest> }
   >({
     mutationFn: ({ videoId, body }) =>
       apiRequest<RefreshVideoUrlResponse>(
@@ -114,6 +115,7 @@ export function useRefreshLibraryVideoUrl() {
       ),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: LIBRARY_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: MATCHING_QUERY_KEYS.root })
       void qc.invalidateQueries({ queryKey: AUTH_ME_QUERY_KEY })
     },
   })

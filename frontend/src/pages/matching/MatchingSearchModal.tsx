@@ -6,6 +6,7 @@ import {
   Database,
   Image as ImageIcon,
   Percent,
+  RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
@@ -13,6 +14,7 @@ import {
   Type,
 } from 'lucide-react'
 import {
+  useRefreshProductMedia,
   useSaveProductMatches,
   useSearchMatchingProducts,
   type CropBoxSchema,
@@ -28,6 +30,26 @@ import { MAX_SELECTED_SHOPEE } from './MatchingCompareModal'
 export type ModalSearchMode = 'hybrid' | 'image' | 'text'
 
 const DEFAULT_CROP: CropBoxSchema = { x: 0, y: 0, w: 1, h: 1 }
+const PLACEHOLDER_SHOP_ICON_SUBSTR = '6805474799129724943shopify.png'
+
+function filterValidProductImages(rawImages: unknown, coverUrl?: string | null): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const pushValid = (u: unknown) => {
+    if (typeof u !== 'string') return
+    const trimmed = u.trim()
+    if (!trimmed || trimmed.includes(PLACEHOLDER_SHOP_ICON_SUBSTR) || seen.has(trimmed)) return
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  if (Array.isArray(rawImages)) {
+    for (const item of rawImages) pushValid(item)
+  }
+  if (out.length === 0) {
+    pushValid(coverUrl)
+  }
+  return out
+}
 
 function clamp01(n: number): number {
   if (!Number.isFinite(n)) return 0
@@ -74,6 +96,7 @@ export function MatchingSearchModal({
   const { pushToast } = useStudio()
   const searchMut = useSearchMatchingProducts()
   const saveMut = useSaveProductMatches()
+  const refreshMediaMut = useRefreshProductMedia()
 
   const [mode, setMode] = useState<ModalSearchMode>('hybrid')
   const [keyword, setKeyword] = useState('')
@@ -83,6 +106,8 @@ export function MatchingSearchModal({
   const [cacheHit, setCacheHit] = useState(false)
   const [selectedMap, setSelectedMap] = useState<Record<string, MatchedShopeeItem>>({})
   const [limitWarning, setLimitWarning] = useState('')
+  const [refreshedImages, setRefreshedImages] = useState<string[] | null>(null)
+  const [imgLoadError, setImgLoadError] = useState(false)
 
   // Interactive crop drag state
   const imgStageRef = useRef<HTMLDivElement>(null)
@@ -90,10 +115,9 @@ export function MatchingSearchModal({
 
   const images = useMemo(() => {
     if (!row) return []
-    const list = Array.isArray(row.images) && row.images.length > 0 ? row.images : []
-    if (list.length > 0) return list
-    return row.cover_url ? [row.cover_url] : []
-  }, [row])
+    if (refreshedImages !== null) return refreshedImages
+    return filterValidProductImages(row.images, row.cover_url)
+  }, [row, refreshedImages])
 
   useEffect(() => {
     if (!row) return
@@ -103,6 +127,8 @@ export function MatchingSearchModal({
     setCropBox(parseCropBox(row.crop_box))
     setCacheHit(false)
     setLimitWarning('')
+    setRefreshedImages(null)
+    setImgLoadError(false)
 
     const existing = Array.isArray(row.matches) ? row.matches : []
     setCandidates(existing)
@@ -115,8 +141,31 @@ export function MatchingSearchModal({
 
   const selectedList = useMemo(() => Object.values(selectedMap), [selectedMap])
   const atLimit = selectedList.length >= MAX_SELECTED_SHOPEE
-  const activeImageUrl = images[imageIndex] || row?.cover_url || ''
+  const activeImageUrl = images[imageIndex] || images[0] || ''
   const isCustomCrop = cropBox.x > 0 || cropBox.y > 0 || cropBox.w < 1 || cropBox.h < 1
+
+  useEffect(() => {
+    setImgLoadError(false)
+  }, [activeImageUrl, row?.product_id])
+
+  const handleRefreshMedia = async () => {
+    if (!row) return
+    try {
+      const res = await refreshMediaMut.mutateAsync(row.product_id)
+      const nextImages = filterValidProductImages(res?.images, res?.cover_url)
+      setRefreshedImages(nextImages)
+      setImageIndex(0)
+      setImgLoadError(false)
+      setCropBox(DEFAULT_CROP)
+      if (nextImages.length > 0) {
+        pushToast('success', `Đã làm mới ${nextImages.length} ảnh sản phẩm từ video gốc.`)
+      } else {
+        pushToast('warning', 'Không tìm thấy ảnh sản phẩm mới từ video gốc.')
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err))
+    }
+  }
 
   const getRelativePoint = (clientX: number, clientY: number) => {
     const el = imgStageRef.current
@@ -279,19 +328,32 @@ export function MatchingSearchModal({
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-[310px_1fr]">
           {/* Left: Interactive Crop Box & Search Controls */}
           <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
                 <Crop className="h-3.5 w-3.5 text-brand" /> Khoanh vùng ảnh tìm kiếm
               </span>
-              {isCustomCrop && (
+              <div className="flex items-center gap-2">
+                {isCustomCrop && (
+                  <button
+                    type="button"
+                    onClick={() => setCropBox(DEFAULT_CROP)}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-brand hover:underline"
+                  >
+                    <RotateCcw className="h-3 w-3" /> Toàn ảnh
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setCropBox(DEFAULT_CROP)}
-                  className="inline-flex items-center gap-1 text-[11.5px] font-medium text-brand hover:underline"
+                  data-testid="refresh-product-media-btn"
+                  disabled={refreshMediaMut.isPending}
+                  onClick={() => void handleRefreshMedia()}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-brand/40 hover:text-brand disabled:opacity-50"
+                  title="Lấy lại ảnh sản phẩm từ video TikTok gốc"
                 >
-                  <RotateCcw className="h-3 w-3" /> Toàn ảnh
+                  <RefreshCw className={cn('h-3 w-3', refreshMediaMut.isPending && 'animate-spin')} />
+                  Làm mới ảnh
                 </button>
-              )}
+              </div>
             </div>
 
             <div
@@ -303,11 +365,21 @@ export function MatchingSearchModal({
               onMouseLeave={handleStageMouseUp}
               className="relative aspect-square w-full cursor-crosshair select-none overflow-hidden rounded-xl border border-line bg-slate-950"
             >
-              <MediaThumb
-                src={activeImageUrl}
-                alt={row.title}
-                className="pointer-events-none h-full w-full object-contain"
-              />
+              {activeImageUrl && !imgLoadError ? (
+                <img
+                  src={activeImageUrl}
+                  alt={row.title}
+                  referrerPolicy="no-referrer"
+                  onLoad={() => setImgLoadError(false)}
+                  onError={() => setImgLoadError(true)}
+                  className="pointer-events-none h-full w-full bg-slate-900 object-contain"
+                />
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-surface-subtle p-4 text-center text-ink-faint">
+                  <ImageIcon className="h-7 w-7" />
+                  <span className="text-[11.5px] text-ink-muted">Chưa tải được ảnh sản phẩm</span>
+                </div>
+              )}
               <div
                 data-testid="crop-box-overlay"
                 style={{
@@ -319,6 +391,20 @@ export function MatchingSearchModal({
                 className="pointer-events-none absolute border-2 border-brand bg-brand/15 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)]"
               />
             </div>
+
+            {(imgLoadError || images.length === 0) && (
+              <div
+                role="alert"
+                data-testid="product-image-error-hint"
+                className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11.5px] leading-snug text-amber-900"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                <span>
+                  Ảnh sản phẩm không tải được (chủ shop có thể đã đổi ảnh) — bấm{' '}
+                  <strong>«Làm mới ảnh»</strong> để lấy lại từ video gốc.
+                </span>
+              </div>
+            )}
 
             <div className="flex items-center justify-between font-mono text-[11px] text-ink-muted">
               <span>

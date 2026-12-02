@@ -231,11 +231,11 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     expect(consoleWarnings).toEqual([])
   })
 
-  it('locks all 96 OpenAPI paths in schema.d.ts and enforces /api/v3/* only across Wave 3 modules', () => {
+  it('locks all 97 OpenAPI paths in schema.d.ts and enforces /api/v3/* only across Wave 3 modules', () => {
     const feRoot = path.resolve(__dirname, '../..')
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPathMatches = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPathMatches.length).toBe(96)
+    expect(topLevelPathMatches.length).toBe(97)
 
     for (const p of WAVE3_REQUIRED_PATHS) {
       expect(schemaText).toContain(`"${p}": {`)
