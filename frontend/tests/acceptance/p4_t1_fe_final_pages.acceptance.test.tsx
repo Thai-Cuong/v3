@@ -276,14 +276,14 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     expect(consoleWarnings).toEqual([])
   })
 
-  it('locks all 96 OpenAPI paths in schema.d.ts and enforces /api/v3/* across all Wave 4 modules', () => {
+  it('locks all 97 OpenAPI paths in schema.d.ts and enforces /api/v3/* across all Wave 4 modules', () => {
     expect(CANONICAL_39_SETTINGS).toHaveLength(39)
     expect(CANONICAL_6_SECTIONS).toHaveLength(6)
 
     const feRoot = path.resolve(__dirname, '../..')
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPathMatches = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPathMatches.length).toBe(96)
+    expect(topLevelPathMatches.length).toBe(97)
 
     for (const p of [...WAVE4_PUBLISHING_PATHS, ...WAVE4_SYSTEM_PATHS]) {
       expect(schemaText).toContain(`"${p}": {`)
@@ -1545,8 +1545,9 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     for (const svcName of ['PostgreSQL', 'Redis Queue', 'Redis Cache', 'Signer Pool', 'Desktop Companion', 'FFmpeg / FFprobe']) {
       expect(screen.getByText(svcName)).toBeInTheDocument()
     }
-    fireEvent.click(screen.getByRole('button', { name: /Dọn tệp tạm PC/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Dọn tệp tạm & Mix cũ PC/i }))
     const cleanupDialog = await screen.findByRole('dialog')
+    expect(cleanupDialog).toHaveTextContent(/Giữ an toàn toàn bộ video đang có lịch hẹn đăng bài/i)
     fireEvent.click(within(cleanupDialog).getByRole('button', { name: /Dọn ngay/i }))
     await waitFor(() => {
       expect(cleanupUrl).toContain('/api/v3/system/cleanup-storage?retention_days=21')
