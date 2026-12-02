@@ -239,9 +239,9 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
     renderWithProviders(<LibraryPage />)
 
     expect(screen.getByRole('heading', { name: 'Thư viện video' })).toBeInTheDocument()
-    // UI LOCK: MUST NOT have > 100K or Lượt xem dropdown filter
-    expect(screen.queryByText(/100K/i)).toBeNull()
-    expect(screen.queryByLabelText(/Lượt xem/i)).toBeNull()
+    // Wave 7: AI Studio Saved Views quick filters are present and Quick Run is removed
+    expect(screen.getByTestId('library-saved-views')).toBeInTheDocument()
+    expect(screen.queryByText(/Chạy nhanh/i)).toBeNull()
 
     await waitFor(() => {
       expect(screen.getByText('Máy ép chậm mini giá tốt')).toBeInTheDocument()
@@ -368,10 +368,11 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
     // Click Tìm trên Shopee
     fireEvent.click(within(dialog).getByRole('button', { name: /Tìm trên Shopee/i }))
 
-    // Verify redis-cache badge appears
+    // Wave 7 §1.1: redis-cache technical badge is hidden; wait for candidates to render
     await waitFor(() => {
-      expect(within(dialog).getByTestId('redis-cache-badge')).toBeInTheDocument()
+      expect(within(dialog).getByTestId(`candidate-${bigIds[0]}`)).toBeInTheDocument()
     })
+    expect(within(dialog).queryByText(/redis-cache/i)).toBeNull()
 
     // Select 5 candidates -> 6th candidate has aria-disabled=true, clicking it shows Vietnamese max-5 warning & blocks selection!
     for (let i = 0; i < 5; i++) {
@@ -511,8 +512,8 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
     expect(disabledMixBtn).toBeDisabled()
     expect(disabledMixBtn).toHaveAttribute('title', 'Cần tải MP4 về PC trước khi Mix')
 
-    // Open A/B Preview on MIXED video -> verify :17890 URLs on both <video> elements
-    fireEvent.click(screen.getByTitle('Xem trước A/B cục bộ (:17890)'))
+    // Open A/B Preview on MIXED video -> verify local preview URLs on both <video> elements (no :17890 jargon in title)
+    fireEvent.click(screen.getByTitle('So sánh Video gốc và Video đã Mix'))
     await waitFor(() => {
       const origVideo = screen.getByTestId('ab-video-original')
       const mixVideo = screen.getByTestId('ab-video-mixed')

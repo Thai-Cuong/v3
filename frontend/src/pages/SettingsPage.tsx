@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BellRing,
   CalendarClock,
   CheckCircle2,
   Clapperboard,
+  Cpu,
   HardDrive,
   RefreshCw,
   RotateCcw,
@@ -24,6 +25,7 @@ import {
   useTestWebhook,
   type SettingSchemaItem,
 } from '@/api/queries/system'
+import { CaptionVariableChips } from '@/components/CaptionVariableChips'
 import { DEFAULT_HASHTAGS, SHOPEE_CAPTION_MAX_LEN, formatShopeeCaption } from '@/shared/caption'
 import { useAuth } from '@/shared/authContext'
 import { cn, fmtBytes, fmtInt } from '@/shared/format'
@@ -42,13 +44,55 @@ import {
 
 type SettingVal = string | number | boolean
 
+function normalizeSectionName(section: string): string {
+  if (section === 'Đối sánh Shopee' || section === 'Đối sánh sản phẩm') {
+    return 'Ghép sản phẩm'
+  }
+  return section
+}
+
 const SECTION_ICONS: Record<string, React.ReactNode> = {
   'Thu thập TikTok': <Share2 className="h-4 w-4" />,
-  'Đối sánh Shopee': <Search className="h-4 w-4" />,
+  'Ghép sản phẩm': <Search className="h-4 w-4" />,
   'Video Mix & FFmpeg': <Clapperboard className="h-4 w-4" />,
   'Đăng & Lịch Shopee': <CalendarClock className="h-4 w-4" />,
   'Tài khoản Shopee': <Users className="h-4 w-4" />,
   'Lưu trữ & Cảnh báo': <HardDrive className="h-4 w-4" />,
+  'Hiệu năng & Tự động hóa': <Cpu className="h-4 w-4" />,
+}
+
+const CONCURRENCY_KEYS = new Set([
+  'download.max_concurrency',
+  'mix.max_concurrency',
+  'publish.max_concurrency',
+  'sync.max_concurrency',
+])
+
+const SETTING_FRIENDLY_LABELS: Record<string, { label: string; effect?: string }> = {
+  'download.max_concurrency': {
+    label: 'Số luồng tải video MP4 song song',
+    effect: 'Giới hạn số video tải đồng thời (1–8). Tăng quá cao trên máy cấu hình yếu có thể làm chậm CPU/mạng.',
+  },
+  'mix.max_concurrency': {
+    label: 'Số luồng Mix video song song',
+    effect: 'Giới hạn số video xử lý Mix đồng thời trên máy tính (1–6). Tăng quá cao trên máy cấu hình yếu có thể làm chậm CPU/mạng.',
+  },
+  'publish.max_concurrency': {
+    label: 'Số tài khoản Shopee đăng bài song song',
+    effect: 'Số tài khoản khác nhau được đăng cùng lúc (1–4). Mỗi tài khoản luôn chỉ đăng tuần tự từng bài một.',
+  },
+  'sync.max_concurrency': {
+    label: 'Số luồng quét kênh & đồng bộ song song',
+    effect: 'Số kênh TikTok hoặc tài khoản Shopee đồng bộ đồng thời (1–4).',
+  },
+  'pipeline.auto_prepare_on_match': {
+    label: 'Tự động tải & Mix video sau khi khóa sản phẩm',
+    effect: 'Khi xác nhận sản phẩm Shopee ở trang Ghép sản phẩm, tự động tải MP4 và Mix sẵn trên máy tính.',
+  },
+  'pipeline.auto_prepare_no_cart_videos': {
+    label: 'Tự chuẩn bị cả video không gắn giỏ hàng',
+    effect: 'Mở rộng luồng tự động tải và Mix cho cả video thường không có sản phẩm gắn giỏ.',
+  },
 }
 
 const ENUM_OPTION_LABELS: Record<string, Record<string, string>> = {
@@ -88,7 +132,7 @@ const ENUM_OPTION_LABELS: Record<string, Record<string, string>> = {
 }
 
 export default function SettingsPage() {
-  const { pushToast } = useAuth()
+  const { pushToast, privacyMode, togglePrivacyMode } = useAuth()
   const schemaQuery = useSettingsSchema()
   const valuesQuery = useSettingsValues()
   const diagQuery = useSystemDiagnostics()
@@ -96,16 +140,49 @@ export default function SettingsPage() {
   const cleanupMut = useCleanupStorage()
   const webhookMut = useTestWebhook()
 
-  const schemaItems = useMemo(() => schemaQuery.data?.items ?? [], [schemaQuery.data?.items])
+  const captionTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const versionClickTimesRef = useRef<number[]>([])
+
+  const schemaItems = useMemo(
+    () =>
+      (schemaQuery.data?.items ?? []).map((item) => {
+        const friendly = SETTING_FRIENDLY_LABELS[item.key]
+        return {
+          ...item,
+          section: normalizeSectionName(item.section),
+          label: friendly?.label ?? item.label.replace(/Đối sánh Shopee/gi, 'Ghép sản phẩm').replace(/Chiến dịch/gi, 'Lịch tự động'),
+          effect: friendly?.effect ?? item.effect?.replace(/Đối sánh Shopee/gi, 'Ghép sản phẩm').replace(/Chiến dịch/gi, 'Lịch tự động'),
+        }
+      }),
+    [schemaQuery.data?.items]
+  )
   const sections = useMemo(() => {
-    const fromApi = schemaQuery.data?.sections ?? []
-    if (fromApi.length > 0) return fromApi
+    const rawFromApi = (schemaQuery.data?.sections ?? []).map(normalizeSectionName)
     const order: string[] = []
+    for (const sec of rawFromApi) {
+      if (!order.includes(sec)) order.push(sec)
+    }
     for (const item of schemaItems) {
       if (!order.includes(item.section)) order.push(item.section)
     }
     return order
   }, [schemaQuery.data?.sections, schemaItems])
+
+  const handleVersionClick = (e: React.MouseEvent) => {
+    const now = Date.now()
+    const recent = versionClickTimesRef.current.filter((t) => now - t < 900)
+    recent.push(now)
+    versionClickTimesRef.current = recent
+    if (e.detail >= 3 || recent.length >= 3) {
+      versionClickTimesRef.current = []
+      const next = !privacyMode
+      togglePrivacyMode()
+      pushToast(
+        'info',
+        next ? 'Đã bật Chế độ Riêng tư (ẩn doanh thu & hoa hồng).' : 'Đã tắt Chế độ Riêng tư.'
+      )
+    }
+  }
 
   const savedValues = useMemo(
     () => (valuesQuery.data?.values ?? {}) as Record<string, SettingVal>,
@@ -181,7 +258,7 @@ export default function SettingsPage() {
         msg.includes('REVISION_CONFLICT')
       ) {
         setConflictMsg(
-          'Cài đặt đã bị thay đổi ở phiên khác (409 REVISION_CONFLICT). Vui lòng tải lại cài đặt mới nhất trước khi lưu.'
+          'Dữ liệu vừa thay đổi ở phiên khác, vui lòng tải lại cài đặt mới nhất trước khi lưu.'
         )
       }
       pushToast('error', msg)
@@ -257,7 +334,7 @@ export default function SettingsPage() {
       <PageHeader
         title="Cài đặt"
         count={schemaItems.length || undefined}
-        subtitle="Cấu hình 39 thông số vận hành chia theo 6 nhóm chuẩn, chẩn đoán dịch vụ và kiểm tra Webhook."
+        subtitle="Cấu hình thông số vận hành, giới hạn luồng song song, tự chuẩn bị video và kiểm tra hệ thống."
         actions={
           <>
             <Button
@@ -388,12 +465,19 @@ export default function SettingsPage() {
                       {item.effect && (
                         <p className="mt-0.5 text-[12.5px] text-ink-muted">{item.effect}</p>
                       )}
-                      <div className="mt-1 font-mono text-[11px] text-ink-faint">{item.key}</div>
 
                       {isCaptionTemplate && (
-                        <div className="mt-2 rounded-lg border border-line bg-surface-subtle/50 px-3 py-2 text-[12px] text-ink-secondary">
-                          Xem trước ({captionPreview.length}/{SHOPEE_CAPTION_MAX_LEN}):{' '}
-                          <span className="font-medium text-ink">{captionPreview.text}</span>
+                        <div className="mt-2 space-y-2">
+                          <CaptionVariableChips
+                            value={String(val)}
+                            textareaRef={captionTextareaRef}
+                            disabled={!item.editable}
+                            onChange={(next) => setDraftValue(item.key, next)}
+                          />
+                          <div className="rounded-lg border border-line bg-surface-subtle/50 px-3 py-2 text-[12px] text-ink-secondary">
+                            Xem trước ({captionPreview.length}/{SHOPEE_CAPTION_MAX_LEN}):{' '}
+                            <span className="font-medium text-ink">{captionPreview.text}</span>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -423,26 +507,60 @@ export default function SettingsPage() {
                           ))}
                         </Select>
                       ) : item.type === 'integer' || item.type === 'number' ? (
-                        <Input
-                          id={`setting-${item.key}`}
-                          type="number"
-                          disabled={!item.editable}
-                          step={item.step ?? (item.type === 'integer' ? 1 : 0.01)}
-                          min={item.bounds?.[0]}
-                          max={item.bounds?.[1]}
-                          value={String(val)}
-                          onChange={(e) => {
-                            const num =
-                              item.type === 'integer'
-                                ? parseInt(e.target.value, 10)
-                                : parseFloat(e.target.value)
-                            if (!Number.isNaN(num)) {
-                              setDraftValue(item.key, num)
-                            }
-                          }}
-                        />
+                        CONCURRENCY_KEYS.has(item.key) ? (
+                          <div className="flex items-center gap-3">
+                            <input
+                              type="range"
+                              aria-label={item.label}
+                              disabled={!item.editable}
+                              min={item.bounds?.[0] ?? 1}
+                              max={item.bounds?.[1] ?? 8}
+                              step={1}
+                              value={Number(val)}
+                              onChange={(e) => {
+                                const num = parseInt(e.target.value, 10)
+                                if (!Number.isNaN(num)) setDraftValue(item.key, num)
+                              }}
+                              className="h-2 flex-1 cursor-pointer accent-brand"
+                            />
+                            <Input
+                              id={`setting-${item.key}`}
+                              type="number"
+                              disabled={!item.editable}
+                              step={1}
+                              min={item.bounds?.[0] ?? 1}
+                              max={item.bounds?.[1] ?? 8}
+                              value={String(val)}
+                              onChange={(e) => {
+                                const num = parseInt(e.target.value, 10)
+                                if (!Number.isNaN(num)) setDraftValue(item.key, num)
+                              }}
+                              className="w-16 text-center font-mono"
+                            />
+                          </div>
+                        ) : (
+                          <Input
+                            id={`setting-${item.key}`}
+                            type="number"
+                            disabled={!item.editable}
+                            step={item.step ?? (item.type === 'integer' ? 1 : 0.01)}
+                            min={item.bounds?.[0]}
+                            max={item.bounds?.[1]}
+                            value={String(val)}
+                            onChange={(e) => {
+                              const num =
+                                item.type === 'integer'
+                                  ? parseInt(e.target.value, 10)
+                                  : parseFloat(e.target.value)
+                              if (!Number.isNaN(num)) {
+                                setDraftValue(item.key, num)
+                              }
+                            }}
+                          />
+                        )
                       ) : isCaptionTemplate ? (
                         <Textarea
+                          ref={captionTextareaRef}
                           id={`setting-${item.key}`}
                           disabled={!item.editable}
                           rows={3}
@@ -600,6 +718,19 @@ export default function SettingsPage() {
         loading={cleanupMut.isPending}
         onConfirm={handleCleanupStorage}
       />
+
+      <div className="flex items-center justify-end px-1 text-[11.5px] text-ink-faint">
+        <button
+          type="button"
+          data-testid="settings-version-trigger"
+          onClick={handleVersionClick}
+          className="cursor-default select-none font-mono transition-colors hover:text-ink-muted"
+          title="Phiên bản ứng dụng"
+        >
+          Shopee Video Studio {diag?.version ? `v${diag.version}` : 'v3.0'}
+          {privacyMode ? ' · Riêng tư' : ''}
+        </button>
+      </div>
     </div>
   )
 }

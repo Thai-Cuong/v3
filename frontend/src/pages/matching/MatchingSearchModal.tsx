@@ -1,35 +1,40 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  Camera,
   Check,
-  Crop,
-  Database,
   Image as ImageIcon,
+  LoaderCircle,
+  Maximize2,
   Percent,
   RefreshCw,
-  RotateCcw,
+  Scan,
   Search,
   Sparkles,
   Star,
   Type,
+  ZoomIn,
 } from 'lucide-react'
 import {
+  useDetectImageBoxes,
   useRefreshProductMedia,
   useSaveProductMatches,
   useSearchMatchingProducts,
   type CropBoxSchema,
+  type DetectedBoundingBox,
   type MatchedShopeeItem,
   type MatchingTableRow,
   type SaveMatchShopeeItem,
 } from '@/api/queries/matching'
-import { Button, Dialog, Input, MediaThumb, SegmentedControl, StatusText } from '@/components/ui'
+import { Button, Dialog, Input, MediaThumb, SegmentedControl, Select } from '@/components/ui'
 import { useStudio } from '@/shared/context'
 import { cn, fmtCompact, fmtVndFull } from '@/shared/format'
-import { MAX_SELECTED_SHOPEE } from './MatchingCompareModal'
+import { MAX_SELECTED_SHOPEE, type CompareModalState } from './MatchingCompareModal'
 
 export type ModalSearchMode = 'hybrid' | 'image' | 'text'
+export type ImageFrameMode = 'auto' | 'full'
+type CandidateSort = 'relevant' | 'commission' | 'sold'
 
-const DEFAULT_CROP: CropBoxSchema = { x: 0, y: 0, w: 1, h: 1 }
 const PLACEHOLDER_SHOP_ICON_SUBSTR = '6805474799129724943shopify.png'
 
 function filterValidProductImages(rawImages: unknown, coverUrl?: string | null): string[] {
@@ -48,21 +53,7 @@ function filterValidProductImages(rawImages: unknown, coverUrl?: string | null):
   if (out.length === 0) {
     pushValid(coverUrl)
   }
-  return out
-}
-
-function clamp01(n: number): number {
-  if (!Number.isFinite(n)) return 0
-  return Math.max(0, Math.min(1, Number(n.toFixed(4))))
-}
-
-function parseCropBox(raw: Record<string, unknown> | null | undefined): CropBoxSchema {
-  if (!raw) return DEFAULT_CROP
-  const x = clamp01(Number(raw.x ?? 0))
-  const y = clamp01(Number(raw.y ?? 0))
-  const w = Math.max(0.05, clamp01(Number(raw.w ?? 1)))
-  const h = Math.max(0.05, clamp01(Number(raw.h ?? 1)))
-  return { x, y, w: Math.min(w, 1 - x), h: Math.min(h, 1 - y) }
+  return out.slice(0, 9)
 }
 
 function itemKey(item: { item_id: string; shop_id: string }): string {
@@ -89,29 +80,36 @@ function toSaveItem(item: MatchedShopeeItem): SaveMatchShopeeItem {
 export function MatchingSearchModal({
   row,
   onClose,
+  onOpenCompare,
 }: {
   row: MatchingTableRow | null
   onClose: () => void
+  onOpenCompare?: (state: CompareModalState) => void
 }) {
   const { pushToast } = useStudio()
   const searchMut = useSearchMatchingProducts()
+  const detectMut = useDetectImageBoxes()
   const saveMut = useSaveProductMatches()
   const refreshMediaMut = useRefreshProductMedia()
 
-  const [mode, setMode] = useState<ModalSearchMode>('hybrid')
+  const [mode, setMode] = useState<ModalSearchMode>('image')
+  const [frameMode, setFrameMode] = useState<ImageFrameMode>('auto')
   const [keyword, setKeyword] = useState('')
   const [imageIndex, setImageIndex] = useState(0)
-  const [cropBox, setCropBox] = useState<CropBoxSchema>(DEFAULT_CROP)
+  const [detectedBoxes, setDetectedBoxes] = useState<DetectedBoundingBox[]>([])
+  const [activeBoxIndex, setActiveBoxIndex] = useState(0)
   const [candidates, setCandidates] = useState<MatchedShopeeItem[]>([])
-  const [cacheHit, setCacheHit] = useState(false)
   const [selectedMap, setSelectedMap] = useState<Record<string, MatchedShopeeItem>>({})
   const [limitWarning, setLimitWarning] = useState('')
   const [refreshedImages, setRefreshedImages] = useState<string[] | null>(null)
   const [imgLoadError, setImgLoadError] = useState(false)
+  const [hideZeroComm, setHideZeroComm] = useState(false)
+  const [candSort, setCandSort] = useState<CandidateSort>('relevant')
 
-  // Interactive crop drag state
-  const imgStageRef = useRef<HTMLDivElement>(null)
-  const [dragOrigin, setDragOrigin] = useState<{ x: number; y: number } | null>(null)
+  // Cache detected boxes per image URL so switching Full <-> Auto or switching Camera boxes keeps them intact
+  const boxesCacheRef = useRef<Record<string, DetectedBoundingBox[]>>({})
+  const detectMutRef = useRef(detectMut.mutateAsync)
+  detectMutRef.current = detectMut.mutateAsync
 
   const images = useMemo(() => {
     if (!row) return []
@@ -121,14 +119,16 @@ export function MatchingSearchModal({
 
   useEffect(() => {
     if (!row) return
-    setMode('hybrid')
+    setMode('image')
+    setFrameMode('auto')
     setKeyword(row.anchor_keyword || row.title || '')
     setImageIndex(row.selected_image_index || 0)
-    setCropBox(parseCropBox(row.crop_box))
-    setCacheHit(false)
+    setActiveBoxIndex(0)
     setLimitWarning('')
     setRefreshedImages(null)
     setImgLoadError(false)
+    setHideZeroComm(false)
+    setCandSort('relevant')
 
     const existing = Array.isArray(row.matches) ? row.matches : []
     setCandidates(existing)
@@ -142,90 +142,134 @@ export function MatchingSearchModal({
   const selectedList = useMemo(() => Object.values(selectedMap), [selectedMap])
   const atLimit = selectedList.length >= MAX_SELECTED_SHOPEE
   const activeImageUrl = images[imageIndex] || images[0] || ''
-  const isCustomCrop = cropBox.x > 0 || cropBox.y > 0 || cropBox.w < 1 || cropBox.h < 1
+  const activeBox =
+    frameMode === 'auto' && detectedBoxes.length > 0
+      ? detectedBoxes[activeBoxIndex] ?? detectedBoxes[0]
+      : null
+  const isStageLocked = searchMut.isPending || detectMut.isPending
 
   useEffect(() => {
     setImgLoadError(false)
   }, [activeImageUrl, row?.product_id])
 
+  // Automatically detect bounding boxes when opening modal or changing TikTok image in 'auto' mode
+  useEffect(() => {
+    if (!row || !activeImageUrl || frameMode !== 'auto') return
+    const cached = boxesCacheRef.current[activeImageUrl]
+    if (cached) {
+      setDetectedBoxes(cached)
+      setActiveBoxIndex((idx) => (idx < cached.length ? idx : 0))
+      return
+    }
+    let cancelled = false
+    void detectMutRef
+      .current({
+        image_url: activeImageUrl,
+        tiktok_product_id: row.product_id,
+        image_index: imageIndex,
+      })
+      .then((res) => {
+        if (cancelled) return
+        const boxes = Array.isArray(res?.boxes) ? res.boxes : []
+        boxesCacheRef.current[activeImageUrl] = boxes
+        setDetectedBoxes(boxes)
+        setActiveBoxIndex(0)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setDetectedBoxes([])
+        setActiveBoxIndex(0)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [row, activeImageUrl, imageIndex, frameMode])
+
+  const runSearch = useCallback(
+    async (opts?: {
+      modeOverride?: ModalSearchMode
+      cropOverride?: CropBoxSchema | null
+      useFullImage?: boolean
+    }) => {
+      if (!row) return
+      const resolvedMode = opts?.modeOverride ?? mode
+      const resolvedCrop: CropBoxSchema | null = opts?.useFullImage
+        ? null
+        : opts?.cropOverride !== undefined
+          ? opts.cropOverride
+          : frameMode === 'auto' && activeBox
+            ? { x: activeBox.x, y: activeBox.y, w: activeBox.w, h: activeBox.h }
+            : null
+
+      try {
+        const res = await searchMut.mutateAsync({
+          product_id: row.product_id,
+          mode: resolvedMode,
+          keyword: keyword.trim(),
+          image_url: activeImageUrl,
+          image_index: imageIndex,
+          crop_box: resolvedCrop,
+          limit: 20,
+        })
+        setCandidates(Array.isArray(res?.candidates) ? res.candidates : [])
+        pushToast('info', `Tìm thấy ${res?.candidates?.length ?? 0} sản phẩm Shopee.`)
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : String(err))
+      }
+    },
+    [row, mode, frameMode, activeBox, keyword, activeImageUrl, imageIndex, searchMut, pushToast]
+  )
+
+  const handleSelectCameraBox = (boxIdx: number) => {
+    if (isStageLocked) return
+    const targetBox = detectedBoxes[boxIdx]
+    if (!targetBox) return
+    setActiveBoxIndex(boxIdx)
+    setFrameMode('auto')
+    setMode('image')
+    void runSearch({
+      modeOverride: 'image',
+      cropOverride: {
+        x: targetBox.x,
+        y: targetBox.y,
+        w: targetBox.w,
+        h: targetBox.h,
+      },
+    })
+  }
+
+  const handleSwitchFrameMode = (nextMode: ImageFrameMode) => {
+    if (isStageLocked || nextMode === frameMode) return
+    setFrameMode(nextMode)
+    if (nextMode === 'full') {
+      void runSearch({ modeOverride: 'image', useFullImage: true })
+    } else if (detectedBoxes.length > 0) {
+      const box = detectedBoxes[activeBoxIndex] ?? detectedBoxes[0]
+      if (box) {
+        void runSearch({
+          modeOverride: 'image',
+          cropOverride: { x: box.x, y: box.y, w: box.w, h: box.h },
+        })
+      }
+    }
+  }
+
   const handleRefreshMedia = async () => {
-    if (!row) return
+    if (!row || isStageLocked) return
     try {
       const res = await refreshMediaMut.mutateAsync(row.product_id)
       const nextImages = filterValidProductImages(res?.images, res?.cover_url)
+      boxesCacheRef.current = {}
       setRefreshedImages(nextImages)
       setImageIndex(0)
+      setDetectedBoxes([])
+      setActiveBoxIndex(0)
       setImgLoadError(false)
-      setCropBox(DEFAULT_CROP)
       if (nextImages.length > 0) {
         pushToast('success', `Đã làm mới ${nextImages.length} ảnh sản phẩm từ video gốc.`)
       } else {
         pushToast('warning', 'Không tìm thấy ảnh sản phẩm mới từ video gốc.')
       }
-    } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  const getRelativePoint = (clientX: number, clientY: number) => {
-    const el = imgStageRef.current
-    if (!el) return { x: 0, y: 0 }
-    const rect = el.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 }
-    return {
-      x: clamp01((clientX - rect.left) / rect.width),
-      y: clamp01((clientY - rect.top) / rect.height),
-    }
-  }
-
-  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    const pt = getRelativePoint(e.clientX, e.clientY)
-    setDragOrigin(pt)
-    setCropBox({ x: pt.x, y: pt.y, w: 0.05, h: 0.05 })
-  }
-
-  const handleStageMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!dragOrigin) return
-    const pt = getRelativePoint(e.clientX, e.clientY)
-    const x = Math.min(dragOrigin.x, pt.x)
-    const y = Math.min(dragOrigin.y, pt.y)
-    const w = Math.max(0.05, Math.abs(pt.x - dragOrigin.x))
-    const h = Math.max(0.05, Math.abs(pt.y - dragOrigin.y))
-    setCropBox({
-      x: clamp01(x),
-      y: clamp01(y),
-      w: clamp01(Math.min(w, 1 - x)),
-      h: clamp01(Math.min(h, 1 - y)),
-    })
-  }
-
-  const handleStageMouseUp = () => {
-    if (dragOrigin) {
-      setDragOrigin(null)
-    }
-  }
-
-  const handleSearch = async () => {
-    if (!row) return
-    try {
-      const res = await searchMut.mutateAsync({
-        product_id: row.product_id,
-        mode,
-        keyword: keyword.trim(),
-        image_url: activeImageUrl,
-        image_index: imageIndex,
-        crop_box: isCustomCrop ? cropBox : null,
-        limit: 20,
-      })
-      setCandidates(Array.isArray(res?.candidates) ? res.candidates : [])
-      setCacheHit(Boolean(res?.cached))
-      pushToast(
-        'info',
-        res?.cached
-          ? `Tìm thấy ${res.candidates?.length ?? 0} sản phẩm từ redis-cache (0 quota).`
-          : `Tìm thấy ${res.candidates?.length ?? 0} sản phẩm Shopee.`
-      )
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err))
     }
@@ -263,19 +307,26 @@ export function MatchingSearchModal({
         productId: row.product_id,
         body: {
           items: selectedList.map(toSaveItem),
-          crop_box: isCustomCrop ? cropBox : null,
+          crop_box: activeBox ? { x: activeBox.x, y: activeBox.y, w: activeBox.w, h: activeBox.h } : null,
           selected_image_index: imageIndex,
         },
       })
-      pushToast(
-        'success',
-        `Đã lưu ${res.confirmed_count} sản phẩm Shopee cho sản phẩm TikTok ${row.product_id}.`
-      )
+      pushToast('success', `Đã lưu ${res.confirmed_count} sản phẩm Shopee.`)
       onClose()
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err))
     }
   }
+
+  const visibleCandidates = useMemo(() => {
+    const base = hideZeroComm ? candidates.filter((c) => (c.comm_rate || 0) > 0) : [...candidates]
+    if (candSort === 'commission') {
+      base.sort((a, b) => (b.comm_rate || 0) - (a.comm_rate || 0))
+    } else if (candSort === 'sold') {
+      base.sort((a, b) => (b.sold_count || 0) - (a.sold_count || 0))
+    }
+    return base
+  }, [candidates, hideZeroComm, candSort])
 
   return (
     <Dialog
@@ -284,9 +335,7 @@ export function MatchingSearchModal({
         if (!open) onClose()
       }}
       title="Tìm & Ghép sản phẩm Shopee"
-      description={
-        row ? `Sản phẩm TikTok: ${row.title} (ID: ${String(row.product_id)})` : undefined
-      }
+      description={row ? `Sản phẩm TikTok: ${row.title}` : undefined}
       size="xl"
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-3">
@@ -325,45 +374,72 @@ export function MatchingSearchModal({
       }
     >
       {row && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-[310px_1fr]">
-          {/* Left: Interactive Crop Box & Search Controls */}
+        <div
+          className="grid grid-cols-1 gap-5 lg:grid-cols-[310px_1fr]"
+          data-testid="matching-search-modal"
+        >
+          {/* Left: Auto-detect frame + Camera icons on image & Search controls */}
           <div className="flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
-                <Crop className="h-3.5 w-3.5 text-brand" /> Khoanh vùng ảnh tìm kiếm
-              </span>
-              <div className="flex items-center gap-2">
-                {isCustomCrop && (
-                  <button
-                    type="button"
-                    onClick={() => setCropBox(DEFAULT_CROP)}
-                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-brand hover:underline"
-                  >
-                    <RotateCcw className="h-3 w-3" /> Toàn ảnh
-                  </button>
+              <div
+                className={cn(
+                  'inline-flex rounded-lg border border-line bg-surface-subtle p-0.5',
+                  isStageLocked && 'pointer-events-none opacity-60'
                 )}
+              >
                 <button
                   type="button"
-                  data-testid="refresh-product-media-btn"
-                  disabled={refreshMediaMut.isPending}
-                  onClick={() => void handleRefreshMedia()}
-                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-brand/40 hover:text-brand disabled:opacity-50"
-                  title="Lấy lại ảnh sản phẩm từ video TikTok gốc"
+                  data-testid="frame-mode-auto"
+                  disabled={isStageLocked}
+                  onClick={() => handleSwitchFrameMode('auto')}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-semibold transition-colors',
+                    frameMode === 'auto'
+                      ? 'bg-surface text-brand shadow-sm'
+                      : 'text-ink-secondary hover:text-ink'
+                  )}
                 >
-                  <RefreshCw className={cn('h-3 w-3', refreshMediaMut.isPending && 'animate-spin')} />
-                  Làm mới ảnh
+                  <Scan className="h-3.5 w-3.5" />
+                  Tự bắt khung
+                </button>
+                <button
+                  type="button"
+                  data-testid="frame-mode-full"
+                  disabled={isStageLocked}
+                  onClick={() => handleSwitchFrameMode('full')}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-semibold transition-colors',
+                    frameMode === 'full'
+                      ? 'bg-surface text-brand shadow-sm'
+                      : 'text-ink-secondary hover:text-ink'
+                  )}
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                  Full ảnh
                 </button>
               </div>
+
+              <button
+                type="button"
+                data-testid="refresh-product-media-btn"
+                disabled={refreshMediaMut.isPending || isStageLocked}
+                onClick={() => void handleRefreshMedia()}
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-brand/40 hover:text-brand disabled:opacity-50"
+                title="Lấy lại ảnh sản phẩm từ video TikTok gốc"
+              >
+                <RefreshCw className={cn('h-3 w-3', refreshMediaMut.isPending && 'animate-spin')} />
+                Làm mới ảnh
+              </button>
             </div>
 
+            {/* Image Stage: ONLY 1 active frame + Camera icons for remaining detected boxes */}
             <div
-              ref={imgStageRef}
-              data-testid="crop-image-stage"
-              onMouseDown={handleStageMouseDown}
-              onMouseMove={handleStageMouseMove}
-              onMouseUp={handleStageMouseUp}
-              onMouseLeave={handleStageMouseUp}
-              className="relative aspect-square w-full cursor-crosshair select-none overflow-hidden rounded-xl border border-line bg-slate-950"
+              data-testid="matching-image-stage"
+              data-locked={isStageLocked ? 'true' : 'false'}
+              className={cn(
+                'relative aspect-square w-full select-none overflow-hidden rounded-xl border border-line bg-slate-950 transition-opacity',
+                isStageLocked && 'pointer-events-none opacity-60'
+              )}
             >
               {activeImageUrl && !imgLoadError ? (
                 <img
@@ -380,16 +456,60 @@ export function MatchingSearchModal({
                   <span className="text-[11.5px] text-ink-muted">Chưa tải được ảnh sản phẩm</span>
                 </div>
               )}
-              <div
-                data-testid="crop-box-overlay"
-                style={{
-                  left: `${cropBox.x * 100}%`,
-                  top: `${cropBox.y * 100}%`,
-                  width: `${cropBox.w * 100}%`,
-                  height: `${cropBox.h * 100}%`,
-                }}
-                className="pointer-events-none absolute border-2 border-brand bg-brand/15 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)]"
-              />
+
+              {/* Active selection box (ONLY 1 active rectangle at a time in Auto mode) */}
+              {frameMode === 'auto' && activeBox && (
+                <div
+                  data-testid="active-detected-box"
+                  data-box-index={activeBoxIndex}
+                  style={{
+                    left: `${activeBox.x * 100}%`,
+                    top: `${activeBox.y * 100}%`,
+                    width: `${activeBox.w * 100}%`,
+                    height: `${activeBox.h * 100}%`,
+                  }}
+                  className="pointer-events-none absolute border-2 border-[#E04322] bg-[#E04322]/10 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)] transition-all duration-150"
+                />
+              )}
+
+              {/* Remaining detected boxes rendered as circular Camera icons directly on the image */}
+              {frameMode === 'auto' &&
+                detectedBoxes.map((box, idx) => {
+                  if (idx === activeBoxIndex) return null
+                  const cx = (box.x + box.w / 2) * 100
+                  const cy = (box.y + box.h / 2) * 100
+                  return (
+                    <button
+                      key={`cam_${idx}_${box.x}_${box.y}`}
+                      type="button"
+                      disabled={isStageLocked}
+                      data-testid={`box-camera-btn-${idx}`}
+                      title="Tìm vật thể này"
+                      aria-label={`Tìm vật thể ${idx + 1}`}
+                      onClick={() => handleSelectCameraBox(idx)}
+                      style={{
+                        left: `${cx}%`,
+                        top: `${cy}%`,
+                      }}
+                      className="absolute z-10 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-[#E04322] bg-white/95 text-[#E04322] shadow-lg transition-transform hover:scale-110 disabled:pointer-events-none"
+                    >
+                      <Camera className="h-4 w-4" />
+                    </button>
+                  )
+                })}
+
+              {/* Loading badge when searching or detecting */}
+              {isStageLocked && (
+                <div
+                  data-testid="stage-loading-badge"
+                  className="absolute inset-x-0 bottom-3 z-20 flex justify-center"
+                >
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-900/85 px-3 py-1 text-[11.5px] font-medium text-white shadow">
+                    <LoaderCircle className="h-3.5 w-3.5 animate-spin text-brand" />
+                    {detectMut.isPending ? 'Đang bắt khung vật thể...' : 'Đang tìm sản phẩm...'}
+                  </span>
+                </div>
+              )}
             </div>
 
             {(imgLoadError || images.length === 0) && (
@@ -400,27 +520,25 @@ export function MatchingSearchModal({
               >
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
                 <span>
-                  Ảnh sản phẩm không tải được (chủ shop có thể đã đổi ảnh) — bấm{' '}
-                  <strong>«Làm mới ảnh»</strong> để lấy lại từ video gốc.
+                  Ảnh sản phẩm không tải được — bấm <strong>«Làm mới ảnh»</strong> để lấy lại từ
+                  video gốc.
                 </span>
               </div>
             )}
 
-            <div className="flex items-center justify-between font-mono text-[11px] text-ink-muted">
-              <span>
-                x:{cropBox.x.toFixed(2)} y:{cropBox.y.toFixed(2)}
-              </span>
-              <span>
-                w:{cropBox.w.toFixed(2)} h:{cropBox.h.toFixed(2)}
-              </span>
-            </div>
-
+            {/* TikTok source image thumbnail strip (up to 9 images) */}
             {images.length > 1 && (
-              <div className="flex flex-wrap gap-1.5">
+              <div
+                className={cn(
+                  'flex flex-wrap gap-1.5',
+                  isStageLocked && 'pointer-events-none opacity-60'
+                )}
+              >
                 {images.map((url, idx) => (
                   <button
                     key={url + idx}
                     type="button"
+                    disabled={isStageLocked}
                     onClick={() => setImageIndex(idx)}
                     className={cn(
                       'h-11 w-11 overflow-hidden rounded-lg border-2',
@@ -438,8 +556,8 @@ export function MatchingSearchModal({
                 value={mode}
                 onChange={setMode}
                 options={[
-                  { value: 'hybrid', label: 'Hybrid' },
                   { value: 'image', label: 'Ảnh' },
+                  { value: 'hybrid', label: 'Kết hợp' },
                   { value: 'text', label: 'Từ khóa' },
                 ]}
               />
@@ -451,7 +569,7 @@ export function MatchingSearchModal({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.preventDefault()
-                    void handleSearch()
+                    void runSearch()
                   }
                 }}
                 placeholder="Nhập tên / từ khóa sản phẩm Shopee..."
@@ -460,7 +578,8 @@ export function MatchingSearchModal({
               <Button
                 variant="primary"
                 loading={searchMut.isPending}
-                onClick={() => void handleSearch()}
+                disabled={isStageLocked}
+                onClick={() => void runSearch()}
               >
                 {mode === 'image' ? (
                   <ImageIcon className="h-4 w-4" />
@@ -474,70 +593,109 @@ export function MatchingSearchModal({
             </div>
           </div>
 
-          {/* Right: Candidates Grid */}
+          {/* Right: Candidates Grid + AI Studio Filters */}
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="text-[13px] font-semibold text-ink">
-                  Kết quả ứng viên ({candidates.length})
-                </span>
-                {cacheHit && (
-                  <span
-                    data-testid="redis-cache-badge"
-                    className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700"
-                  >
-                    <Database className="h-3 w-3" /> redis-cache · 0 quota
-                  </span>
-                )}
-              </div>
-              <span className="text-[12px] text-ink-muted">
-                Chọn tối đa {MAX_SELECTED_SHOPEE} SP Shopee (ID 64-bit giữ nguyên dạng chuỗi)
+              <span className="text-[13px] font-semibold text-ink">
+                Kết quả tìm thấy ({visibleCandidates.length})
               </span>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-ink-secondary">
+                  <input
+                    type="checkbox"
+                    checked={hideZeroComm}
+                    onChange={(e) => setHideZeroComm(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-line text-brand focus:ring-brand"
+                  />
+                  <span>Ẩn HH 0%</span>
+                </label>
+                <Select
+                  aria-label="Sắp xếp kết quả"
+                  className="h-8 w-[145px] text-[12px]"
+                  value={candSort}
+                  onChange={(e) => setCandSort(e.target.value as CandidateSort)}
+                >
+                  <option value="relevant">Liên quan nhất</option>
+                  <option value="commission">Hoa hồng cao</option>
+                  <option value="sold">Bán chạy</option>
+                </Select>
+              </div>
             </div>
 
-            {candidates.length === 0 ? (
+            {visibleCandidates.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-line py-12 text-center">
                 <Search className="mb-2 h-6 w-6 text-ink-faint" />
-                <div className="text-[13.5px] font-semibold text-ink">Chưa có kết quả tìm kiếm</div>
+                <div className="text-[13.5px] font-semibold text-ink">Chưa có kết quả phù hợp</div>
                 <p className="mt-1 max-w-sm text-[12.5px] text-ink-muted">
-                  Khoanh vùng ảnh sản phẩm hoặc chỉnh từ khóa rồi bấm <strong>Tìm trên Shopee</strong>.
+                  Chọn biểu tượng máy ảnh trên vật thể hoặc nhập từ khóa rồi bấm{' '}
+                  <strong>Tìm trên Shopee</strong>.
                 </p>
               </div>
             ) : (
-              <div className="grid max-h-[480px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2">
-                {candidates.map((cand) => {
+              <div className="grid max-h-[500px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 xl:grid-cols-3">
+                {visibleCandidates.map((cand) => {
                   const key = itemKey(cand)
                   const isSelected = Boolean(selectedMap[key])
                   const isDisabled = !isSelected && atLimit
-                  const confPct = Math.round(
-                    cand.confidence <= 1 ? cand.confidence * 100 : cand.confidence
-                  )
                   return (
-                    <button
+                    <div
                       key={key}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       aria-disabled={isDisabled}
                       aria-pressed={isSelected}
                       data-testid={`candidate-${String(cand.item_id)}`}
-                      onClick={() => toggleSelectCandidate(cand)}
+                      onClick={() => !isDisabled && toggleSelectCandidate(cand)}
+                      onKeyDown={(e) => {
+                        if ((e.key === 'Enter' || e.key === ' ') && !isDisabled) {
+                          e.preventDefault()
+                          toggleSelectCandidate(cand)
+                        }
+                      }}
                       className={cn(
-                        'flex items-start gap-3 rounded-xl border p-2.5 text-left transition-all',
+                        'relative flex cursor-pointer flex-col gap-2 rounded-xl border p-2.5 text-left transition-all',
                         isSelected
                           ? 'border-brand bg-brand-soft/35 ring-1 ring-brand/30'
                           : 'border-line bg-surface hover:border-line-strong',
                         isDisabled && 'cursor-not-allowed opacity-50'
                       )}
                     >
-                      <MediaThumb
-                        src={cand.image_url}
-                        alt={cand.title}
-                        className="h-16 w-16 shrink-0 rounded-lg border border-line"
-                      />
+                      <div className="relative aspect-square w-full overflow-hidden rounded-lg border border-line bg-surface-subtle">
+                        <MediaThumb
+                          src={cand.image_url}
+                          alt={cand.title}
+                          className="h-full w-full"
+                        />
+                        {isSelected && (
+                          <span className="absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-brand text-white shadow">
+                            <Check className="h-3 w-3" />
+                          </span>
+                        )}
+                        {onOpenCompare && (
+                          <button
+                            type="button"
+                            data-testid={`candidate-compare-${String(cand.item_id)}`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onOpenCompare({
+                                row,
+                                candidate: cand,
+                                candidates: visibleCandidates,
+                              })
+                            }}
+                            className="absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md border border-line bg-white/95 px-2 py-0.5 text-[11px] font-semibold text-ink shadow-sm hover:border-brand hover:text-brand"
+                          >
+                            <ZoomIn className="h-3 w-3" />
+                            Soi
+                          </button>
+                        )}
+                      </div>
+
                       <div className="min-w-0 flex-1">
-                        <div className="line-clamp-2 text-[12.5px] font-medium leading-snug text-ink">
+                        <div className="line-clamp-2 text-[12px] font-medium leading-snug text-ink">
                           {cand.title}
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[12px]">
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[12px]">
                           <span className="font-mono font-bold text-brand tabular-nums">
                             {fmtVndFull(cand.price_vnd)}
                           </span>
@@ -549,17 +707,11 @@ export function MatchingSearchModal({
                         <div className="mt-1 flex items-center justify-between text-[11px] text-ink-muted">
                           <span className="inline-flex items-center gap-1">
                             <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
-                            {cand.rating_star.toFixed(1)} · {fmtCompact(cand.sold_count)}
+                            {cand.rating_star.toFixed(1)} · Bán {fmtCompact(cand.sold_count)}
                           </span>
-                          <StatusText tone={isSelected ? 'success' : 'neutral'} showIcon={false}>
-                            {isSelected ? 'Đã chọn' : `${confPct}%`}
-                          </StatusText>
-                        </div>
-                        <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">
-                          #{String(cand.item_id)}
                         </div>
                       </div>
-                    </button>
+                    </div>
                   )
                 })}
               </div>

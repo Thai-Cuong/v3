@@ -4,6 +4,7 @@ import {
   Check,
   LoaderCircle,
   Percent,
+  RefreshCw,
   RotateCcw,
   Search,
   ShoppingBag,
@@ -20,6 +21,7 @@ import {
   useMatchingBulkStatus,
   useMatchingTable,
   useRefreshCommissions,
+  useRefreshProductMedia,
   useRejectMatches,
   type MatchedShopeeItem,
   type MatchingTableRow,
@@ -85,6 +87,7 @@ export default function MatchingPage() {
 
   const [searchModalRow, setSearchModalRow] = useState<MatchingTableRow | null>(null)
   const [compareState, setCompareState] = useState<CompareModalState | null>(null)
+  const [focusedRowIdx, setFocusedRowIdx] = useState(0)
 
   const tableQuery = useMatchingTable({
     page,
@@ -107,6 +110,7 @@ export default function MatchingPage() {
   const bulkAutoMut = useBulkAutoMatch()
   const bulkConfirmMut = useBulkConfirmMatches()
   const refreshCommMut = useRefreshCommissions()
+  const refreshMediaMut = useRefreshProductMedia()
   const confirmMut = useConfirmMatch()
   const rejectMut = useRejectMatches()
 
@@ -200,6 +204,69 @@ export default function MatchingPage() {
     }
   }
 
+  const handleRefreshRowMedia = async (productId: string) => {
+    try {
+      const res = await refreshMediaMut.mutateAsync(productId)
+      pushToast(
+        'success',
+        `Đã làm mới ${(res?.images ?? []).length} ảnh sản phẩm từ video gốc.`
+      )
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  // Keyboard quick-review bar (↑ / ↓ select row, A confirm, X reject, Enter open search modal)
+  useEffect(() => {
+    if (rows.length === 0) return
+    setFocusedRowIdx((idx) => Math.min(idx, rows.length - 1))
+  }, [rows.length])
+
+  useEffect(() => {
+    if (searchModalRow || compareState || rows.length === 0) return
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        setFocusedRowIdx((i) => Math.min(rows.length - 1, i + 1))
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        setFocusedRowIdx((i) => Math.max(0, i - 1))
+      } else if (e.key === 'Enter') {
+        const current = rows[focusedRowIdx]
+        if (current) {
+          e.preventDefault()
+          setSearchModalRow(current)
+        }
+      } else if (e.key.toLowerCase() === 'a') {
+        const current = rows[focusedRowIdx]
+        const pending = (current?.matches ?? []).find((m) => m.match_id && m.status !== 'CONFIRMED')
+        if (pending?.match_id) {
+          e.preventDefault()
+          void handleConfirmSingle(pending.match_id)
+        }
+      } else if (e.key.toLowerCase() === 'x') {
+        const current = rows[focusedRowIdx]
+        const pending = (current?.matches ?? []).find((m) => m.match_id && m.status !== 'CONFIRMED')
+        if (pending?.match_id) {
+          e.preventDefault()
+          void handleRejectSingle(pending.match_id)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [rows, focusedRowIdx, searchModalRow, compareState])
+
   const columns: ColumnSpec<MatchingTableRow>[] = [
     {
       id: 'tiktok_product',
@@ -246,45 +313,54 @@ export default function MatchingPage() {
             </span>
           )
         }
-        const primary: MatchedShopeeItem =
-          matches.find((m) => m.status === 'CONFIRMED') ?? matches[0]
+        const confirmed = matches.filter((m) => m.status === 'CONFIRMED').slice(0, MAX_SELECTED_SHOPEE)
+        const displayItems: MatchedShopeeItem[] = confirmed.length > 0 ? confirmed : matches.slice(0, 2)
         return (
-          <div className="flex items-center gap-2.5">
-            <MediaThumb
-              src={primary.image_url}
-              alt={primary.title}
-              className="h-11 w-11 shrink-0 rounded-lg border border-line"
-            />
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-[12.5px] font-medium text-ink">{primary.title}</div>
-              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px]">
-                <span className="font-mono font-semibold text-brand tabular-nums">
-                  {fmtVndFull(primary.price_vnd)}
-                </span>
-                <span className="font-mono font-semibold text-emerald-700 tabular-nums">
-                  HH {primary.comm_rate.toFixed(1)}%
-                </span>
-                <span className="font-mono text-[10.5px] text-ink-faint">
-                  #{String(primary.item_id)}
-                </span>
-                {matches.length > 1 && (
-                  <span className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10.5px] font-medium text-ink-secondary">
-                    +{matches.length - 1} SP khác
-                  </span>
+          <div className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+            {displayItems.map((item) => (
+              <div
+                key={`${item.shop_id}:${item.item_id}`}
+                className="inline-flex max-w-[230px] items-center gap-1.5 rounded-lg border border-line bg-surface-subtle/60 px-2 py-1"
+              >
+                <MediaThumb
+                  src={item.image_url}
+                  alt={item.title}
+                  className="h-7 w-7 shrink-0 rounded border border-line"
+                />
+                <div className="min-w-0">
+                  <div className="truncate text-[11.5px] font-medium text-ink">{item.title}</div>
+                  <div className="flex items-center gap-1.5 font-mono text-[10.5px]">
+                    <span className="font-semibold text-brand tabular-nums">
+                      {fmtVndFull(item.price_vnd)}
+                    </span>
+                    <span className="font-semibold text-emerald-700 tabular-nums">
+                      {item.comm_rate.toFixed(1)}%
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  title="Soi so sánh"
+                  onClick={() =>
+                    setCompareState({ row: r, candidate: item, candidates: matches })
+                  }
+                  className="rounded p-0.5 text-ink-muted hover:bg-surface hover:text-brand"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+                {item.match_id && (
+                  <button
+                    type="button"
+                    title="Gỡ sản phẩm này"
+                    aria-label={`Gỡ ${item.title}`}
+                    onClick={() => void handleRejectSingle(item.match_id!)}
+                    className="rounded p-0.5 text-ink-muted hover:bg-red-50 hover:text-red-600"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 )}
               </div>
-            </div>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              title="So sánh chi tiết"
-              onClick={(e) => {
-                e.stopPropagation()
-                setCompareState({ row: r, candidate: primary })
-              }}
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </Button>
+            ))}
           </div>
         )
       },
@@ -298,15 +374,24 @@ export default function MatchingPage() {
         const pendingMatch = (r.matches ?? []).find((m) => m.match_id && m.status !== 'CONFIRMED')
         return (
           <div className="flex items-center justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title="Làm mới ảnh sản phẩm"
+              loading={refreshMediaMut.isPending}
+              onClick={() => void handleRefreshRowMedia(r.product_id)}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => setSearchModalRow(r)}>
-              <Search className="h-3.5 w-3.5" /> Tìm & ghép
+              <Search className="h-3.5 w-3.5" /> Tìm &amp; ghép
             </Button>
             {pendingMatch?.match_id && (
               <>
                 <Button
                   size="icon-sm"
                   variant="primary"
-                  title="Xác nhận ghép"
+                  title="Xác nhận ghép (phím A)"
                   onClick={() => void handleConfirmSingle(pendingMatch.match_id!)}
                 >
                   <Check className="h-3.5 w-3.5" />
@@ -314,7 +399,7 @@ export default function MatchingPage() {
                 <Button
                   size="icon-sm"
                   variant="danger"
-                  title="Loại bỏ"
+                  title="Loại bỏ (phím X)"
                   onClick={() => void handleRejectSingle(pendingMatch.match_id!)}
                 >
                   <X className="h-3.5 w-3.5" />
@@ -332,7 +417,7 @@ export default function MatchingPage() {
       <PageHeader
         title="Ghép sản phẩm"
         count={total}
-        subtitle="Tìm kiếm Hybrid / Ảnh (khoanh vùng) / Từ khóa, khóa tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok (giữ nguyên 64-bit ID dạng chuỗi)."
+        subtitle="Tìm kiếm bằng ảnh tự bắt khung hoặc từ khóa, khóa tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok."
         actions={
           <>
             <Button
@@ -490,7 +575,26 @@ export default function MatchingPage() {
         />
       </SectionPanel>
 
-      <MatchingSearchModal row={searchModalRow} onClose={() => setSearchModalRow(null)} />
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-surface-subtle/50 px-3.5 py-2 text-[11.5px] text-ink-muted">
+        <span>
+          Duyệt nhanh bàn phím:{' '}
+          <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">↑ / ↓</kbd> chọn dòng ·{' '}
+          <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">Enter</kbd> mở tìm kiếm ·{' '}
+          <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">A</kbd> xác nhận ·{' '}
+          <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">X</kbd> loại bỏ
+        </span>
+        {rows[focusedRowIdx] && (
+          <span className="truncate font-medium text-ink-secondary">
+            Đang chọn: {rows[focusedRowIdx].title}
+          </span>
+        )}
+      </div>
+
+      <MatchingSearchModal
+        row={searchModalRow}
+        onClose={() => setSearchModalRow(null)}
+        onOpenCompare={(st) => setCompareState(st)}
+      />
 
       <MatchingCompareModal
         state={compareState}

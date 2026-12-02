@@ -15,21 +15,79 @@ export type PublishProductInput = components['schemas']['PublishProductInput']
 export type PublishProductItem = components['schemas']['PublishProductItem']
 export type PublishJobTransitionItem = components['schemas']['PublishJobTransitionItem']
 export type PublishJobResponse = components['schemas']['PublishJobResponse']
-export type PublishCampaignResponse = components['schemas']['PublishCampaignResponse']
+export type PublishCampaignResponse = components['schemas']['PublishCampaignResponse'] & {
+  last_scheduled_count?: number
+  last_schedule_notes?: string[]
+}
 export type PublishingAccountSummary = components['schemas']['PublishingAccountSummary']
 export type PublishingChannelSummary = components['schemas']['PublishingChannelSummary']
 export type PublishingReadyVideo = components['schemas']['PublishingReadyVideo']
 export type AccountDailyQuotaItem = components['schemas']['AccountDailyQuotaItem']
 export type PublishingOverviewResponse = components['schemas']['PublishingOverviewResponse']
 export type CreatePublishJobRequest = components['schemas']['CreatePublishJobRequest']
-export type ReschedulePublishJobRequest = components['schemas']['ReschedulePublishJobRequest']
+export type ReschedulePublishJobRequest = Omit<
+  components['schemas']['ReschedulePublishJobRequest'],
+  'scheduled_at'
+> & {
+  scheduled_at?: string | null
+  caption?: string | null
+}
 export type DeletePublishJobResponse = components['schemas']['DeletePublishJobResponse']
 export type ExecutePublishJobResponse = components['schemas']['ExecutePublishJobResponse']
 export type OutcomeReviewRequest = components['schemas']['OutcomeReviewRequest']
-export type CreateCampaignRequest = components['schemas']['CreateCampaignRequest']
+export type CreateCampaignRequest = components['schemas']['CreateCampaignRequest'] & {
+  auto_schedule_today?: boolean
+}
 export type UpdateCampaignRequest = components['schemas']['UpdateCampaignRequest']
-export type ToggleCampaignRequest = components['schemas']['ToggleCampaignRequest']
+export type ToggleCampaignRequest = components['schemas']['ToggleCampaignRequest'] & {
+  auto_schedule_today?: boolean
+}
 export type DeleteCampaignResponse = components['schemas']['DeleteCampaignResponse']
+
+export interface PreviewPublishSlotsRequest {
+  target_date?: string
+  start_hour?: number
+  end_hour?: number
+  start_time_hhmm?: string
+  end_time_hhmm?: string
+  count: number
+  jitter_minutes?: number
+  seed?: number
+}
+
+export interface PreviewPublishSlotsResponse {
+  slots: string[]
+  display_times: string[]
+  effective_jitter: number
+  avg_gap_minutes: number
+  too_dense: boolean
+  warning: string | null
+  summary_text?: string
+}
+
+export interface BatchCreatePublishJobsRequest {
+  account_id: string
+  video_ids: string[]
+  target_date?: string
+  start_time_hhmm?: string
+  end_time_hhmm?: string
+  jitter_minutes?: number
+  scheduled_slots?: string[]
+  caption_template?: string
+  hashtags?: string
+  auto_attach_product?: boolean
+  no_cart_policy?: 'block' | 'post_without_cart'
+  use_raw_video?: boolean
+  campaign_id?: string | null
+  target_machine_id?: string | null
+}
+
+export interface BatchCreatePublishJobsResponse {
+  created_count: number
+  skipped_count: number
+  jobs: PublishJobResponse[]
+  errors: string[]
+}
 export type ScheduleCampaignRequest = components['schemas']['ScheduleCampaignRequest']
 export type ScheduleCampaignResponse = components['schemas']['ScheduleCampaignResponse']
 export type ScheduleAllCampaignsRequest = components['schemas']['ScheduleAllCampaignsRequest']
@@ -145,6 +203,68 @@ export function useCreatePublishJob() {
         },
       })
     },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: PUBLISHING_QUERY_KEYS.root })
+      void qc.invalidateQueries({ queryKey: ['dashboard'] })
+    },
+  })
+}
+
+export function usePreviewPublishSlots() {
+  return useMutation<PreviewPublishSlotsResponse, Error, PreviewPublishSlotsRequest>({
+    mutationFn: async (body) => {
+      const raw = await apiRequest<Record<string, unknown>>('/publishing/preview-slots', {
+        method: 'POST',
+        body,
+      })
+      const rawSlots = Array.isArray(raw?.slots) ? (raw.slots as string[]) : []
+      const rawDisplay = Array.isArray(raw?.display_times)
+        ? (raw.display_times as string[])
+        : rawSlots.map((s) => {
+            if (/^\d{1,2}:\d{2}$/.test(s)) return s.padStart(5, '0')
+            const d = new Date(s)
+            if (Number.isNaN(d.getTime())) return s
+            return d.toLocaleTimeString('vi-VN', {
+              timeZone: 'Asia/Ho_Chi_Minh',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false,
+            })
+          })
+      const avgGap =
+        typeof raw?.avg_gap_minutes === 'number'
+          ? raw.avg_gap_minutes
+          : typeof raw?.avg_interval_minutes === 'number'
+            ? raw.avg_interval_minutes
+            : 0
+      const tooDense = Boolean(raw?.too_dense)
+      const warning =
+        typeof raw?.warning === 'string' && raw.warning
+          ? raw.warning
+          : tooDense && typeof raw?.summary_text === 'string'
+            ? raw.summary_text
+            : null
+      return {
+        slots: rawSlots,
+        display_times: rawDisplay,
+        effective_jitter: typeof raw?.effective_jitter === 'number' ? raw.effective_jitter : 0,
+        avg_gap_minutes: avgGap,
+        too_dense: tooDense,
+        warning,
+        summary_text: typeof raw?.summary_text === 'string' ? raw.summary_text : undefined,
+      }
+    },
+  })
+}
+
+export function useBatchCreatePublishJobs() {
+  const qc = useQueryClient()
+  return useMutation<BatchCreatePublishJobsResponse, Error, BatchCreatePublishJobsRequest>({
+    mutationFn: (body) =>
+      apiRequest<BatchCreatePublishJobsResponse>('/publishing/jobs/batch', {
+        method: 'POST',
+        body,
+      }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: PUBLISHING_QUERY_KEYS.root })
       void qc.invalidateQueries({ queryKey: ['dashboard'] })

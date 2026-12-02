@@ -35,6 +35,29 @@ export type MarkNotificationsReadResponse = components['schemas']['MarkNotificat
 export type DeleteAccountVideoResponse = components['schemas']['DeleteAccountVideoResponse']
 export type AccountPerfRange = AccountPerformanceResponse['range']
 
+export interface BulkDeleteAccountVideosRequest {
+  post_ids: string[]
+  target_machine_id?: string | null
+}
+
+export interface BulkDeleteAccountVideoFailure {
+  post_id: string
+  error: string
+}
+
+export interface BulkDeleteAccountVideosResponse {
+  deleted: string[]
+  failed: BulkDeleteAccountVideoFailure[]
+  deleted_count: number
+  failed_count: number
+}
+
+export interface AccountVideosQueryOptions {
+  pageContext?: string
+  limit?: number
+  refresh?: boolean
+}
+
 export const ACCOUNTS_QUERY_KEYS = {
   root: ['accounts'] as const,
   list: ['accounts', 'list'] as const,
@@ -42,8 +65,8 @@ export const ACCOUNTS_QUERY_KEYS = {
   performance: (accountId: string, range: AccountPerfRange) =>
     ['accounts', 'performance', accountId, range] as const,
   notifications: (accountId: string) => ['accounts', 'notifications', accountId] as const,
-  videos: (accountId: string, pageContext = '') =>
-    ['accounts', 'videos', accountId, pageContext] as const,
+  videos: (accountId: string, pageContext = '', limit = 50) =>
+    ['accounts', 'videos', accountId, pageContext, limit] as const,
 }
 
 const EMPTY_SUMMARY: AccountSummary = {
@@ -109,15 +132,39 @@ export function useAccountNotifications(accountId: string | null, enabled = true
   })
 }
 
-export function useAccountVideos(accountId: string | null, pageContext = '', enabled = true) {
+export async function fetchAccountVideosPage(
+  accountId: string,
+  options: AccountVideosQueryOptions = {}
+): Promise<AccountVideosResponse> {
+  const qs = new URLSearchParams()
+  qs.set('limit', String(options.limit ?? 50))
+  if (options.pageContext) {
+    qs.set('page_context', options.pageContext)
+  }
+  if (options.refresh) {
+    qs.set('refresh', 'true')
+  }
+  return apiRequest<AccountVideosResponse>(
+    `/accounts/${encodeURIComponent(accountId)}/videos?${qs.toString()}`
+  )
+}
+
+export function useAccountVideos(
+  accountId: string | null,
+  pageContextOrOpts: string | AccountVideosQueryOptions = '',
+  enabled = true
+) {
+  const opts: AccountVideosQueryOptions =
+    typeof pageContextOrOpts === 'string'
+      ? { pageContext: pageContextOrOpts, limit: 50, refresh: false }
+      : {
+          pageContext: pageContextOrOpts.pageContext ?? '',
+          limit: pageContextOrOpts.limit ?? 50,
+          refresh: pageContextOrOpts.refresh ?? false,
+        }
   return useQuery<AccountVideosResponse>({
-    queryKey: ACCOUNTS_QUERY_KEYS.videos(accountId ?? '', pageContext),
-    queryFn: () => {
-      const qs = pageContext ? `?page_context=${encodeURIComponent(pageContext)}` : ''
-      return apiRequest<AccountVideosResponse>(
-        `/accounts/${encodeURIComponent(accountId!)}/videos${qs}`
-      )
-    },
+    queryKey: ACCOUNTS_QUERY_KEYS.videos(accountId ?? '', opts.pageContext ?? '', opts.limit ?? 50),
+    queryFn: () => fetchAccountVideosPage(accountId!, opts),
     enabled: enabled && Boolean(accountId),
   })
 }
@@ -343,6 +390,45 @@ export function useDeleteAccountVideo() {
           method: 'DELETE',
         }
       ),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+    },
+  })
+}
+
+export function useBulkDeleteAccountVideos() {
+  const qc = useQueryClient()
+  return useMutation<
+    BulkDeleteAccountVideosResponse,
+    Error,
+    { accountId: string; body: BulkDeleteAccountVideosRequest }
+  >({
+    mutationFn: async ({ accountId, body }) => {
+      const raw = await apiRequest<Record<string, unknown>>(
+        `/accounts/${encodeURIComponent(accountId)}/videos/bulk-delete`,
+        {
+          method: 'POST',
+          body,
+        }
+      )
+      const deleted = Array.isArray(raw?.deleted)
+        ? (raw.deleted as string[])
+        : Array.isArray(raw?.deleted_post_ids)
+          ? (raw.deleted_post_ids as string[])
+          : []
+      const failed = Array.isArray(raw?.failed)
+        ? (raw.failed as BulkDeleteAccountVideoFailure[])
+        : Array.isArray(raw?.failures)
+          ? (raw.failures as BulkDeleteAccountVideoFailure[])
+          : []
+      return {
+        deleted,
+        failed,
+        deleted_count:
+          typeof raw?.deleted_count === 'number' ? raw.deleted_count : deleted.length,
+        failed_count: typeof raw?.failed_count === 'number' ? raw.failed_count : failed.length,
+      }
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.root })
     },
