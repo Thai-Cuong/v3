@@ -26,6 +26,7 @@ const PROGRESS_EVENTS_WITH_INTERMEDIATE_STATES = new Set([
   'crawl.progress',
   'download.progress',
   'mix.progress',
+  'pipeline.progress',
 ])
 
 const INTERMEDIATE_PROGRESS_STATUSES = new Set([
@@ -37,7 +38,7 @@ const INTERMEDIATE_PROGRESS_STATUSES = new Set([
   'MIXING',
 ])
 
-const MUTATION_ECHO_GUARD_PREFIXES = new Set(['channels', 'library', 'downloads', 'studio'])
+const IMMEDIATE_REALTIME_PREFIXES = new Set(['desktop'])
 
 export const REALTIME_INVALIDATE_DEBOUNCE_MS = 250
 export const REALTIME_RECENT_FETCH_GUARD_MS = 1500
@@ -69,7 +70,7 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
       pendingKeys.clear()
       const now = Date.now()
       for (const queryKey of keys) {
-        const useRecentGuard = MUTATION_ECHO_GUARD_PREFIXES.has(queryKey[0] ?? '')
+        const useRecentGuard = !IMMEDIATE_REALTIME_PREFIXES.has(queryKey[0] ?? '')
         void queryClient.invalidateQueries({
           queryKey,
           predicate: (q) => {
