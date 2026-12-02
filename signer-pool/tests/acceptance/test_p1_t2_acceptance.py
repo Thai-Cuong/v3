@@ -558,6 +558,7 @@ def test_qiling_runtime_ast_self_contained_zero_legacy_imports() -> None:
         )
 
 
+@pytest.mark.qiling_slow
 def test_live_pool_server_real_qiling_provision_76b_and_warm_sign(tmp_path: Path) -> None:
     """End-to-end real Qiling worker check on ephemeral port: Xiaomi 14 76B provision + cold & warm (<600ms) sign."""
     profiles_dir = tmp_path / "profiles_real_r1"
