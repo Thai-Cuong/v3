@@ -26,6 +26,7 @@ import json
 import os
 import platform
 import re
+import signal
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -77,7 +78,8 @@ WORKER_TIMEOUT_SEC = float(os.getenv("SVS_SIGNER_TIMEOUT_SEC", "25.0"))
 PROVISION_TIMEOUT_SEC = float(os.getenv("SVS_PROVISION_TIMEOUT_SEC", "90.0"))
 IDLE_CONN_TIMEOUT_SEC = float(os.getenv("SVS_IDLE_CONN_TIMEOUT_SEC", "65.0"))
 MAX_URL_LEN = 8192
-MAX_BODY_BYTES = 4 * 1024 * 1024
+MAX_BODY_BYTES = 8 * 1024 * 1024
+STREAM_READER_LIMIT_BYTES = 16 * 1024 * 1024
 REQUIRED_B1_LEN = 76
 
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -530,8 +532,44 @@ def _count_profiles() -> int:
     return len(seen)
 
 
+def _kill_executor_workers(ex: ProcessPoolExecutor) -> list[int]:
+    """Forcibly terminate hung child worker processes belonging to a ProcessPoolExecutor."""
+    killed: list[int] = []
+    procs = getattr(ex, "_processes", None)
+    if not isinstance(procs, dict):
+        return killed
+    for pid, proc in list(procs.items()):
+        try:
+            if proc is not None and hasattr(proc, "is_alive") and not proc.is_alive():
+                continue
+        except Exception:
+            pass
+        terminated = False
+        if os.name != "nt" and isinstance(pid, int) and pid > 0 and hasattr(signal, "SIGKILL"):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                terminated = True
+            except ProcessLookupError:
+                terminated = True
+            except OSError:
+                pass
+        if not terminated and proc is not None:
+            try:
+                proc.kill()
+                terminated = True
+            except Exception:
+                try:
+                    proc.terminate()
+                    terminated = True
+                except Exception:
+                    pass
+        if terminated and isinstance(pid, int):
+            killed.append(pid)
+    return killed
+
+
 class PoolHolder:
-    """Manages an isolated ProcessPoolExecutor and rebuilds it automatically on native segfaults."""
+    """Manages an isolated ProcessPoolExecutor and rebuilds it automatically on native segfaults or hangs."""
 
     def __init__(
         self,
@@ -569,15 +607,17 @@ class PoolHolder:
             except Exception:
                 pass
 
-    async def rebuild(self, broken: ProcessPoolExecutor) -> None:
+    async def rebuild(self, broken: ProcessPoolExecutor, reason: str = "BrokenProcessPool") -> None:
         async with self._lock:
             if self.executor is broken:
+                killed_pids = _kill_executor_workers(broken)
                 try:
                     broken.shutdown(wait=False, cancel_futures=True)
                 except Exception:
                     pass
                 print(
-                    f"[svs-signer-pool] WARN: BrokenProcessPool detected on '{self.name}' pool — recreating worker pool",
+                    f"[svs-signer-pool] WARN: {reason} detected on '{self.name}' pool "
+                    f"(killed_pids={killed_pids}) — recreating worker pool",
                     flush=True,
                 )
                 self.executor = self._create()
@@ -588,8 +628,11 @@ class PoolHolder:
             ex = self.executor
             try:
                 return await asyncio.wait_for(loop.run_in_executor(ex, fn, *args), timeout=timeout)
+            except TimeoutError:
+                await self.rebuild(ex, reason=f"TimeoutError({timeout}s)")
+                raise
             except BrokenProcessPool:
-                await self.rebuild(ex)
+                await self.rebuild(ex, reason="BrokenProcessPool")
                 if attempt == 1:
                     raise
 
@@ -618,21 +661,26 @@ async def _dispatch_request(
         rootfs_ok = Path(ROOTFS_PATH).is_dir() and Path(so_file).is_file()
         src_ok = Path(SIGNER_SRC_DIR).is_dir() and (Path(SIGNER_SRC_DIR) / "tune_qiling_parameters_v2.py").is_file()
         prof_cnt = await asyncio.to_thread(_count_profiles)
-        worker_alive = sign_pool.is_alive()
+        sign_alive = sign_pool.is_alive()
+        provision_alive = provision_pool.is_alive()
         err_msg = ""
         if not rootfs_ok:
             err_msg = "missing_arm64_rootfs_or_libshpssdk"
         elif not src_ok:
             err_msg = "missing_signer_src"
-        elif not worker_alive:
+        elif not sign_alive:
             err_msg = "sign_pool_unhealthy"
-        ok = bool(rootfs_ok and src_ok and worker_alive)
+        elif not provision_alive:
+            err_msg = "provision_pool_unhealthy"
+        ok = bool(rootfs_ok and src_ok and sign_alive and provision_alive)
         return {
             "ok": ok,
             "error": err_msg,
             "workers": sign_pool.max_workers,
             "sign_workers": sign_pool.max_workers,
             "provision_workers": provision_pool.max_workers,
+            "sign_alive": sign_alive,
+            "provision_alive": provision_alive,
             "rootfs_present": rootfs_ok,
             "signer_src_present": src_ok,
             "profiles_count": prof_cnt,
@@ -783,7 +831,7 @@ async def main() -> None:
         lambda r, w: handle_client(r, w, sign_pool, provision_pool, conn_sem),
         host=SIGNER_HOST,
         port=SIGNER_PORT,
-        limit=2 * 1024 * 1024,  # 2MB line limit (prevents LimitOverrunError on large JSON payloads)
+        limit=STREAM_READER_LIMIT_BYTES,  # 16MB line limit for base64-encoded 8MB image search payloads
     )
     print(
         f"[svs-signer-pool] Listening on {SIGNER_HOST}:{SIGNER_PORT} "
