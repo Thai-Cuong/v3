@@ -11,25 +11,105 @@ All worker executions run `PublishExecutor(..., execution_mode="worker")`, dispa
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
 
 from arq.cron import CronJob, cron
+from sqlalchemy import func, select
 
 from app.core.database import (
     call_get_runnable_publish_jobs,
     call_recover_stale_background_jobs,
     call_recover_stale_running_publish_jobs,
     get_session_factory,
+    with_tenant_tx,
 )
+from app.models.publishing import PublishJob, UserSetting
 from app.services.publish_executor import PublishExecutor
 
 logger = logging.getLogger(__name__)
 
 EVERY_MINUTE: set[int] = set(range(60))
 EVERY_5_MINUTES: set[int] = {0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}
+
+INFLIGHT_CHECKPOINTS: tuple[str, ...] = (
+    "CLAIMED",
+    "PRECHECKED",
+    "UPLOAD_DISPATCHED",
+    "UPLOAD_RECEIPTED",
+    "PUBLISH_SENT",
+)
+
+# Per-account strict serial lock (anti-ban: max 1 active publish job per Shopee account at any time)
+_ACCOUNT_PUBLISH_LOCKS: dict[uuid.UUID, asyncio.Lock] = {}
+
+
+def get_account_publish_lock(account_id: uuid.UUID) -> asyncio.Lock:
+    lock = _ACCOUNT_PUBLISH_LOCKS.get(account_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ACCOUNT_PUBLISH_LOCKS[account_id] = lock
+    return lock
+
+
+async def _load_user_publish_max_concurrency(factory: Any, user_id: uuid.UUID) -> int:
+    async with factory() as session, with_tenant_tx(session, user_id):
+        raw = (
+            await session.execute(
+                select(UserSetting.value_json).where(
+                    UserSetting.user_id == user_id,
+                    UserSetting.key == "publish.max_concurrency",
+                )
+            )
+        ).scalar_one_or_none()
+    if raw is None or isinstance(raw, bool):
+        return 2
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return 2
+    return max(1, min(4, val))
+
+
+async def _inspect_job_account_and_running(
+    factory: Any,
+    user_id: uuid.UUID,
+    job_id: uuid.UUID,
+) -> tuple[uuid.UUID | None, bool, int]:
+    """Return `(account_id, account_busy, user_running_count)` under tenant RLS."""
+    async with factory() as session, with_tenant_tx(session, user_id):
+        job = await session.get(PublishJob, job_id)
+        if job is None:
+            return None, False, 0
+        acc_id = job.account_id
+        other_running = int(
+            (
+                await session.execute(
+                    select(func.count(PublishJob.id)).where(
+                        PublishJob.user_id == user_id,
+                        PublishJob.account_id == acc_id,
+                        PublishJob.id != job_id,
+                        PublishJob.status == "RUNNING",
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        user_running = int(
+            (
+                await session.execute(
+                    select(func.count(PublishJob.id)).where(
+                        PublishJob.user_id == user_id,
+                        PublishJob.status == "RUNNING",
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        return acc_id, other_running > 0, user_running
 
 
 def _resolve_session_factory(ctx: dict[str, Any]) -> Any:
@@ -68,6 +148,8 @@ async def run_publish_scheduler_tick(
         "picked": len(runnable),
         "enqueued": 0,
         "deduped": 0,
+        "deferred_account_busy": 0,
+        "deferred_user_concurrency": 0,
         "executed": 0,
         "published": 0,
         "failed": 0,
@@ -77,12 +159,32 @@ async def run_publish_scheduler_tick(
         "job_ids": [],
     }
 
+    # Resolve account_id and per-user publish.max_concurrency for strict per-account serial + cross-account parallel
+    user_limits: dict[uuid.UUID, int] = {}
+    enriched: list[tuple[uuid.UUID, uuid.UUID, uuid.UUID | None, bool, int]] = []
+    for item in runnable:
+        job_id = item["id"]
+        user_id = item["user_id"]
+        if user_id not in user_limits:
+            user_limits[user_id] = await _load_user_publish_max_concurrency(factory, user_id)
+        acc_id, acc_busy, user_running = await _inspect_job_account_and_running(factory, user_id, job_id)
+        enriched.append((job_id, user_id, acc_id, acc_busy, user_running))
+
     redis_pool = ctx.get("redis")
     enqueue_fn = getattr(redis_pool, "enqueue_job", None)
     if redis_pool is not None and callable(enqueue_fn):
-        for item in runnable:
-            job_id = item["id"]
-            user_id = item["user_id"]
+        enqueued_accounts: set[uuid.UUID] = set()
+        enqueued_per_user: dict[uuid.UUID, int] = {}
+        for job_id, user_id, acc_id, acc_busy, user_running in enriched:
+            if acc_id is not None and (acc_busy or acc_id in enqueued_accounts):
+                summary["deferred_account_busy"] += 1
+                continue
+            limit = user_limits.get(user_id, 2)
+            cur_user_active = user_running + enqueued_per_user.get(user_id, 0)
+            if cur_user_active >= limit:
+                summary["deferred_user_concurrency"] += 1
+                continue
+
             summary["job_ids"].append(str(job_id))
             try:
                 enqueued = await enqueue_fn(
@@ -93,6 +195,9 @@ async def run_publish_scheduler_tick(
                 )
                 if enqueued is not None:
                     summary["enqueued"] += 1
+                    if acc_id is not None:
+                        enqueued_accounts.add(acc_id)
+                    enqueued_per_user[user_id] = enqueued_per_user.get(user_id, 0) + 1
                 else:
                     summary["deduped"] += 1
             except Exception as exc:
@@ -100,20 +205,43 @@ async def run_publish_scheduler_tick(
                 summary["errors"].append({"job_id": str(job_id), "error": str(exc)})
         return summary
 
-    # Fallback when ctx["redis"] is absent (unit tests / direct local invocation)
+    # Direct execution mode (unit tests / local worker without ARQ pool):
+    # - Per-user asyncio.Semaphore(publish.max_concurrency) allows up to N DIFFERENT accounts in parallel.
+    # - Per-account asyncio.Lock guarantees strictly <= 1 active job per Shopee account at any time!
     executor = _resolve_worker_executor(ctx)
-    for item in runnable:
-        job_id = item["id"]
-        user_id = item["user_id"]
+    user_sems: dict[uuid.UUID, asyncio.Semaphore] = {
+        uid: asyncio.Semaphore(limit) for uid, limit in user_limits.items()
+    }
+
+    async def _run_one(
+        job_id: uuid.UUID,
+        user_id: uuid.UUID,
+        acc_id: uuid.UUID | None,
+        acc_busy: bool,
+    ) -> None:
+        if acc_busy:
+            summary["deferred_account_busy"] += 1
+            return
+        sem = user_sems[user_id]
         summary["job_ids"].append(str(job_id))
+        acc_lock = get_account_publish_lock(acc_id) if acc_id is not None else None
         try:
-            async with factory() as job_session:
-                res = await executor.execute_job(
-                    job_session,
-                    user_id=user_id,
-                    job_id=job_id,
-                    dry_run=False,
-                )
+            if acc_lock is not None:
+                async with acc_lock, sem, factory() as job_session:
+                    res = await executor.execute_job(
+                        job_session,
+                        user_id=user_id,
+                        job_id=job_id,
+                        dry_run=False,
+                    )
+            else:
+                async with sem, factory() as job_session:
+                    res = await executor.execute_job(
+                        job_session,
+                        user_id=user_id,
+                        job_id=job_id,
+                        dry_run=False,
+                    )
             summary["executed"] += 1
             if res.status == "PUBLISHED":
                 summary["published"] += 1
@@ -127,6 +255,9 @@ async def run_publish_scheduler_tick(
             logger.exception("Scheduler tick failed executing job %s: %s", job_id, exc)
             summary["errors"].append({"job_id": str(job_id), "error": str(exc)})
 
+    await asyncio.gather(
+        *(_run_one(jid, uid, aid, busy) for jid, uid, aid, busy, _ in enriched)
+    )
     return summary
 
 
@@ -160,16 +291,28 @@ async def execute_publish_job(
     user_id: str,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Execute a specific publish job on-demand inside the ARQ worker process."""
+    """Execute a specific publish job on-demand inside the ARQ worker process with strict per-account serial lock."""
     factory = _resolve_session_factory(ctx)
     executor = _resolve_worker_executor(ctx)
-    async with factory() as session:
-        res = await executor.execute_job(
-            session,
-            user_id=uuid.UUID(str(user_id)),
-            job_id=uuid.UUID(str(job_id)),
-            dry_run=dry_run,
-        )
+    uid = uuid.UUID(str(user_id))
+    jid = uuid.UUID(str(job_id))
+    acc_id, _, _ = await _inspect_job_account_and_running(factory, uid, jid)
+    if acc_id is not None:
+        async with get_account_publish_lock(acc_id), factory() as session:
+            res = await executor.execute_job(
+                session,
+                user_id=uid,
+                job_id=jid,
+                dry_run=dry_run,
+            )
+    else:
+        async with factory() as session:
+            res = await executor.execute_job(
+                session,
+                user_id=uid,
+                job_id=jid,
+                dry_run=dry_run,
+            )
     return {
         "ok": res.ok,
         "job_id": str(res.job_id),

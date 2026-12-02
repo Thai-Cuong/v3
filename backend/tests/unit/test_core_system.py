@@ -346,22 +346,23 @@ async def test_settings_39_schema_patch_revision_validation_and_rls(
     headers_a = {"Authorization": f"Bearer {token_a}"}
     headers_b = {"Authorization": f"Bearer {token_b}"}
 
-    # 1. Verify exact 39 settings across 6 sections
+    # 1. Verify exact 45 settings across 7 sections (Wave 7)
     schema_resp = await async_client.get("/api/v3/settings/schema", headers=headers_a)
     assert schema_resp.status_code == 200, schema_resp.text
     schema_data = schema_resp.json()
-    assert schema_data["total"] == 39
-    assert len(schema_data["items"]) == 39
-    assert len(schema_data["sections"]) == 6
+    assert schema_data["total"] == 45
+    assert len(schema_data["items"]) == 45
+    assert len(schema_data["sections"]) == 7
     assert schema_data["sections"] == [
         "Thu thập TikTok",
-        "Đối sánh Shopee",
+        "Ghép sản phẩm",
         "Video Mix & FFmpeg",
         "Đăng & Lịch Shopee",
         "Tài khoản Shopee",
         "Lưu trữ & Cảnh báo",
+        "Hiệu năng & Tự động hóa",
     ]
-    assert len({item["key"] for item in schema_data["items"]}) == 39
+    assert len({item["key"] for item in schema_data["items"]}) == 45
 
     # 2. Initial GET returns defaults + revision 1
     get1 = await async_client.get("/api/v3/settings", headers=headers_a)

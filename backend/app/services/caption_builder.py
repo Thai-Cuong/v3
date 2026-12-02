@@ -12,7 +12,10 @@ DEFAULT_HASHTAGS = "#shopeevideo #review #sanphamhay"
 _HASHTAG_SPLIT_RE = re.compile(r"[\s,;]+")
 _MULTI_SPACE_RE = re.compile(r"[ \t\f\v]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{2,}")
-_KNOWN_PLACEHOLDER_RE = re.compile(r"\{\s*(?:product_title|video_caption|hashtags)\s*\}", re.IGNORECASE)
+_KNOWN_PLACEHOLDER_RE = re.compile(
+    r"\{\s*(?:product_title|product_name|video_caption|video_desc|hashtags)\s*\}",
+    re.IGNORECASE,
+)
 _DANGLING_PREFIX_RE = re.compile(r"^[\s\-—–|:•·,.;]+")
 _DANGLING_SUFFIX_RE = re.compile(r"[\s\-—–|:•·,]+$")
 _DOUBLE_DASH_RE = re.compile(r"\s*[—–]\s*[—–]\s*")
@@ -178,9 +181,9 @@ def build_publish_caption(
 
     def _replace(match: re.Match[str]) -> str:
         key = match.group(0).strip("{}").strip().lower()
-        if key == "product_title":
+        if key in ("product_title", "product_name"):
             return effective_product
-        if key == "video_caption":
+        if key in ("video_caption", "video_desc"):
             return clean_video
         if key == "hashtags":
             return tags_str
