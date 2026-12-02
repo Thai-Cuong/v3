@@ -102,13 +102,16 @@ class FakeSignerClient:
         self,
         *,
         profile_name: str,
-        seed_id: str,
+        seed_id: int | str,
         hw_key: str = "auto",
         spc_f: str = "",
     ) -> dict[str, Any]:
         self.provision_calls.append(
             {"profile_name": profile_name, "seed_id": seed_id, "hw_key": hw_key, "spc_f": spc_f}
         )
+        # Mirror strict pool_server._validate_seed_id contract: positive 32-bit int in [1, 2_147_483_647]
+        if isinstance(seed_id, bool) or not isinstance(seed_id, int) or not (1 <= seed_id <= 2_147_483_647):
+            raise RuntimeError("invalid_seed_id")
         if self.provision_raises:
             raise RuntimeError("signer_tcp_connection_refused")
         return {
@@ -985,3 +988,46 @@ async def test_r1_regression_settings_inheritance_dup_name_fallback_validation_a
         headers=hdr,
     )
     assert r_bad_cat.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_r2_fallback_provision_passes_valid_32bit_int_seed_id_for_large_uids(
+    domain_client: AsyncClient,
+    domain_app_and_mocks: tuple[FastAPI, FakeTunnelHub, FakeSignerClient],
+    create_verified_user: UserFactory,
+) -> None:
+    """Verify empty prewarmed_profiles fallback derives a 32-bit int seed_id in [1, 2_147_483_647]
+    for real 64-bit Shopee UIDs (> 2_147_483_647) across POST /accounts and POST /accounts/bulk-import."""
+    _, _, fake_signer = domain_app_and_mocks
+    _, token, _ = await create_verified_user(email="r2seed@test.local", plan_code="vip3")
+    hdr = {"Authorization": f"Bearer {token}"}
+
+    cookie_large_1 = _make_cookie(
+        {"SPC_U": "6638062355", "SPC_ST": SAMPLE_SPC_ST, "SPC_F": "f1", "csrftoken": "c1"}
+    )
+    cookie_large_2 = _make_cookie(
+        {"SPC_U": "15483421273", "SPC_ST": SAMPLE_SPC_ST, "SPC_F": "f2", "csrftoken": "c2"}
+    )
+
+    fake_signer.provision_calls.clear()
+    r1 = await domain_client.post(
+        "/api/v3/accounts",
+        json={"name": "Large UID 1", "cookie": cookie_large_1},
+        headers=hdr,
+    )
+    assert r1.status_code == 201, r1.text
+
+    r2 = await domain_client.post(
+        "/api/v3/accounts/bulk-import",
+        json={"items": [{"name": "Large UID 2", "cookie": cookie_large_2}]},
+        headers=hdr,
+    )
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["created_count"] == 1
+    assert r2.json()["failed_count"] == 0
+
+    assert len(fake_signer.provision_calls) == 2
+    for call in fake_signer.provision_calls:
+        sid = call["seed_id"]
+        assert isinstance(sid, int) and not isinstance(sid, bool)
+        assert 1 <= sid <= 2_147_483_647

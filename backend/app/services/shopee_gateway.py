@@ -66,7 +66,7 @@ class SignerClientProtocol(Protocol):
         self,
         *,
         profile_name: str,
-        seed_id: str,
+        seed_id: int | str,
         hw_key: str = "auto",
         spc_f: str = "",
     ) -> dict[str, Any]: ...

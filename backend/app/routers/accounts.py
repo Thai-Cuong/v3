@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
@@ -337,6 +338,13 @@ async def _get_owned_account(
     return acc
 
 
+def _derive_signer_seed_id(spc_u: str) -> int:
+    """Derive a deterministic positive 32-bit int seed_id in [1, 2_147_483_647] matching pool_server._validate_seed_id."""
+    digest = hashlib.sha256(f"spc_u:{spc_u}".encode()).digest()
+    val = int.from_bytes(digest[:4], "big") % 2_147_483_647
+    return val if val >= 1 else 1
+
+
 def _parse_uuid(raw_id: str, label: str = "account_id") -> uuid.UUID:
     try:
         return uuid.UUID(raw_id)
@@ -514,10 +522,11 @@ async def _create_single_account(
                         message="Kho Device Profile tạo sẵn tạm hết và Signer Pool không khả dụng.",
                     )
                 gen_name = f"pw_live_{uuid.uuid4().hex[:12]}"
+                seed_int = _derive_signer_seed_id(spc_u)
                 try:
                     prov = await signer.provision_profile(
                         profile_name=gen_name,
-                        seed_id=spc_u,
+                        seed_id=seed_int,
                         hw_key="auto",
                         spc_f=parsed.spc_f,
                     )
