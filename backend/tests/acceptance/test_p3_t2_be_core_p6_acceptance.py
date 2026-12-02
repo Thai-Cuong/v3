@@ -1101,15 +1101,16 @@ async def test_tc_6_2_full_8_api_pipeline_worker_internal_rpc_lease_heartbeat_5_
     )
     app.state.publish_executor = api_executor
     try:
-        # Case A: `no_cart_policy = 'block'` -> FAILED (`NO_CART_BLOCKED`)
+        # Case A (AUD-013): `can_attach_cart=False` + `no_cart_policy = 'block'` when products requested -> FAILED (`NO_CART_BLOCKED`)
+        cart_item_payload = [{"item_id": "7439012345678909001", "shop_id": "294811223344", "title": "SP giỏ hàng"}]
         block_job_resp = await async_client.post(
             "/api/v3/publishing/jobs",
             headers=headers,
             json={
                 "account_id": str(acc_nocart_block.id),
                 "video_id": videos[1].video_id,
-                "caption": "Video không giỏ hàng bị chặn",
-                "products": [],
+                "caption": "Video gắn SP trên acc không có giỏ hàng bị chặn",
+                "products": cart_item_payload,
             },
         )
         assert block_job_resp.status_code == 201
@@ -1122,7 +1123,7 @@ async def test_tc_6_2_full_8_api_pipeline_worker_internal_rpc_lease_heartbeat_5_
         assert exec_block.json()["job"]["status"] == "FAILED"
         assert exec_block.json()["job"]["error_code"] == "NO_CART_BLOCKED"
 
-        # Case B: `no_cart_policy = 'post_without_cart'` -> PUBLISHED cleanly with `products == []`!
+        # Case B: `can_attach_cart=False` + `no_cart_policy = 'post_without_cart'` -> PUBLISHED cleanly with stripped `products == []`!
         allow_job_resp = await async_client.post(
             "/api/v3/publishing/jobs",
             headers=headers,
@@ -1130,7 +1131,7 @@ async def test_tc_6_2_full_8_api_pipeline_worker_internal_rpc_lease_heartbeat_5_
                 "account_id": str(acc_nocart_allow.id),
                 "video_id": videos[2].video_id,
                 "caption": "Video sạch đăng không kèm giỏ hàng #shopeevideo",
-                "products": [],
+                "products": cart_item_payload,
             },
         )
         assert allow_job_resp.status_code == 201

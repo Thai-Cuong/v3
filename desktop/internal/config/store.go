@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,9 +19,74 @@ const AppVersion = "2.0.0"
 
 const DefaultServerURL = "https://shopeevideo.duckdns.org"
 
+// TrustedServerHostsOverride allows build-time injection of additional production
+// HTTPS server hostnames (comma-separated), e.g.:
+//
+//	go build -ldflags "-X svs/desktop/internal/config.TrustedServerHostsOverride=svs.example.com,api.example.com"
+var TrustedServerHostsOverride = ""
+
 var trustedServerHosts = []string{
 	"shopeevideo.duckdns.org",
 	"shopeevideo.songgonnhe.com",
+}
+
+func normalizeTrustedHostEntry(raw string) (string, bool) {
+	entry := strings.TrimSpace(raw)
+	if entry == "" {
+		return "", false
+	}
+	if strings.Contains(entry, "://") {
+		u, err := url.Parse(entry)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Host == "" {
+			return "", false
+		}
+		if u.Path != "" && u.Path != "/" {
+			return "", false
+		}
+		entry = u.Hostname()
+	} else if strings.ContainsAny(entry, "/\\@:?#* \t\r\n") {
+		return "", false
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(entry)), ".")
+	if host == "" || host == "localhost" || !strings.Contains(host, ".") || net.ParseIP(host) != nil {
+		return "", false
+	}
+	for _, r := range host {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.') {
+			return "", false
+		}
+	}
+	if strings.HasPrefix(host, ".") || strings.HasPrefix(host, "-") || strings.HasSuffix(host, "-") || strings.Contains(host, "..") {
+		return "", false
+	}
+	return host, true
+}
+
+// TrustedServerHosts returns the deduplicated list of trusted production HTTPS server hostnames,
+// combining built-in defaults, build-time `-ldflags` TrustedServerHostsOverride, and optional
+// runtime SVS_TRUSTED_SERVER_HOSTS env overrides.
+func TrustedServerHosts() []string {
+	seen := make(map[string]struct{}, len(trustedServerHosts)+4)
+	out := make([]string, 0, len(trustedServerHosts)+4)
+	addRaw := func(raw string) {
+		if h, ok := normalizeTrustedHostEntry(raw); ok {
+			if _, exists := seen[h]; !exists {
+				seen[h] = struct{}{}
+				out = append(out, h)
+			}
+		}
+	}
+	for _, h := range trustedServerHosts {
+		addRaw(h)
+	}
+	for _, src := range []string{TrustedServerHostsOverride, os.Getenv("SVS_TRUSTED_SERVER_HOSTS")} {
+		for _, part := range strings.FieldsFunc(src, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		}) {
+			addRaw(part)
+		}
+	}
+	return out
 }
 
 // Store holds persisted desktop companion configuration.
@@ -268,7 +334,7 @@ func IsTrustedServerURL(raw string, existingServerURL string) bool {
 	if scheme != "https" {
 		return false
 	}
-	for _, h := range trustedServerHosts {
+	for _, h := range TrustedServerHosts() {
 		if host == h {
 			return true
 		}

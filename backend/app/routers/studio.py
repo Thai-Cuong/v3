@@ -510,7 +510,14 @@ async def list_studio_videos(
             .all()
         )
 
-        asset_ids = [v.asset_id for v in videos if v.asset_id]
+        asset_ids = list(
+            {
+                aid
+                for v in videos
+                for aid in (v.asset_id, v.latest_render_asset_id)
+                if aid
+            }
+        )
         machine_map: dict[str, str] = {}
         if asset_ids:
             a_rows = (
@@ -538,7 +545,7 @@ async def list_studio_videos(
             latest_render_id=str(v.latest_render_id) if v.latest_render_id else None,
             latest_render_asset_id=v.latest_render_asset_id,
             last_preset_name=v.last_preset_name,
-            device_machine_id=machine_map.get(v.asset_id, ""),
+            device_machine_id=machine_map.get(v.asset_id) or machine_map.get(v.latest_render_asset_id, ""),
             updated_at=v.updated_at,
         )
         for v in videos

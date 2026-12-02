@@ -50,6 +50,7 @@ var allowedSuffixes = []string{
 	".tiktokcdn-eu.com",
 	".tiktokv.com",
 	".ibyteimg.com",
+	".ibytedtos.com",
 	".byteimg.com",
 	".byteoversea.com",
 	".muscdn.com",

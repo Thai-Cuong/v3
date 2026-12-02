@@ -970,7 +970,7 @@ async def test_r1_proxy_ssrf_rls_mcn_and_one_click_mark_all_notifications_read(
     assert created.status_code == 201
     acc_id = created.json()["id"]
 
-    # 2. Proxy SSRF guard: private/loopback/IMDS/CGNAT/IPv6-mapped/invalid-port MUST all return 400 (not 500)
+    # 2. Proxy SSRF & scheme guard (AUD-015): private/loopback/IMDS/CGNAT/IPv6-mapped/invalid-port AND socks5/socks5h MUST return 400
     for bad_proxy in (
         "http://127.0.0.1:8080",
         "http://10.1.2.3:3128",
@@ -978,6 +978,8 @@ async def test_r1_proxy_ssrf_rls_mcn_and_one_click_mark_all_notifications_read(
         "http://192.168.1.1:8080",
         "http://169.254.169.254:80",
         "socks5://100.64.0.10:1080",
+        "socks5://203.113.148.22:1080",
+        "socks5h://203.113.148.22:1080",
         "http://[::1]:8080",
         "http://[::ffff:127.0.0.1]:8080",
         "http://203.113.148.22:99999",
@@ -989,8 +991,9 @@ async def test_r1_proxy_ssrf_rls_mcn_and_one_click_mark_all_notifications_read(
     with pytest.raises(ProxySSRFError):
         validate_proxy_url("http://rebind.proxy.example:8080", dns_resolver=lambda _h, _p: ["203.113.148.22", "192.168.1.9"])
 
-    pr_ok = await client.post("/api/v3/accounts/test-proxy", headers=hdr_a, json={"proxy_url": "socks5h://203.113.148.22:1080"})
-    assert pr_ok.status_code == 200 and pr_ok.json()["ok"] is True and pr_ok.json()["proxy_country"] == "VN"
+    for good_proxy in ("http://203.113.148.22:8080", "https://203.113.148.22:8443"):
+        pr_ok = await client.post("/api/v3/accounts/test-proxy", headers=hdr_a, json={"proxy_url": good_proxy})
+        assert pr_ok.status_code == 200 and pr_ok.json()["ok"] is True and pr_ok.json()["proxy_country"] == "VN"
 
     # 3. FORCE RLS isolation & owner-only cookie decrypt
     assert (await client.get(f"/api/v3/accounts/{acc_id}/cookie", headers=hdr_b)).status_code == 404

@@ -30,7 +30,39 @@ if exist "%V3_ROOT%\.env" (
     echo [1/5] Khong thay .env, su dung cau hinh local dev mac dinh (setup_local_env.py).
 )
 
-rem --- Thiet lap gia tri mac dinh cho Local Dev ---
+rem --- Dong bo JWT_SECRET <-> JWT_SECRET_KEY va tu sinh secret 32-byte hex neu thieu ---
+if defined JWT_SECRET if not defined JWT_SECRET_KEY set "JWT_SECRET_KEY=%JWT_SECRET%"
+if defined JWT_SECRET_KEY if not defined JWT_SECRET set "JWT_SECRET=%JWT_SECRET_KEY%"
+
+set "SVS_SECRETS_UPDATED=0"
+if not defined SVS_MASTER_KEY (
+    call :gen_secret32 SVS_MASTER_KEY
+    set "SVS_SECRETS_UPDATED=1"
+)
+if not defined JWT_SECRET (
+    call :gen_secret32 JWT_SECRET
+    set "JWT_SECRET_KEY=%JWT_SECRET%"
+    set "SVS_SECRETS_UPDATED=1"
+)
+if not defined JWT_SECRET_KEY (
+    set "JWT_SECRET_KEY=%JWT_SECRET%"
+    set "SVS_SECRETS_UPDATED=1"
+)
+if not defined INTERNAL_SECRET (
+    call :gen_secret32 INTERNAL_SECRET
+    set "SVS_SECRETS_UPDATED=1"
+)
+if not defined SIGNER_POOL_SECRET (
+    call :gen_secret32 SIGNER_POOL_SECRET
+    set "SVS_SECRETS_UPDATED=1"
+)
+
+if "%SVS_SECRETS_UPDATED%"=="1" (
+    echo [1/5] Da tu dong sinh khoa bao mat local dev hop le va luu vao .env.
+    call :persist_local_secrets
+)
+
+rem --- Thiet lap gia tri mac dinh cho Local Dev (khop setup_local_env.py & .env.example) ---
 if not defined APP_ENV set "APP_ENV=local"
 if not defined APP_VERSION set "APP_VERSION=3.0.0"
 if not defined SVS_TEST_PG_HOST set "SVS_TEST_PG_HOST=127.0.0.1"
@@ -98,12 +130,13 @@ start "SVS V3 API Gateway (:8000)" cmd /k "cd /d ""%V3_ROOT%\backend"" && ""%VEN
 start "SVS V3 ARQ Worker" cmd /k "cd /d ""%V3_ROOT%\backend"" && ""%VENV_PY%"" -m arq app.workers.arq_settings.WorkerSettings"
 start "SVS V3 Frontend Vite (:5176)" cmd /k "cd /d ""%V3_ROOT%\frontend"" && npm run dev -- --port 5176"
 
-rem --- Tuy chon mo ShopeeVideo.exe neu da duoc build ---
+rem --- Tuy chon mo ShopeeVideo.exe o che do Local Dev (SVS_DEV_MODE=true) ---
+set "SVS_DEV_MODE=true"
 if exist "%V3_ROOT%\desktop\ShopeeVideo.exe" (
-    echo [5/5] Phat hien desktop\ShopeeVideo.exe - dang khoi chay Desktop Companion...
+    echo [5/5] Phat hien desktop\ShopeeVideo.exe - dang khoi chay Desktop Companion ^(SVS_DEV_MODE=true^)...
     start "SVS V3 Desktop Companion" "%V3_ROOT%\desktop\ShopeeVideo.exe"
 ) else if exist "%V3_ROOT%\downloads\ShopeeVideo.exe" (
-    echo [5/5] Phat hien downloads\ShopeeVideo.exe - dang khoi chay Desktop Companion...
+    echo [5/5] Phat hien downloads\ShopeeVideo.exe - dang khoi chay Desktop Companion ^(SVS_DEV_MODE=true^)...
     start "SVS V3 Desktop Companion" "%V3_ROOT%\downloads\ShopeeVideo.exe"
 ) else (
     echo [5/5] Chua co file ShopeeVideo.exe ^(bo qua khoi chay Desktop Companion^).
@@ -119,4 +152,12 @@ echo   - Signer Pool TCP  : 127.0.0.1:9091
 echo ========================================================================
 echo.
 pause
+exit /b 0
+
+:gen_secret32
+for /f "usebackq delims=" %%S in (`powershell -NoProfile -Command "$b = New-Object byte[] 32; $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create(); $rng.GetBytes($b); $rng.Dispose(); ([System.BitConverter]::ToString($b) -replace '-','').ToLowerInvariant()"`) do set "%~1=%%S"
+exit /b 0
+
+:persist_local_secrets
+powershell -NoProfile -Command "$envPath = Join-Path $env:V3_ROOT '.env'; $lines = [System.Collections.Generic.List[string]]::new(); if (Test-Path $envPath) { foreach ($ln in @(Get-Content -Path $envPath -Encoding UTF8)) { if ($null -ne $ln) { [void]$lines.Add([string]$ln) } } }; $keys = @('SVS_MASTER_KEY','JWT_SECRET','JWT_SECRET_KEY','INTERNAL_SECRET','SIGNER_POOL_SECRET'); foreach ($k in $keys) { $val = [Environment]::GetEnvironmentVariable($k); if ([string]::IsNullOrEmpty($val)) { continue }; $found = $false; for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match ('^' + [regex]::Escape($k) + '=')) { $found = $true; if ($lines[$i].Trim() -eq ($k + '=')) { $lines[$i] = ($k + '=' + $val) }; break } }; if (-not $found) { [void]$lines.Add($k + '=' + $val) } }; [System.IO.File]::WriteAllText($envPath, ($lines -join [Environment]::NewLine) + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))"
 exit /b 0

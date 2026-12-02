@@ -258,10 +258,12 @@ services:
       - POSTGRES_DB=${POSTGRES_DB:-svs_v3}
       - POSTGRES_USER=${POSTGRES_USER:-postgres}
       - POSTGRES_PASSWORD
+      - SVS_MIGRATOR_PASSWORD=${SVS_MIGRATOR_PASSWORD:?SVS_MIGRATOR_PASSWORD is required}
+      - SVS_APP_PASSWORD=${SVS_APP_PASSWORD:?SVS_APP_PASSWORD is required}
       - TZ=Asia/Ho_Chi_Minh
     volumes:
       - ./infra/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
-      - ./infra/postgres/init_roles.sql:/docker-entrypoint-initdb.d/01_init_roles.sql:ro
+      - ./infra/postgres/init_roles.sh:/docker-entrypoint-initdb.d/01_init_roles.sh:ro
       - svs_v3_pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-svs_v3}"]

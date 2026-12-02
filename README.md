@@ -26,7 +26,7 @@ Nền tảng SaaS đa người dùng (Multi-Tenant) quản lý kênh TikTok, t�
 ### Yêu cầu trước khi chạy
 - Python 3.12 trong `.venv\` (`v3\.venv\Scripts\python.exe`)
 - Node.js 20+ đã cài dependencies trong `frontend\` (`npm install`)
-- File `.env` sao chép từ `.env.example` (hoặc để script dùng cấu hình mặc định local dev khớp `setup_local_env.py`)
+- File `.env` sao chép từ `.env.example` (mật khẩu local mặc định đồng bộ `svs_migrator_local_dev` / `svs_app_local_dev` khớp `setup_local_env.py`; nếu chưa có `.env` hoặc các biến `JWT_SECRET`/`JWT_SECRET_KEY`/`SVS_MASTER_KEY`/`INTERNAL_SECRET` đang trống, `START_V3_LOCAL.bat` sẽ tự sinh khóa ngẫu nhiên 32-byte hợp lệ và lưu vào `.env`).
 
 ### Chạy 1 cú click
 Nhấp đúp hoặc chạy từ Command Prompt tại thư mục `v3\`:
@@ -36,10 +36,10 @@ START_V3_LOCAL.bat
 ```
 
 Script tự động thực hiện lần lượt:
-1. Kiểm tra `.venv\Scripts\python.exe` và nạp biến môi trường từ `.env` (nếu có, không in secret ra màn hình).
+1. Kiểm tra `.venv\Scripts\python.exe`, nạp biến môi trường từ `.env` và tự sinh/lưu các khóa local dev (`SVS_MASTER_KEY`, `JWT_SECRET`, `JWT_SECRET_KEY`, `INTERNAL_SECRET`, `SIGNER_POOL_SECRET`) nếu còn trống (không in secret ra màn hình).
 2. Khởi động & kiểm tra PostgreSQL 16 cục bộ (`:5432`) cùng 2 Redis (`redis-queue :6379`, `redis-cache :6380`) qua `infra\scripts\setup_local_env.py`.
 3. Chạy `alembic upgrade head` bằng `MIGRATION_DATABASE_URL` trong scope tách biệt, sau đó xóa sạch biến này trước khi khởi chạy dịch vụ runtime.
-4. Mở 4 cửa sổ riêng biệt (`Signer Pool :9091`, `API Gateway :8000`, `ARQ Worker`, `Frontend Vite :5176`) và tự mở `ShopeeVideo.exe` nếu đã build sẵn.
+4. Mở 4 cửa sổ riêng biệt (`Signer Pool :9091`, `API Gateway :8000`, `ARQ Worker`, `Frontend Vite :5176`) và tự mở `ShopeeVideo.exe` (với `SVS_DEV_MODE=true`) nếu đã build sẵn.
 
 Truy cập sau khi khởi động:
 - **Web UI:** `http://127.0.0.1:5176`
@@ -53,9 +53,10 @@ Truy cập sau khi khởi động:
 ### 3.1. Chuẩn bị máy chủ & biến môi trường
 ```bash
 cp .env.example .env
-# Điền các giá trị sinh ngẫu nhiên mạnh (>= 32 bytes):
-# SVS_DOMAIN, POSTGRES_PASSWORD, DATABASE_URL (svs_app), MIGRATION_DATABASE_URL (svs_migrator),
-# SVS_MASTER_KEY, JWT_SECRET, INTERNAL_SECRET, SIGNER_POOL_SECRET, SMTP_*
+# Điền các giá trị sinh ngẫu nhiên mạnh (>= 32 bytes) cho Production (KHÔNG dùng mật khẩu *_local_dev):
+# SVS_DOMAIN, POSTGRES_PASSWORD, SVS_MIGRATOR_PASSWORD, SVS_APP_PASSWORD,
+# DATABASE_URL (svs_app), MIGRATION_DATABASE_URL (svs_migrator),
+# SVS_MASTER_KEY, JWT_SECRET, JWT_SECRET_KEY, INTERNAL_SECRET, SIGNER_POOL_SECRET, SMTP_*
 ```
 
 ### 3.2. Build Frontend tĩnh & `ShopeeVideo.exe`

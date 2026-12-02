@@ -288,6 +288,20 @@ func main() {
 		defer stateMu.RUnlock()
 		return st.ServerURL
 	}
+	getAllowedOrigins := func() []string {
+		stateMu.RLock()
+		defer stateMu.RUnlock()
+		srv := strings.TrimSpace(st.ServerURL)
+		web := strings.TrimSpace(st.EffectiveWebURL())
+		out := make([]string, 0, 2)
+		if srv != "" {
+			out = append(out, srv)
+		}
+		if web != "" && web != srv {
+			out = append(out, web)
+		}
+		return out
+	}
 	getWebURL := func() string {
 		stateMu.RLock()
 		defer stateMu.RUnlock()
@@ -527,11 +541,12 @@ func main() {
 	previewSrv := &http.Server{
 		Addr: actualPreviewAddr,
 		Handler: localhttp.NewServerHandler(localhttp.Config{
-			StoreFunc:  getStore,
-			TokenFunc:  getPreviewToken,
-			OriginFunc: getAllowedOrigin,
-			IPCSecret:  ipcSecret,
-			OnPair:     onPair,
+			StoreFunc:   getStore,
+			TokenFunc:   getPreviewToken,
+			OriginFunc:  getAllowedOrigin,
+			OriginsFunc: getAllowedOrigins,
+			IPCSecret:   ipcSecret,
+			OnPair:      onPair,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,

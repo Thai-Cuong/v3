@@ -40,6 +40,7 @@ import asyncpg
 import httpx
 import redis.asyncio as aioredis
 from playwright.async_api import BrowserContext, Page, async_playwright
+from playwright.async_api import Error as PwError
 from playwright.async_api import Response as PwResponse
 
 OTP_REGEX = re.compile(r"OTP=(\d{6})")
@@ -155,13 +156,13 @@ class NetworkAndConsoleRecorder:
     duplicate_details: list[dict[str, Any]] = field(default_factory=list)
     current_phase: str = "init"
     allowed_http_error_statuses: set[int] = field(default_factory=set)
-    _phase_burst_seen: dict[tuple[str, str, str], float] = field(default_factory=dict)
+    _phase_burst_seen: dict[tuple[str, str, str, str], float] = field(default_factory=dict)
 
     def set_phase(self, name: str, *, allowed_statuses: set[int] | None = None) -> None:
         self.current_phase = name
         self.allowed_http_error_statuses = set(allowed_statuses or ())
 
-    def attach(self, page: Page) -> None:
+    def attach(self, page: Page, context_tag: str = "default") -> None:
         page.on("pageerror", lambda exc: self.console_errors.append({
             "phase": self.current_phase,
             "kind": "pageerror",
@@ -203,10 +204,11 @@ class NetworkAndConsoleRecorder:
             path_with_query = parsed.path + (f"?{parsed.query}" if parsed.query else "")
             try:
                 body_bytes = len(await resp.body())
-            except (RuntimeError, ValueError):
+            except (RuntimeError, ValueError, PwError):
                 body_bytes = 0
             now_mono = time.monotonic()
             event = {
+                "context": context_tag,
                 "phase": self.current_phase,
                 "method": resp.request.method,
                 "path": path_with_query,
@@ -216,12 +218,13 @@ class NetworkAndConsoleRecorder:
             }
             self.network_events.append(event)
 
-            # Check unexpected duplicate requests within the same phase & burst window (1.5s for GET/refresh/me)
+            # Check unexpected duplicate requests within the same context/phase & burst window (1.5s for GET/refresh/me)
             if resp.request.method == "GET" or path_with_query in ("/api/v3/auth/refresh", "/api/v3/auth/logout"):
-                key = (self.current_phase, resp.request.method, path_with_query)
+                key = (self.current_phase, context_tag, resp.request.method, path_with_query)
                 prev = self._phase_burst_seen.get(key)
                 if prev is not None and (now_mono - prev) < 1.5:
                     self.duplicate_details.append({
+                        "context": context_tag,
                         "phase": self.current_phase,
                         "method": resp.request.method,
                         "path": path_with_query,
@@ -835,7 +838,7 @@ async def run_e2e(args: argparse.Namespace) -> int:
                 try:
                     ctx_a: BrowserContext = await browser.new_context(viewport={"width": 1920, "height": 1080})
                     page: Page = await ctx_a.new_page()
-                    recorder.attach(page)
+                    recorder.attach(page, "ctx_a")
 
                     # TC-1.2a: Cold load -> expected single 401 refresh check, verify V2 CSS tokens & Auth screen
                     recorder.set_phase("cold_boot", allowed_statuses={401})
@@ -956,7 +959,7 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     # TC-1.3: Multi-tab cold refresh + concurrent 5s rotated_at grace + change-password + logout + lockout + reset
                     recorder.set_phase("tc_1_3_multitab_refresh")
                     page2: Page = await ctx_a.new_page()
-                    recorder.attach(page2)
+                    recorder.attach(page2, "ctx_a_tab2")
                     await page2.goto(vite_url, wait_until="networkidle")
                     await page2.get_by_label("Điều hướng chính").wait_for(state="visible")
                     assert recorder.count_in_phase("tc_1_3_multitab_refresh", "POST", "/api/v3/auth/refresh") == 1
@@ -1046,7 +1049,7 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     # TC-1.6: Admin Login in isolated BrowserContext -> 4 Admin Tabs + Suspend + Unsuspend & Upgrade VIP2
                     ctx_admin: BrowserContext = await browser.new_context(viewport={"width": 1920, "height": 1080})
                     admin_page: Page = await ctx_admin.new_page()
-                    recorder.attach(admin_page)
+                    recorder.attach(admin_page, "ctx_admin")
 
                     recorder.set_phase("admin_cold_boot", allowed_statuses={401})
                     await admin_page.goto(vite_url, wait_until="networkidle")
@@ -1122,10 +1125,11 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     await user_a_row.get_by_text("VIP 2").wait_for(state="visible")
 
                     # Switch back to userA context, re-login cleanly and verify Quota Modal shows VIP 2 (3 acc · 50/acc · 1.000 units)
+                    await ctx_a.close()
                     recorder.set_phase("tc_1_6_user_vip2_verify", allowed_statuses={401, 403})
                     ctx_a2: BrowserContext = await browser.new_context(viewport={"width": 1920, "height": 1080})
                     page_a2: Page = await ctx_a2.new_page()
-                    recorder.attach(page_a2)
+                    recorder.attach(page_a2, "ctx_a2")
                     await page_a2.goto(vite_url, wait_until="networkidle")
                     await page_a2.get_by_test_id("login-email").fill(user_a_email)
                     await page_a2.get_by_test_id("login-password").fill(user_a_new_pass)
@@ -1181,7 +1185,6 @@ async def run_e2e(args: argparse.Namespace) -> int:
 
                     await ctx_a2.close()
                     await ctx_admin.close()
-                    await ctx_a.close()
                 finally:
                     await browser.close()
 

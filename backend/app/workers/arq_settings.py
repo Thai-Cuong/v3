@@ -100,13 +100,13 @@ def build_worker_jobs() -> tuple[list[Callable[..., Any]], list[CronJob]]:
         *SCHEDULER_CRON_JOBS,
     ]
 
-    # Wave 2: Profile Pre-warmer (every 5 minutes)
+    # Wave 2: Profile Pre-warmer (every 5 minutes; bounded batch=2 + Redis lock TTL=330s)
     prewarmer_mod = _try_import_optional_worker_module("app.workers.profile_prewarmer")
     if prewarmer_mod is not None:
         prewarm_fn = getattr(prewarmer_mod, "run_profile_prewarmer", None)
         if callable(prewarm_fn) and prewarm_fn not in functions:
             functions.append(prewarm_fn)
-            cron_jobs.append(cron(prewarm_fn, minute=EVERY_5_MINUTES))
+            cron_jobs.append(cron(prewarm_fn, minute=EVERY_5_MINUTES, timeout=330, unique=True))
             logger.info("Registered ARQ job & 5-minute cron: app.workers.profile_prewarmer.run_profile_prewarmer")
 
     return functions, cron_jobs

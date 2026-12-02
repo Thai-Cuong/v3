@@ -9,6 +9,12 @@
 #   4. Serve React SPA from `/srv/frontend` with immutable asset caching.
 # ==============================================================================
 
+{
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
 {$SVS_DOMAIN:localhost} {
 	encode zstd gzip
 
@@ -28,13 +34,19 @@
 	# Backend REST API & Healthcheck
 	@api path /api/v3/* /healthz
 	handle @api {
-		reverse_proxy api:8000
+		reverse_proxy api:8000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 
 	# Realtime & Desktop Companion WebSocket Hubs (/ws/web, /ws/desktop)
 	@ws path /ws/*
 	handle @ws {
-		reverse_proxy api:8000
+		reverse_proxy api:8000 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+		}
 	}
 
 	# Desktop Companion Binary Downloads (e.g. /downloads/ShopeeVideo.exe)

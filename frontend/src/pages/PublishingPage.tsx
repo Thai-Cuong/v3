@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -16,9 +16,11 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react'
 import { ApiError, apiRequest } from '@/api/client'
 import { ACCOUNTS_QUERY_KEYS } from '@/api/queries/accounts'
+import { useDesktopDevices } from '@/api/queries/desktop'
 import {
   useCreateCampaign,
   useCreatePublishJob,
@@ -36,6 +38,7 @@ import {
   type PublishJobResponse,
   type PublishJobTransitionItem,
 } from '@/api/queries/publishing'
+import { useSettingsValues } from '@/api/queries/system'
 import {
   DEFAULT_CAPTION_TEMPLATE,
   DEFAULT_HASHTAGS,
@@ -43,7 +46,12 @@ import {
   formatShopeeCaption,
 } from '@/shared/caption'
 import { useAuth } from '@/shared/authContext'
-import { cn, fmtShortDateTime, toDatetimeLocalValue } from '@/shared/format'
+import { cn, fmtBytes, fmtDuration, fmtShortDateTime, toDatetimeLocalValue } from '@/shared/format'
+import {
+  DEFAULT_LOCAL_PREVIEW_BASE,
+  uploadLocalVideo,
+  type LocalImportResult,
+} from '@/shared/localPreview'
 import { readLocationQuery } from '@/shared/router'
 import { computeAutoScheduleSummary } from '@/shared/schedule'
 import {
@@ -130,7 +138,12 @@ function formatApiErrorMessage(err: unknown): string {
 }
 
 export default function PublishingPage() {
-  const { pushToast } = useAuth()
+  const {
+    pushToast,
+    desktopOnline: ctxDesktopOnline,
+    previewToken: ctxPreviewToken,
+    previewAddr: ctxPreviewAddr,
+  } = useAuth()
   const qc = useQueryClient()
   const initialParams = useMemo(
     () => new URLSearchParams(typeof window !== 'undefined' ? window.location.search : ''),
@@ -160,9 +173,20 @@ export default function PublishingPage() {
   const [accountFilter, setAccountFilter] = useState('ALL')
   const [search, setSearch] = useState(() => initialQuery.q || '')
 
-  // Overview query (1 single GET)
+  // Overview query (1 single GET) + cached settings values (shared with SettingsPage via TanStack Query)
   const overviewQuery = usePublishingOverview()
   const overview = overviewQuery.data
+  const settingsQuery = useSettingsValues()
+
+  const effectiveDefaultHashtags = useMemo(() => {
+    const raw = settingsQuery.data?.values?.['publish.default_hashtags']
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : DEFAULT_HASHTAGS
+  }, [settingsQuery.data?.values])
+
+  const effectiveCaptionTemplate = useMemo(() => {
+    const raw = settingsQuery.data?.values?.['publish.caption_template']
+    return typeof raw === 'string' && raw.trim() ? raw.trim() : DEFAULT_CAPTION_TEMPLATE
+  }, [settingsQuery.data?.values])
 
   const jobs = useMemo(() => overview?.jobs ?? [], [overview?.jobs])
   const campaigns = useMemo(() => overview?.campaigns ?? [], [overview?.campaigns])
@@ -209,12 +233,28 @@ export default function PublishingPage() {
   const [jobVideoId, setJobVideoId] = useState('')
   const [jobLocalAssetId, setJobLocalAssetId] = useState('')
   const [jobCaption, setJobCaption] = useState(DEFAULT_CAPTION_TEMPLATE)
+  const [jobCaptionDirty, setJobCaptionDirty] = useState(false)
   const [jobScheduleMode, setJobScheduleMode] = useState<'schedule' | 'now'>('schedule')
   const [jobScheduledAt, setJobScheduledAt] = useState('')
   const [jobAttachCart, setJobAttachCart] = useState(true)
   const [jobNoCartPolicy, setJobNoCartPolicy] = useState<'block' | 'post_without_cart'>('block')
   const [jobNoCartDirty, setJobNoCartDirty] = useState(false)
   const [jobFormError, setJobFormError] = useState('')
+
+  // Local MP4 import (V2 parity via ShopeeVideo.exe :17890/local/import)
+  const localMp4InputRef = useRef<HTMLInputElement | null>(null)
+  const [uploadingLocalMp4, setUploadingLocalMp4] = useState(false)
+  const [localUploadInfo, setLocalUploadInfo] = useState<(LocalImportResult & { file_name: string }) | null>(null)
+  const [localUploadError, setLocalUploadError] = useState('')
+
+  const desktopDevicesQuery = useDesktopDevices(jobModalOpen)
+  const activeOnlineDevice = useMemo(
+    () => (desktopDevicesQuery.data?.items ?? []).find((d) => d.online) ?? null,
+    [desktopDevicesQuery.data?.items]
+  )
+  const localDesktopOnline = activeOnlineDevice !== null || ctxDesktopOnline
+  const localPreviewToken = activeOnlineDevice?.preview_token || ctxPreviewToken
+  const localPreviewAddr = activeOnlineDevice?.preview_addr || ctxPreviewAddr || DEFAULT_LOCAL_PREVIEW_BASE
 
   // Reschedule Modal
   const [rescheduleTarget, setRescheduleTarget] = useState<PublishJobResponse | null>(null)
@@ -240,6 +280,7 @@ export default function PublishingPage() {
   const [campEnd, setCampEnd] = useState('22:00')
   const [campJitter, setCampJitter] = useState('15')
   const [campCaption, setCampCaption] = useState(DEFAULT_CAPTION_TEMPLATE)
+  const [campCaptionDirty, setCampCaptionDirty] = useState(false)
   const [campAutoAttach, setCampAutoAttach] = useState(true)
   const [campNoCartPolicy, setCampNoCartPolicy] = useState<'block' | 'post_without_cart'>('block')
   const [campNoCartDirty, setCampNoCartDirty] = useState(false)
@@ -274,16 +315,28 @@ export default function PublishingPage() {
     [readyVideos, jobVideoId]
   )
 
+  useEffect(() => {
+    if (jobModalOpen && !jobCaptionDirty) {
+      setJobCaption(effectiveCaptionTemplate)
+    }
+  }, [jobModalOpen, jobCaptionDirty, effectiveCaptionTemplate])
+
+  useEffect(() => {
+    if (campModalOpen && !editingCamp && !campCaptionDirty) {
+      setCampCaption(effectiveCaptionTemplate)
+    }
+  }, [campModalOpen, editingCamp, campCaptionDirty, effectiveCaptionTemplate])
+
   const captionPreview = useMemo(() => {
     const firstProdTitle = selectedReadyVideo?.matched_products?.[0]?.title || ''
     return formatShopeeCaption({
       template: jobCaption,
       productTitle: firstProdTitle,
       videoCaption: selectedReadyVideo?.description || '',
-      defaultHashtags: DEFAULT_HASHTAGS,
+      defaultHashtags: effectiveDefaultHashtags,
       maxLength: SHOPEE_CAPTION_MAX_LEN,
     })
-  }, [jobCaption, selectedReadyVideo])
+  }, [jobCaption, selectedReadyVideo, effectiveDefaultHashtags])
 
   const campCaptionPreview = useMemo(
     () =>
@@ -291,10 +344,10 @@ export default function PublishingPage() {
         template: campCaption,
         productTitle: 'Sản phẩm Shopee nổi bật',
         videoCaption: 'Video review sản phẩm',
-        defaultHashtags: DEFAULT_HASHTAGS,
+        defaultHashtags: effectiveDefaultHashtags,
         maxLength: SHOPEE_CAPTION_MAX_LEN,
       }),
-    [campCaption]
+    [campCaption, effectiveDefaultHashtags]
   )
 
   const counts = useMemo(
@@ -349,7 +402,11 @@ export default function PublishingPage() {
     setJobAccountId(defaultAcc?.id || '')
     setJobVideoId(readyVideos[0]?.video_id || '')
     setJobLocalAssetId('')
-    setJobCaption(DEFAULT_CAPTION_TEMPLATE)
+    setLocalUploadInfo(null)
+    setLocalUploadError('')
+    setUploadingLocalMp4(false)
+    setJobCaption(effectiveCaptionTemplate)
+    setJobCaptionDirty(false)
     setJobScheduleMode('schedule')
     const tomorrow = new Date(Date.now() + 3600_000)
     setJobScheduledAt(toDatetimeLocalValue(tomorrow.toISOString()))
@@ -360,6 +417,33 @@ export default function PublishingPage() {
     setJobNoCartDirty(false)
     setJobFormError('')
     setJobModalOpen(true)
+  }
+
+  const handleLocalMp4Pick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setLocalUploadError('')
+    if (!localDesktopOnline || !localPreviewToken) {
+      const msg = 'Vui lòng bật ứng dụng máy tính ShopeeVideo.exe trước khi tải video MP4 cục bộ.'
+      setLocalUploadError(msg)
+      pushToast('warning', msg)
+      return
+    }
+    setUploadingLocalMp4(true)
+    try {
+      const res = await uploadLocalVideo(file, localPreviewToken, localPreviewAddr)
+      setLocalUploadInfo({ ...res, file_name: file.name })
+      setJobLocalAssetId(res.asset_id)
+      setJobVideoId('')
+      pushToast('success', `Đã nạp video "${file.name}" vào máy trạm (${res.asset_id})`)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setLocalUploadError(msg)
+      pushToast('error', msg)
+    } finally {
+      setUploadingLocalMp4(false)
+    }
   }
 
   const handleCreateJobSubmit = async (e: React.FormEvent) => {
@@ -533,6 +617,7 @@ export default function PublishingPage() {
   const openCampaignModal = (camp?: PublishCampaignResponse) => {
     setCampError('')
     setCampNoCartDirty(false)
+    setCampCaptionDirty(false)
     if (camp) {
       setEditingCamp(camp)
       setCampName(camp.name)
@@ -542,7 +627,7 @@ export default function PublishingPage() {
       setCampStart(camp.start_time_hhmm || '08:00')
       setCampEnd(camp.end_time_hhmm || '22:00')
       setCampJitter(String(camp.jitter_minutes ?? 15))
-      setCampCaption(camp.caption_template || DEFAULT_CAPTION_TEMPLATE)
+      setCampCaption(camp.caption_template || effectiveCaptionTemplate)
       setCampAutoAttach(Boolean(camp.auto_attach_product))
       setCampNoCartPolicy(resolveAccountPolicy(camp.account_id))
       setCampEnabled(Boolean(camp.enabled))
@@ -556,7 +641,7 @@ export default function PublishingPage() {
       setCampStart('08:00')
       setCampEnd('22:00')
       setCampJitter('15')
-      setCampCaption(DEFAULT_CAPTION_TEMPLATE)
+      setCampCaption(effectiveCaptionTemplate)
       setCampAutoAttach(true)
       setCampNoCartPolicy(resolveAccountPolicy(defaultAccId))
       setCampEnabled(true)
@@ -579,7 +664,7 @@ export default function PublishingPage() {
       start_time_hhmm: campStart || '08:00',
       end_time_hhmm: campEnd || '22:00',
       jitter_minutes: Math.max(0, Math.min(60, Number(campJitter) || 0)),
-      caption_template: campCaption.trim() || DEFAULT_CAPTION_TEMPLATE,
+      caption_template: campCaption.trim() || effectiveCaptionTemplate,
       auto_attach_product: campAutoAttach,
       enabled: campEnabled,
     }
@@ -1307,14 +1392,64 @@ export default function PublishingPage() {
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <FormField
-              label="Mã tệp cục bộ (local_asset_id, tùy chọn)"
-              hint="Dùng khi đăng trực tiếp tệp MP4 từ ShopeeVideo.exe"
+              label="Tệp MP4 cục bộ / Mã tệp (local_asset_id, tùy chọn)"
+              hint="Chọn tệp .mp4 từ máy tính (nạp qua ShopeeVideo.exe) hoặc nhập thủ công local_asset_id."
             >
-              <Input
-                value={jobLocalAssetId}
-                onChange={(e) => setJobLocalAssetId(e.target.value)}
-                placeholder="asset_..."
-              />
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={localMp4InputRef}
+                    type="file"
+                    accept="video/mp4,video/*"
+                    data-testid="publishing-local-mp4-input"
+                    className="sr-only"
+                    onChange={(e) => void handleLocalMp4Pick(e)}
+                  />
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    data-testid="publishing-local-mp4-btn"
+                    loading={uploadingLocalMp4}
+                    onClick={() => localMp4InputRef.current?.click()}
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    {uploadingLocalMp4 ? 'Đang nạp MP4...' : 'Chọn tệp .mp4 từ máy tính'}
+                  </Button>
+                  <Input
+                    value={jobLocalAssetId}
+                    onChange={(e) => setJobLocalAssetId(e.target.value)}
+                    placeholder="asset_..."
+                    className="flex-1 font-mono text-[12px]"
+                  />
+                </div>
+                {localUploadInfo && (
+                  <p
+                    data-testid="publishing-local-mp4-info"
+                    className="flex items-center gap-1.5 text-[11.5px] text-emerald-700"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Đã nạp <strong>{localUploadInfo.file_name}</strong> ({localUploadInfo.asset_id}
+                      {localUploadInfo.file_size ? ` · ${fmtBytes(localUploadInfo.file_size)}` : ''}
+                      {localUploadInfo.duration_ms
+                        ? ` · ${fmtDuration(localUploadInfo.duration_ms / 1000)}`
+                        : ''}
+                      )
+                    </span>
+                  </p>
+                )}
+                {localUploadError && (
+                  <p
+                    data-testid="publishing-local-mp4-error"
+                    role="alert"
+                    className="flex items-center gap-1.5 text-[11.5px] text-red-600"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{localUploadError}</span>
+                  </p>
+                )}
+              </div>
             </FormField>
 
             <FormField label="Chính sách không có quyền giỏ hàng">
@@ -1363,9 +1498,12 @@ export default function PublishingPage() {
           >
             <Textarea
               value={jobCaption}
-              onChange={(e) => setJobCaption(e.target.value)}
+              onChange={(e) => {
+                setJobCaption(e.target.value)
+                setJobCaptionDirty(true)
+              }}
               rows={3}
-              placeholder={DEFAULT_CAPTION_TEMPLATE}
+              placeholder={effectiveCaptionTemplate}
             />
           </FormField>
 
@@ -1664,7 +1802,10 @@ export default function PublishingPage() {
           >
             <Textarea
               value={campCaption}
-              onChange={(e) => setCampCaption(e.target.value)}
+              onChange={(e) => {
+                setCampCaption(e.target.value)
+                setCampCaptionDirty(true)
+              }}
               rows={2}
             />
           </FormField>

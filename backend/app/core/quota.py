@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal
@@ -11,7 +13,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import with_tenant_tx
+from app.core.database import get_initialized_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.models.auth import Plan, User
 from app.models.desktop import DesktopDevice
@@ -72,6 +74,28 @@ class QuotaReservation:
     units: int
     committed: bool = False
     refunded: bool = False
+
+
+@asynccontextmanager
+async def _independent_quota_session(
+    caller_session: AsyncSession | None,
+) -> AsyncIterator[tuple[AsyncSession, bool]]:
+    """Open a short independent DB session whenever the app session factory is initialized.
+
+    Guarantees quota reservations, ledger entries, refunds, and publish counts commit
+    immediately without holding row locks across outbound I/O and regardless of whether
+    the caller's request handler commits its session (e.g. GET endpoints).
+    Falls back to `caller_session` only when tests inject a mock/isolated session without
+    an initialized factory.
+    """
+    factory = get_initialized_session_factory()
+    if factory is not None and (caller_session is None or isinstance(caller_session, AsyncSession)):
+        async with factory() as q_session:
+            yield q_session, True
+        return
+    if caller_session is None:
+        raise RuntimeError("No database session or initialized session factory available for QuotaGuard.")
+    yield caller_session, False
 
 
 class QuotaGuard:
@@ -141,91 +165,92 @@ class QuotaGuard:
         if provider not in ("tiktok", "shopee"):
             raise ValueError(f"Unsupported provider: {provider}")
 
-        was_in_tx = session.in_transaction()
-        try:
-            effective = await self.resolve_effective_plan(session, user)
-            target_day = usage_date or vn_today()
+        async with _independent_quota_session(session) as (q_session, is_independent):
+            was_in_tx = False if is_independent else q_session.in_transaction()
+            try:
+                effective = await self.resolve_effective_plan(q_session, user)
+                target_day = usage_date or vn_today()
 
-            async with with_tenant_tx(session, user.id):
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO usage_daily (
-                            user_id, usage_date, tiktok_requests_used,
-                            shopee_requests_used, shopee_signs_used, publish_total_used
-                        )
-                        VALUES (:uid, :d, 0, 0, 0, 0)
-                        ON CONFLICT (user_id, usage_date) DO NOTHING
-                        """
-                    ),
-                    {"uid": user.id, "d": target_day},
-                )
-                row = (
-                    await session.execute(
+                async with with_tenant_tx(q_session, user.id):
+                    await q_session.execute(
                         text(
                             """
-                            SELECT tiktok_requests_used, shopee_requests_used, shopee_signs_used
-                            FROM usage_daily
-                            WHERE user_id = :uid AND usage_date = :d
-                            FOR UPDATE
+                            INSERT INTO usage_daily (
+                                user_id, usage_date, tiktok_requests_used,
+                                shopee_requests_used, shopee_signs_used, publish_total_used
+                            )
+                            VALUES (:uid, :d, 0, 0, 0, 0)
+                            ON CONFLICT (user_id, usage_date) DO NOTHING
                             """
                         ),
                         {"uid": user.id, "d": target_day},
                     )
-                ).mappings().one()
+                    row = (
+                        await q_session.execute(
+                            text(
+                                """
+                                SELECT tiktok_requests_used, shopee_requests_used, shopee_signs_used
+                                FROM usage_daily
+                                WHERE user_id = :uid AND usage_date = :d
+                                FOR UPDATE
+                                """
+                            ),
+                            {"uid": user.id, "d": target_day},
+                        )
+                    ).mappings().one()
 
-                tiktok_used = int(row["tiktok_requests_used"])
-                shopee_used = int(row["shopee_requests_used"])
-                total_used = tiktok_used + shopee_used
+                    tiktok_used = int(row["tiktok_requests_used"])
+                    shopee_used = int(row["shopee_requests_used"])
+                    total_used = tiktok_used + shopee_used
 
-                if total_used + units > effective.daily_api_units_limit:
-                    raise AppError(
-                        status_code=429,
-                        code=ErrorCode.API_QUOTA_EXCEEDED,
-                        message="Bạn đã dùng hết hạn mức lượt gọi TikTok + Shopee trong ngày hôm nay.",
-                        details={
-                            "tiktok_used": tiktok_used,
-                            "shopee_used": shopee_used,
-                            "total_used": total_used,
-                            "limit": effective.daily_api_units_limit,
-                            "reset_at": next_vn_midnight_iso(target_day),
-                            "plan_expired": effective.plan_expired,
-                        },
-                    )
+                    if total_used + units > effective.daily_api_units_limit:
+                        raise AppError(
+                            status_code=429,
+                            code=ErrorCode.API_QUOTA_EXCEEDED,
+                            message="Bạn đã dùng hết hạn mức lượt gọi TikTok + Shopee trong ngày hôm nay.",
+                            details={
+                                "tiktok_used": tiktok_used,
+                                "shopee_used": shopee_used,
+                                "total_used": total_used,
+                                "limit": effective.daily_api_units_limit,
+                                "reset_at": next_vn_midnight_iso(target_day),
+                                "plan_expired": effective.plan_expired,
+                            },
+                        )
 
-                if provider == "tiktok":
-                    await session.execute(
-                        text(
-                            """
-                            UPDATE usage_daily
-                            SET tiktok_requests_used = tiktok_requests_used + :units,
-                                updated_at = NOW()
-                            WHERE user_id = :uid AND usage_date = :d
-                            """
-                        ),
-                        {"units": units, "uid": user.id, "d": target_day},
-                    )
-                else:
-                    sign_inc = units if is_signed else 0
-                    await session.execute(
-                        text(
-                            """
-                            UPDATE usage_daily
-                            SET shopee_requests_used = shopee_requests_used + :units,
-                                shopee_signs_used = shopee_signs_used + :sign_inc,
-                                updated_at = NOW()
-                            WHERE user_id = :uid AND usage_date = :d
-                            """
-                        ),
-                        {"units": units, "sign_inc": sign_inc, "uid": user.id, "d": target_day},
-                    )
+                    if provider == "tiktok":
+                        await q_session.execute(
+                            text(
+                                """
+                                UPDATE usage_daily
+                                SET tiktok_requests_used = tiktok_requests_used + :units,
+                                    updated_at = NOW()
+                                WHERE user_id = :uid AND usage_date = :d
+                                """
+                            ),
+                            {"units": units, "uid": user.id, "d": target_day},
+                        )
+                    else:
+                        sign_inc = units if is_signed else 0
+                        await q_session.execute(
+                            text(
+                                """
+                                UPDATE usage_daily
+                                SET shopee_requests_used = shopee_requests_used + :units,
+                                    shopee_signs_used = shopee_signs_used + :sign_inc,
+                                    updated_at = NOW()
+                                WHERE user_id = :uid AND usage_date = :d
+                                """
+                            ),
+                            {"units": units, "sign_inc": sign_inc, "uid": user.id, "d": target_day},
+                        )
 
-            if not was_in_tx and session.in_transaction():
-                await session.commit()
-        except Exception:
-            if not was_in_tx and session.in_transaction():
-                await session.rollback()
-            raise
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.commit()
+            except Exception:
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.rollback()
+                raise
 
         return QuotaReservation(
             user_id=user.id,
@@ -247,23 +272,29 @@ class QuotaGuard:
     ) -> None:
         if reservation.refunded or reservation.committed:
             return
-        was_in_tx = session.in_transaction()
-        async with with_tenant_tx(session, reservation.user_id):
-            entry = ApiUsageLedger(
-                user_id=reservation.user_id,
-                usage_date=reservation.usage_date,
-                provider=reservation.provider,
-                action=reservation.action,
-                is_signed=reservation.is_signed,
-                account_id=reservation.account_id,
-                units=reservation.units,
-                status_code=status_code,
-                latency_ms=latency_ms,
-            )
-            session.add(entry)
-            await session.flush()
-        if not was_in_tx and session.in_transaction():
-            await session.commit()
+        async with _independent_quota_session(session) as (q_session, is_independent):
+            was_in_tx = False if is_independent else q_session.in_transaction()
+            try:
+                async with with_tenant_tx(q_session, reservation.user_id):
+                    entry = ApiUsageLedger(
+                        user_id=reservation.user_id,
+                        usage_date=reservation.usage_date,
+                        provider=reservation.provider,
+                        action=reservation.action,
+                        is_signed=reservation.is_signed,
+                        account_id=reservation.account_id,
+                        units=reservation.units,
+                        status_code=status_code,
+                        latency_ms=latency_ms,
+                    )
+                    q_session.add(entry)
+                    await q_session.flush()
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.commit()
+            except Exception:
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.rollback()
+                raise
         reservation.committed = True
 
     async def refund(
@@ -274,41 +305,47 @@ class QuotaGuard:
         """Atomically refund a reserved API unit when an internal error occurred before egress."""
         if reservation.refunded or reservation.committed:
             return
-        was_in_tx = session.in_transaction()
-        async with with_tenant_tx(session, reservation.user_id):
-            if reservation.provider == "tiktok":
-                await session.execute(
-                    text(
-                        """
-                        UPDATE usage_daily
-                        SET tiktok_requests_used = GREATEST(tiktok_requests_used - :units, 0),
-                            updated_at = NOW()
-                        WHERE user_id = :uid AND usage_date = :d
-                        """
-                    ),
-                    {"units": reservation.units, "uid": reservation.user_id, "d": reservation.usage_date},
-                )
-            else:
-                sign_dec = reservation.units if reservation.is_signed else 0
-                await session.execute(
-                    text(
-                        """
-                        UPDATE usage_daily
-                        SET shopee_requests_used = GREATEST(shopee_requests_used - :units, 0),
-                            shopee_signs_used = GREATEST(shopee_signs_used - :sign_dec, 0),
-                            updated_at = NOW()
-                        WHERE user_id = :uid AND usage_date = :d
-                        """
-                    ),
-                    {
-                        "units": reservation.units,
-                        "sign_dec": sign_dec,
-                        "uid": reservation.user_id,
-                        "d": reservation.usage_date,
-                    },
-                )
-        if not was_in_tx and session.in_transaction():
-            await session.commit()
+        async with _independent_quota_session(session) as (q_session, is_independent):
+            was_in_tx = False if is_independent else q_session.in_transaction()
+            try:
+                async with with_tenant_tx(q_session, reservation.user_id):
+                    if reservation.provider == "tiktok":
+                        await q_session.execute(
+                            text(
+                                """
+                                UPDATE usage_daily
+                                SET tiktok_requests_used = GREATEST(tiktok_requests_used - :units, 0),
+                                    updated_at = NOW()
+                                WHERE user_id = :uid AND usage_date = :d
+                                """
+                            ),
+                            {"units": reservation.units, "uid": reservation.user_id, "d": reservation.usage_date},
+                        )
+                    else:
+                        sign_dec = reservation.units if reservation.is_signed else 0
+                        await q_session.execute(
+                            text(
+                                """
+                                UPDATE usage_daily
+                                SET shopee_requests_used = GREATEST(shopee_requests_used - :units, 0),
+                                    shopee_signs_used = GREATEST(shopee_signs_used - :sign_dec, 0),
+                                    updated_at = NOW()
+                                WHERE user_id = :uid AND usage_date = :d
+                                """
+                            ),
+                            {
+                                "units": reservation.units,
+                                "sign_dec": sign_dec,
+                                "uid": reservation.user_id,
+                                "d": reservation.usage_date,
+                            },
+                        )
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.commit()
+            except Exception:
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.rollback()
+                raise
         reservation.refunded = True
 
     async def check_publish_quota_for_date(
@@ -335,6 +372,14 @@ class QuotaGuard:
             )
 
             async with with_tenant_tx(session, user.id):
+                # Serialize concurrent publish scheduling / rescheduling for the same (account_id, target_date)
+                # until the caller's transaction commits the PublishJob insert/update (AUD-039).
+                lock_key = f"pub_quota:{account_id}:{target_day.isoformat()}"
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                    {"lock_key": lock_key},
+                )
+
                 if effective.plan_expired:
                     first_acc_id = (
                         await session.execute(
@@ -412,37 +457,43 @@ class QuotaGuard:
         target_date: date | None = None,
     ) -> None:
         day = target_date or vn_today()
-        was_in_tx = session.in_transaction()
-        async with with_tenant_tx(session, user_id):
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO usage_daily_accounts (user_id, account_id, usage_date, publish_count)
-                    VALUES (:uid, :acc, :d, 1)
-                    ON CONFLICT (user_id, account_id, usage_date)
-                    DO UPDATE SET publish_count = usage_daily_accounts.publish_count + 1,
-                                  updated_at = NOW()
-                    """
-                ),
-                {"uid": user_id, "acc": account_id, "d": day},
-            )
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO usage_daily (
-                        user_id, usage_date, tiktok_requests_used,
-                        shopee_requests_used, shopee_signs_used, publish_total_used
+        async with _independent_quota_session(session) as (q_session, is_independent):
+            was_in_tx = False if is_independent else q_session.in_transaction()
+            try:
+                async with with_tenant_tx(q_session, user_id):
+                    await q_session.execute(
+                        text(
+                            """
+                            INSERT INTO usage_daily_accounts (user_id, account_id, usage_date, publish_count)
+                            VALUES (:uid, :acc, :d, 1)
+                            ON CONFLICT (user_id, account_id, usage_date)
+                            DO UPDATE SET publish_count = usage_daily_accounts.publish_count + 1,
+                                          updated_at = NOW()
+                            """
+                        ),
+                        {"uid": user_id, "acc": account_id, "d": day},
                     )
-                    VALUES (:uid, :d, 0, 0, 0, 1)
-                    ON CONFLICT (user_id, usage_date)
-                    DO UPDATE SET publish_total_used = usage_daily.publish_total_used + 1,
-                                  updated_at = NOW()
-                    """
-                ),
-                {"uid": user_id, "d": day},
-            )
-        if not was_in_tx and session.in_transaction():
-            await session.commit()
+                    await q_session.execute(
+                        text(
+                            """
+                            INSERT INTO usage_daily (
+                                user_id, usage_date, tiktok_requests_used,
+                                shopee_requests_used, shopee_signs_used, publish_total_used
+                            )
+                            VALUES (:uid, :d, 0, 0, 0, 1)
+                            ON CONFLICT (user_id, usage_date)
+                            DO UPDATE SET publish_total_used = usage_daily.publish_total_used + 1,
+                                          updated_at = NOW()
+                            """
+                        ),
+                        {"uid": user_id, "d": day},
+                    )
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.commit()
+            except Exception:
+                if not was_in_tx and q_session.in_transaction():
+                    await q_session.rollback()
+                raise
 
     async def get_user_quota_snapshot(self, session: AsyncSession, user: User) -> dict[str, Any]:
         was_in_tx = session.in_transaction()

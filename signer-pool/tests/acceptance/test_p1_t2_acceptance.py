@@ -152,7 +152,7 @@ def test_dev_infra_env_and_compose_contracts() -> None:
     pg = services["postgres"]
     assert pg["image"] == "postgres:16"
     assert pg["shm_size"] == "2g"
-    assert any("init_roles.sql" in str(v) for v in pg["volumes"])
+    assert any("init_roles.sh" in str(v) for v in pg["volumes"])
 
     rq_cmd = " ".join(str(x) for x in services["redis-queue"]["command"])
     assert "--appendonly yes" in rq_cmd
@@ -178,11 +178,17 @@ def _resolve_test_pg_db() -> str:
 
 
 def test_real_pg16_roles_and_dual_redis_r1_runtime() -> None:
-    sql_text = (REPO_ROOT / "infra" / "postgres" / "init_roles.sql").read_text(encoding="utf-8")
-    assert "svs_migrator" in sql_text
-    assert "svs_app" in sql_text
-    assert "NOSUPERUSER" in sql_text and "NOBYPASSRLS" in sql_text
-    assert "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC" in sql_text
+    init_sh_path = REPO_ROOT / "infra" / "postgres" / "init_roles.sh"
+    sh_text = init_sh_path.read_text(encoding="utf-8")
+    assert not (REPO_ROOT / "infra" / "postgres" / "init_roles.sql").exists()
+    assert b"\r\n" not in init_sh_path.read_bytes()
+    assert "SVS_MIGRATOR_PASSWORD" in sh_text and "SVS_APP_PASSWORD" in sh_text
+    assert "svs_migrator" in sh_text
+    assert "svs_app" in sh_text
+    assert "NOSUPERUSER" in sh_text and "NOBYPASSRLS" in sh_text
+    for ext in ("unaccent", "pg_trgm", "pgcrypto"):
+        assert f"CREATE EXTENSION IF NOT EXISTS {ext}" in sh_text
+    assert "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC" in sh_text
 
     pg_host = os.getenv("SVS_TEST_PG_HOST", "127.0.0.1")
     pg_port = int(os.getenv("SVS_TEST_PG_PORT", "5432"))

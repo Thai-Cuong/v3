@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import func, select
 
 from app.core.database import get_session_factory
+from app.core.redis_client import get_redis_queue
 from app.models.shopee import PrewarmedProfile
 from app.services.signer_client import SignerClient, get_signer_client
 
@@ -19,6 +20,16 @@ logger = logging.getLogger(__name__)
 
 REQUIRED_B1_LEN = 76
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+PREWARMER_LOCK_KEY = "svs:lock:profile_prewarmer"
+PREWARMER_LOCK_TTL_SEC = 330
+DEFAULT_PREWARMER_MAX_BATCH = 2
+
+_RELEASE_LOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
 
 # 12 Android hardware templates synchronized 1:1 with `signer-pool/device_gen_3layer.py`
 HARDWARE_TEMPLATES: dict[str, dict[str, Any]] = {
@@ -67,106 +78,148 @@ def generate_prewarmed_profile_name(hw_key: str) -> str:
     return name
 
 
+async def _release_prewarmer_lock(redis_client: Any, lock_key: str, lock_owner: str) -> None:
+    try:
+        if hasattr(redis_client, "eval"):
+            await redis_client.eval(_RELEASE_LOCK_LUA, 1, lock_key, lock_owner)
+        else:
+            current = await redis_client.get(lock_key)
+            if isinstance(current, bytes):
+                current = current.decode("utf-8", errors="ignore")
+            if current == lock_owner:
+                await redis_client.delete(lock_key)
+    except Exception as exc:
+        logger.warning("Prewarmer failed to release Redis lock %s: %s", lock_key, exc)
+
+
 async def run_profile_prewarmer(
     ctx: dict[str, Any] | None = None,
     *,
     min_ready: int = 10,
     target_ready: int = 15,
-    max_batch: int = 5,
+    max_batch: int = DEFAULT_PREWARMER_MAX_BATCH,
     signer_client: SignerClient | None = None,
     session_factory: Any | None = None,
+    redis_client: Any | None = None,
     pause_sec: float = 2.0,
 ) -> dict[str, Any]:
-    """Maintain a READY pool of 3-Layer 76B device profiles in PostgreSQL without renaming dirs on disk."""
+    """Maintain a READY pool of 3-Layer 76B device profiles in PostgreSQL without renaming dirs on disk.
+
+    Acquires a Redis distributed lock (`SET svs:lock:profile_prewarmer <owner> NX EX 330`)
+    and bounds default `max_batch=2` (2 * 95s = 190s) so overlapping 5-minute cron cycles
+    never stampede `PROVISION_WORKERS=1` or exceed `WorkerSettings.job_timeout=360`.
+    """
     _ = ctx
-    factory = session_factory or get_session_factory()
-    client = signer_client or get_signer_client()
-
-    async with factory() as session:
-        ready_before = int(
-            (
-                await session.execute(
-                    select(func.count(PrewarmedProfile.profile_name)).where(
-                        PrewarmedProfile.status == "READY"
-                    )
-                )
-            ).scalar_one()
-            or 0
-        )
-
-    if ready_before >= min_ready:
+    lock_client = redis_client if redis_client is not None else get_redis_queue()
+    lock_owner = secrets.token_hex(16)
+    acquired = await lock_client.set(
+        PREWARMER_LOCK_KEY,
+        lock_owner,
+        nx=True,
+        ex=PREWARMER_LOCK_TTL_SEC,
+    )
+    if not acquired:
+        logger.info("Prewarmer skipped cycle because distributed lock %s is already held.", PREWARMER_LOCK_KEY)
         return {
-            "ready_before": ready_before,
+            "ready_before": 0,
             "provisioned": 0,
             "failed": 0,
-            "ready_after": ready_before,
+            "ready_after": 0,
             "profiles": [],
+            "skipped_locked": True,
         }
 
-    needed = max(0, target_ready - ready_before)
-    batch_size = min(max_batch, needed)
+    try:
+        factory = session_factory or get_session_factory()
+        client = signer_client or get_signer_client()
 
-    created_names: list[str] = []
-    failed_count = 0
-
-    for idx in range(batch_size):
-        hw_key = pick_weighted_hw_key()
-        profile_name = generate_prewarmed_profile_name(hw_key)
-        seed_id = secrets.randbelow(899_999_999) + 100_000_000
-        try:
-            resp = await client.provision_profile(
-                profile_name=profile_name,
-                seed_id=seed_id,
-                hw_key=hw_key,
+        async with factory() as session:
+            ready_before = int(
+                (
+                    await session.execute(
+                        select(func.count(PrewarmedProfile.profile_name)).where(
+                            PrewarmedProfile.status == "READY"
+                        )
+                    )
+                ).scalar_one()
+                or 0
             )
-            b1_len = int(resp.get("b1_len") or 0)
-            if b1_len != REQUIRED_B1_LEN:
-                logger.warning(
-                    "Prewarmer rejected profile %s due to invalid b1_len=%s (required 76)",
-                    profile_name,
-                    b1_len,
+
+        if ready_before >= min_ready:
+            return {
+                "ready_before": ready_before,
+                "provisioned": 0,
+                "failed": 0,
+                "ready_after": ready_before,
+                "profiles": [],
+            }
+
+        needed = max(0, target_ready - ready_before)
+        batch_size = min(max(0, int(max_batch)), needed)
+
+        created_names: list[str] = []
+        failed_count = 0
+
+        for idx in range(batch_size):
+            hw_key = pick_weighted_hw_key()
+            profile_name = generate_prewarmed_profile_name(hw_key)
+            seed_id = secrets.randbelow(899_999_999) + 100_000_000
+            try:
+                resp = await client.provision_profile(
+                    profile_name=profile_name,
+                    seed_id=seed_id,
+                    hw_key=hw_key,
                 )
+                b1_len = int(resp.get("b1_len") or 0)
+                if b1_len != REQUIRED_B1_LEN:
+                    logger.warning(
+                        "Prewarmer rejected profile %s due to invalid b1_len=%s (required 76)",
+                        profile_name,
+                        b1_len,
+                    )
+                    failed_count += 1
+                    continue
+
+                hw_model = str(resp.get("device_model") or HARDWARE_TEMPLATES[hw_key]["model"])
+                android_id = str(resp.get("android_id") or "")
+
+                async with factory() as session, session.begin():
+                    session.add(
+                        PrewarmedProfile(
+                            profile_name=profile_name,
+                            hw_key=hw_key,
+                            hw_model=hw_model,
+                            android_id=android_id,
+                            b1_len=REQUIRED_B1_LEN,
+                            status="READY",
+                        )
+                    )
+                created_names.append(profile_name)
+            except Exception as exc:
+                logger.warning("Prewarmer failed to provision %s (%s): %s", profile_name, hw_key, exc)
                 failed_count += 1
-                continue
 
-            hw_model = str(resp.get("device_model") or HARDWARE_TEMPLATES[hw_key]["model"])
-            android_id = str(resp.get("android_id") or "")
+            if pause_sec > 0 and idx + 1 < batch_size:
+                await asyncio.sleep(pause_sec)
 
-            async with factory() as session, session.begin():
-                session.add(
-                    PrewarmedProfile(
-                        profile_name=profile_name,
-                        hw_key=hw_key,
-                        hw_model=hw_model,
-                        android_id=android_id,
-                        b1_len=REQUIRED_B1_LEN,
-                        status="READY",
+        async with factory() as session:
+            ready_after = int(
+                (
+                    await session.execute(
+                        select(func.count(PrewarmedProfile.profile_name)).where(
+                            PrewarmedProfile.status == "READY"
+                        )
                     )
-                )
-            created_names.append(profile_name)
-        except Exception as exc:
-            logger.warning("Prewarmer failed to provision %s (%s): %s", profile_name, hw_key, exc)
-            failed_count += 1
+                ).scalar_one()
+                or 0
+            )
 
-        if pause_sec > 0 and idx + 1 < batch_size:
-            await asyncio.sleep(pause_sec)
-
-    async with factory() as session:
-        ready_after = int(
-            (
-                await session.execute(
-                    select(func.count(PrewarmedProfile.profile_name)).where(
-                        PrewarmedProfile.status == "READY"
-                    )
-                )
-            ).scalar_one()
-            or 0
-        )
-
-    return {
-        "ready_before": ready_before,
-        "provisioned": len(created_names),
-        "failed": failed_count,
-        "ready_after": ready_after,
-        "profiles": created_names,
-    }
+        return {
+            "ready_before": ready_before,
+            "provisioned": len(created_names),
+            "failed": failed_count,
+            "ready_after": ready_after,
+            "profiles": created_names,
+        }
+    finally:
+        await _release_prewarmer_lock(lock_client, PREWARMER_LOCK_KEY, lock_owner)

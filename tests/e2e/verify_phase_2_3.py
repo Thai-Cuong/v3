@@ -40,6 +40,7 @@ import websockets
 from playwright.async_api import BrowserContext, Page, async_playwright
 from playwright.async_api import Response as PwResponse
 
+
 def _generate_valid_mp4_bytes(tmp_dir: Path) -> bytes:
     """Generate a genuine minimal MP4 container via ffmpeg so ffprobe validation passes."""
     out_mp4 = tmp_dir / "sample_valid.mp4"
@@ -209,10 +210,9 @@ class NetworkAndConsoleRecorder:
             if not parsed.path.startswith("/api/v3/"):
                 return
             path_with_query = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-            try:
+            body_bytes = 0
+            with suppress(Exception):
                 body_bytes = len(await resp.body())
-            except Exception:
-                body_bytes = 0
             now_mono = time.monotonic()
             self.network_events.append(
                 {

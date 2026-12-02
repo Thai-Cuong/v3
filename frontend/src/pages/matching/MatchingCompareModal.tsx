@@ -3,6 +3,7 @@ import { Check, ExternalLink, Percent, ShieldCheck, Star, X } from 'lucide-react
 import type { MatchedShopeeItem, MatchingTableRow } from '@/api/queries/matching'
 import { Button, Dialog, MediaThumb, StatusText } from '@/components/ui'
 import { fmtCompact, fmtVndFull } from '@/shared/format'
+import { safeExternalHttpUrl } from '@/shared/url'
 
 export const MAX_SELECTED_SHOPEE = 5
 
@@ -169,16 +170,20 @@ export function MatchingCompareModal({
                 </span>
               </div>
 
-              {cand.offer_link && (
-                <a
-                  href={cand.offer_link}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="mt-2 inline-flex items-center gap-1 text-[12px] font-medium text-brand hover:underline"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" /> Mở link sản phẩm Shopee
-                </a>
-              )}
+              {(() => {
+                const safeOfferLink = safeExternalHttpUrl(cand.offer_link)
+                if (!safeOfferLink) return null
+                return (
+                  <a
+                    href={safeOfferLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-2 inline-flex items-center gap-1 text-[12px] font-medium text-brand hover:underline"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" /> Mở link sản phẩm Shopee
+                  </a>
+                )
+              })()}
             </div>
           </div>
         </div>

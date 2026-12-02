@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     login_max_failed_attempts: int = Field(default=5, alias="LOGIN_MAX_FAILED_ATTEMPTS")
     login_lockout_minutes: int = Field(default=15, alias="LOGIN_LOCKOUT_MINUTES")
     otp_max_failed_attempts: int = Field(default=5, alias="OTP_MAX_FAILED_ATTEMPTS")
+    trusted_proxy_ips: str = Field(
+        default="127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8",
+        alias="TRUSTED_PROXY_IPS",
+    )
 
     smtp_host: str = Field(default="", alias="SMTP_HOST")
     smtp_port: int = Field(default=587, alias="SMTP_PORT")

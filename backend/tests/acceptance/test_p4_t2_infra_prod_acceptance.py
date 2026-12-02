@@ -56,7 +56,8 @@ V3_ROOT = Path(__file__).resolve().parents[3]
 COMPOSE_PATH = V3_ROOT / "docker-compose.yml"
 CADDYFILE_PATH = V3_ROOT / "infra" / "caddy" / "Caddyfile"
 PG_CONF_PATH = V3_ROOT / "infra" / "postgres" / "postgresql.conf"
-INIT_ROLES_PATH = V3_ROOT / "infra" / "postgres" / "init_roles.sql"
+INIT_ROLES_PATH = V3_ROOT / "infra" / "postgres" / "init_roles.sh"
+LEGACY_INIT_ROLES_SQL_PATH = V3_ROOT / "infra" / "postgres" / "init_roles.sql"
 BACKUP_SH_PATH = V3_ROOT / "infra" / "scripts" / "backup_pg.sh"
 SETUP_LOCAL_ENV_PATH = V3_ROOT / "infra" / "scripts" / "setup_local_env.py"
 VERIFY_PACKET_PATH = V3_ROOT / "infra" / "scripts" / "verify_evidence_packet.py"
@@ -427,8 +428,11 @@ def test_compose_dual_redis_postgres_and_dependency_graph_tc74() -> None:
     ]
     pg_vols = [str(v) for v in pg_svc.get("volumes", [])]
     assert "./infra/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro" in pg_vols
-    assert "./infra/postgres/init_roles.sql:/docker-entrypoint-initdb.d/01_init_roles.sql:ro" in pg_vols
+    assert "./infra/postgres/init_roles.sh:/docker-entrypoint-initdb.d/01_init_roles.sh:ro" in pg_vols
     assert "svs_v3_pgdata:/var/lib/postgresql/data" in pg_vols
+    pg_env = _parse_compose_env(pg_svc.get("environment"))
+    assert "SVS_MIGRATOR_PASSWORD" in pg_env
+    assert "SVS_APP_PASSWORD" in pg_env
 
     # Healthcheck presence on all 7 long-running services
     for svc_name in ("caddy", "api", "worker", "signer-pool", "postgres", "redis-queue", "redis-cache"):
@@ -547,11 +551,21 @@ def test_postgresql_conf_and_init_roles_alignment() -> None:
             f"postgresql.conf `{param}` expected {expected_val}, got {active_kv.get(param)}"
         )
 
-    roles_sql = INIT_ROLES_PATH.read_text(encoding="utf-8")
-    assert "svs_migrator" in roles_sql
-    assert "svs_app" in roles_sql
-    assert "NOSUPERUSER" in roles_sql and "NOBYPASSRLS" in roles_sql
-    assert "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC" in roles_sql
+    assert not LEGACY_INIT_ROLES_SQL_PATH.exists(), "Legacy hardcoded init_roles.sql must be removed (AUD-001)"
+    roles_raw = INIT_ROLES_PATH.read_bytes()
+    assert b"\r" not in roles_raw, "init_roles.sh must use strict LF line endings"
+    roles_sh = roles_raw.decode("utf-8")
+    assert roles_sh.startswith("#!/usr/bin/env bash\n")
+    assert "set -euo pipefail" in roles_sh
+    assert "SVS_MIGRATOR_PASSWORD" in roles_sh and "SVS_APP_PASSWORD" in roles_sh
+    assert "PASSWORD 'dev'" not in roles_sh
+    assert "svs_migrator" in roles_sh
+    assert "svs_app" in roles_sh
+    assert "NOSUPERUSER" in roles_sh and "NOBYPASSRLS" in roles_sh
+    assert "GRANT CONNECT, CREATE ON DATABASE" in roles_sh
+    for ext in ("unaccent", "pg_trgm", "pgcrypto"):
+        assert f"CREATE EXTENSION IF NOT EXISTS {ext}" in roles_sh
+    assert "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC" in roles_sh
 
 
 def test_start_v3_local_bat_byte_level_crlf_and_role_isolation() -> None:
@@ -770,9 +784,9 @@ def test_python_dockerfiles_env_example_and_readme_completeness() -> None:
         f".env.example missing Settings aliases: {sorted(cfg_aliases - env_entries.keys())}"
     )
 
-    # Check all `${VAR}` and bare pass-through vars referenced in docker-compose.yml
+    # Check all `${VAR}` / `${VAR:-...}` / `${VAR:?...}` and bare pass-through vars referenced in docker-compose.yml
     compose_raw = COMPOSE_PATH.read_text(encoding="utf-8")
-    compose_vars = set(re.findall(r"\$\{([A-Za-z0-9_]+)(?::-.*?)?\}", compose_raw))
+    compose_vars = set(re.findall(r"\$\{([A-Za-z0-9_]+)(?:[:?][-?].*?)?\}", compose_raw))
     compose = _load_compose()
     for svc in compose["services"].values():
         for env_key, env_val in _parse_compose_env(svc.get("environment")).items():
@@ -804,6 +818,8 @@ def test_python_dockerfiles_env_example_and_readme_completeness() -> None:
 
     for secret_key in (
         "POSTGRES_PASSWORD",
+        "SVS_MIGRATOR_PASSWORD",
+        "SVS_APP_PASSWORD",
         "SVS_MASTER_KEY",
         "JWT_SECRET",
         "JWT_SECRET_KEY",
@@ -814,12 +830,18 @@ def test_python_dockerfiles_env_example_and_readme_completeness() -> None:
         assert env_entries.get(secret_key) == "", f"{secret_key} in .env.example MUST be empty"
 
     # Run the exact SECRET_LEAK_PATTERNS from verify_evidence_packet.py against .env.example & README.md
+    # (normalizing the explicit AUD-031 local-dev PG placeholders `svs_app_local_dev` / `svs_migrator_local_dev`)
+    assert "svs_app:svs_app_local_dev@" in env_entries.get("DATABASE_URL", "")
+    assert "svs_migrator:svs_migrator_local_dev@" in env_entries.get("MIGRATION_DATABASE_URL", "")
     vp_ns: dict[str, Any] = {}
     exec(VERIFY_PACKET_PATH.read_text(encoding="utf-8"), vp_ns)
     leak_patterns: list[tuple[str, re.Pattern[str]]] = vp_ns["SECRET_LEAK_PATTERNS"]
-    for doc_name, doc_text in ((".env.example", env_raw), ("README.md", README_PATH.read_text(encoding="utf-8"))):
+    for doc_name, raw_doc_text in ((".env.example", env_raw), ("README.md", README_PATH.read_text(encoding="utf-8"))):
+        sanitized_doc = raw_doc_text.replace(":svs_app_local_dev@", ":[REDACTED]@").replace(
+            ":svs_migrator_local_dev@", ":[REDACTED]@"
+        )
         for pat_name, pat in leak_patterns:
-            assert pat.search(doc_text) is None, f"Secret pattern {pat_name} matched in {doc_name}"
+            assert pat.search(sanitized_doc) is None, f"Secret pattern {pat_name} matched in {doc_name}"
 
     # 3. README.md operational completeness
     readme = README_PATH.read_text(encoding="utf-8")

@@ -129,8 +129,10 @@ export async function refreshSession(): Promise<string | null> {
         },
       })
       if (!resp.ok) {
-        accessToken = ''
-        onSessionExpiredCallback?.()
+        if (resp.status === 401 || resp.status === 403) {
+          accessToken = ''
+          onSessionExpiredCallback?.()
+        }
         return null
       }
       const data = (await parseJsonSafe(resp)) as Record<string, unknown> | null
@@ -143,8 +145,8 @@ export async function refreshSession(): Promise<string | null> {
       accessToken = nextToken
       return nextToken
     } catch {
-      accessToken = ''
-      onSessionExpiredCallback?.()
+      // Transient network error (Wi-Fi blip, AbortError, DNS failure):
+      // preserve existing accessToken and session state so callers (e.g. useRealtime) retry with backoff.
       return null
     } finally {
       refreshInFlight = null
