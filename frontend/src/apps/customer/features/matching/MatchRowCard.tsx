@@ -1,7 +1,7 @@
 import React from 'react'
 import { Check, RefreshCw, Star, X, ZoomIn } from 'lucide-react'
 import type { MatchedShopeeItem, MatchingTableRow } from '@/api/queries/matching'
-import { cn, fmtCompact, fmtVndFull } from '@/shared/format'
+import { cleanDisplayText, cn, fmtCompact, fmtVndFull } from '@/shared/format'
 import { Button, Checkbox, MediaThumb, StatusText } from '@/shared/ui'
 import {
   MAX_SELECTED_SHOPEE,
@@ -28,6 +28,7 @@ export interface MatchRowCardProps {
   onRemoveSavedChip: (cand: MatchedShopeeItem) => void
   onConfirm: (cand: MatchedShopeeItem | null) => void
   onReject: () => void
+  onRestore?: () => void
 }
 
 export function MatchRowCard({
@@ -47,6 +48,7 @@ export function MatchRowCard({
   onRemoveSavedChip,
   onConfirm,
   onReject,
+  onRestore,
 }: MatchRowCardProps) {
   const st = resolveRowStatusMeta(row)
   const cleanImages = resolveCleanRowImages(row)
@@ -61,9 +63,11 @@ export function MatchRowCard({
   const displayMatch: MatchedShopeeItem | null =
     savedCandidates.length > 0
       ? savedCandidates.find((c) => candidateKey(c) === activeSavedKey) || savedCandidates[0]
-      : reviewCandidates.find((c) => candidateKey(c) === activeReviewKey) ||
-        reviewCandidates[0] ||
-        null
+      : reviewCandidates.length > 0
+        ? reviewCandidates.find((c) => candidateKey(c) === activeReviewKey) || reviewCandidates[0]
+        : st.kind === 'REJECTED'
+          ? matches[0] || null
+          : null
 
   const confPct = displayMatch
     ? Math.round(
@@ -119,7 +123,7 @@ export function MatchRowCard({
             </button>
           </div>
           <div className="mt-0.5 line-clamp-2 text-[13.5px] font-semibold text-ink">
-            {row.title || row.product_id}
+            {cleanDisplayText(row.title) || row.product_id}
           </div>
           {row.category_path && (
             <div className="mt-1 truncate text-[11.5px] text-ink-faint">{row.category_path}</div>
@@ -178,7 +182,7 @@ export function MatchRowCard({
                   )}
                 </div>
                 <div className="mt-0.5 line-clamp-2 text-[13.5px] font-semibold text-ink">
-                  {displayMatch.title}
+                  {cleanDisplayText(displayMatch.title)}
                 </div>
 
                 <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1 font-mono tabular-nums">
@@ -323,23 +327,93 @@ export function MatchRowCard({
             size="sm"
             variant={st.kind === 'CONFIRMED' ? 'secondary' : 'primary'}
             loading={busy}
-            disabled={!displayMatch || st.kind === 'CONFIRMED'}
+            disabled={!displayMatch || st.kind === 'CONFIRMED' || st.kind === 'REJECTED'}
             onClick={() => onConfirm(displayMatch)}
           >
             <Check className="h-3.5 w-3.5" />
             {st.kind === 'CONFIRMED' ? 'Đã ghép' : 'Duyệt (A)'}
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={st.kind === 'REJECTED' || matches.length === 0}
-            onClick={onReject}
-          >
-            <X className="h-3.5 w-3.5" />
-            {st.kind === 'REJECTED' ? 'Đã bỏ qua' : 'Bỏ qua (X)'}
-          </Button>
+          {st.kind === 'REJECTED' && onRestore ? (
+            <Button size="sm" variant="secondary" loading={busy} onClick={onRestore}>
+              <RefreshCw className="h-3.5 w-3.5" /> Khôi phục
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={st.kind === 'REJECTED' || matches.length === 0}
+              onClick={onReject}
+            >
+              <X className="h-3.5 w-3.5" />
+              {st.kind === 'REJECTED' ? 'Đã bỏ qua' : 'Bỏ qua (X)'}
+            </Button>
+          )}
         </div>
       </div>
     </div>
+  )
+}
+
+export function MatchingListHeader({
+  lastRejected,
+  restoring,
+  showShortcuts,
+  onRestore,
+  onDismissUndo,
+}: {
+  lastRejected: { title: string; matchIds: string[] } | null
+  restoring: boolean
+  showShortcuts: boolean
+  onRestore: () => void
+  onDismissUndo: () => void
+}) {
+  return (
+    <>
+      {lastRejected && (
+        <div
+          data-testid="matching-undo-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50/75 px-5 py-2 text-[12.5px] text-amber-900"
+        >
+          <span className="truncate">
+            Đã bỏ qua <strong>{cleanDisplayText(lastRejected.title) || lastRejected.title}</strong>. Bạn có thể hoàn tác hoặc xem lại trong mục{' '}
+            <strong>Đã bỏ qua</strong>.
+          </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button size="sm" variant="secondary" loading={restoring} onClick={onRestore}>
+              Hoàn tác
+            </Button>
+            <button
+              type="button"
+              onClick={onDismissUndo}
+              className="text-[12px] text-amber-700 hover:underline"
+            >
+              Đóng
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showShortcuts && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/35 px-5 py-2 text-[12px] text-ink-muted">
+          <span>
+            Bấm vào dòng để tìm sản phẩm Shopee (tối đa {MAX_SELECTED_SHOPEE} sản phẩm).
+          </span>
+          <div className="hidden items-center gap-1.5 font-mono text-[11.5px] text-ink-secondary md:flex">
+            <span>Phím tắt:</span>
+            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">↑↓</kbd>
+            <span>Chọn</span>
+            <span>·</span>
+            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">A</kbd>
+            <span>Duyệt</span>
+            <span>·</span>
+            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">X</kbd>
+            <span>Bỏ qua</span>
+            <span>·</span>
+            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">Enter</kbd>
+            <span>Tìm</span>
+          </div>
+        </div>
+      )}
+    </>
   )
 }

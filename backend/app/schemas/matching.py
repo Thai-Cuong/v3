@@ -152,7 +152,15 @@ class BulkConfirmMatchesRequest(BaseModel):
 
 
 class RejectMatchesRequest(BaseModel):
-    match_ids: list[str] = Field(..., min_length=1, max_length=100)
+    match_ids: list[str] = Field(default_factory=list, max_length=100)
+    tiktok_product_id: str | None = Field(default=None, max_length=64)
+    restore: bool = False
+
+    @model_validator(mode="after")
+    def _require_target(self) -> RejectMatchesRequest:
+        if not self.match_ids and not (self.tiktok_product_id or "").strip():
+            raise ValueError("Cần cung cấp match_ids hoặc tiktok_product_id.")
+        return self
 
 
 class MatchActionResponse(BaseModel):

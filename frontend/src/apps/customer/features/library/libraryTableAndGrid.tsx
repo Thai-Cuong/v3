@@ -13,7 +13,7 @@ import {
 import type { LibraryVideoItem } from '@/api/queries/library'
 import type { MixPresetItem } from '@/api/queries/studio'
 import type { AutoPrepareState } from '@/apps/customer/shell/JobTrayProvider'
-import { cn, fmtCompact, fmtDuration, fmtShortDateTime } from '@/shared/format'
+import { cleanDisplayText, cn, fmtCompact, fmtDuration, fmtShortDateTime } from '@/shared/format'
 import type { RouteQueryParams } from '@/shared/router'
 import type { NavRoute } from '@/shared/types'
 import {
@@ -31,7 +31,7 @@ export function buildLibraryColumns(params: {
   defaultPreset: MixPresetItem | null
   downloading: boolean
   resolveThumbForVideo: (v: LibraryVideoItem) => string
-  openPreviewForVideo: (v: LibraryVideoItem) => void
+  onOpenDetail: (v: LibraryVideoItem) => void
   openQuickPipeline: (ids: string[]) => void
   handleDownloadIds: (ids: string[]) => void
   handleBulkManualMix: (ids: string[]) => void
@@ -43,7 +43,7 @@ export function buildLibraryColumns(params: {
     defaultPreset,
     downloading,
     resolveThumbForVideo,
-    openPreviewForVideo,
+    onOpenDetail,
     openQuickPipeline,
     handleDownloadIds,
     handleBulkManualMix,
@@ -61,12 +61,13 @@ export function buildLibraryColumns(params: {
         <div className="flex min-w-0 items-center gap-3">
           <button
             type="button"
+            aria-label={`Xem chi tiết video ${v.video_id}`}
             onClick={(e) => {
               e.stopPropagation()
-              openPreviewForVideo(v)
+              onOpenDetail(v)
             }}
             className="group relative h-16 w-11 shrink-0 overflow-hidden rounded-md border border-line bg-slate-900"
-            title="Xem trước video"
+            title="Xem chi tiết & phát video"
           >
             <MediaThumb src={resolveThumbForVideo(v)} alt={v.video_id} className="h-full w-full" />
             <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 font-mono text-[9.5px] font-semibold text-white">
@@ -78,7 +79,7 @@ export function buildLibraryColumns(params: {
           </button>
           <div className="min-w-0" title={`ID: ${v.video_id}`}>
             <div className="line-clamp-2 text-[13px] font-semibold text-ink">
-              {v.description || '(Không có mô tả)'}
+              {cleanDisplayText(v.description) || '(Không có mô tả)'}
             </div>
             <div className="mt-1 truncate text-[11.5px] text-ink-muted">
               <span className="font-medium text-ink-secondary">
@@ -105,7 +106,7 @@ export function buildLibraryColumns(params: {
             />
             <div className="min-w-0">
               <div className="line-clamp-2 text-[12.5px] font-medium text-ink">
-                {first.title || first.product_id}
+                {cleanDisplayText(first.title) || first.product_id}
               </div>
               <div className="truncate text-[11.5px] text-ink-muted">
                 {(v.products ?? []).length} SP gắn giỏ
@@ -283,7 +284,8 @@ export function LibraryGridView({
   resolveThumbForVideo,
   onToggleSelect,
   onOpenDetail,
-  onOpenPreview,
+  emptyTitle = 'Chưa có video nào',
+  emptyDetail = 'Hãy quay lại Kênh TikTok để quét video mới.',
 }: {
   items: LibraryVideoItem[]
   selectedIds: string[]
@@ -291,14 +293,15 @@ export function LibraryGridView({
   resolveThumbForVideo: (v: LibraryVideoItem) => string
   onToggleSelect: (id: string) => void
   onOpenDetail: (v: LibraryVideoItem) => void
-  onOpenPreview: (v: LibraryVideoItem) => void
+  emptyTitle?: string
+  emptyDetail?: string
 }) {
   if (items.length === 0) {
     return (
       <EmptyState
         icon={<Film className="h-5 w-5" />}
-        title="Không tìm thấy video phù hợp"
-        detail="Thử điều chỉnh bộ lọc kênh hoặc trạng thái MP4."
+        title={emptyTitle}
+        detail={emptyDetail}
       />
     )
   }
@@ -343,10 +346,10 @@ export function LibraryGridView({
               </button>
               <button
                 type="button"
-                aria-label="Xem trước"
+                aria-label={`Xem chi tiết video ${v.video_id}`}
                 onClick={(e) => {
                   e.stopPropagation()
-                  onOpenPreview(v)
+                  onOpenDetail(v)
                 }}
                 className="absolute right-2.5 top-2.5 flex h-7 w-7 items-center justify-center rounded-full bg-black/50 text-white opacity-0 transition-opacity group-hover:opacity-100"
               >
@@ -361,7 +364,7 @@ export function LibraryGridView({
             <div className="flex flex-1 flex-col justify-between gap-2.5 p-3">
               <div>
                 <div className="line-clamp-2 text-[12.5px] font-semibold leading-snug text-ink">
-                  {v.description || '(Không có mô tả)'}
+                  {cleanDisplayText(v.description) || '(Không có mô tả)'}
                 </div>
                 <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] text-ink-muted tabular-nums">
                   <span>{fmtCompact(v.views)} xem</span>

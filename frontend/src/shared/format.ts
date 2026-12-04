@@ -2,6 +2,53 @@ export function cn(...classes: (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ')
 }
 
+const DISPLAY_JUNK_RE = /[\uFFFC\u200B-\u200F\u2060\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]+/g
+
+export function cleanDisplayText(raw: string | null | undefined): string {
+  if (!raw) return ''
+  return String(raw).replace(DISPLAY_JUNK_RE, '').replace(/[ \t]{2,}/g, ' ').trim()
+}
+
+export interface SafeTextSegment {
+  text: string
+  bold: boolean
+}
+
+export function parseSafeBoldSegments(raw: string | null | undefined): SafeTextSegment[] {
+  if (!raw) return []
+  const normalized = String(raw)
+    .replace(DISPLAY_JUNK_RE, '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+
+  const segments: SafeTextSegment[] = []
+  const boldRe = /<(b|strong)\b[^>]*>([\s\S]*?)<\/\1>/gi
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+
+  const pushCleaned = (chunk: string, bold: boolean) => {
+    const stripped = chunk.replace(/<\/?[a-z][^>]*>/gi, '')
+    if (stripped) segments.push({ text: stripped, bold })
+  }
+
+  while ((match = boldRe.exec(normalized)) !== null) {
+    if (match.index > lastIndex) {
+      pushCleaned(normalized.slice(lastIndex, match.index), false)
+    }
+    pushCleaned(match[2] ?? '', true)
+    lastIndex = match.index + match[0].length
+  }
+  if (lastIndex < normalized.length) {
+    pushCleaned(normalized.slice(lastIndex), false)
+  }
+  return segments
+}
+
 export function fmtCompact(n: number | null | undefined): string {
   if (n == null || Number.isNaN(n)) return '—'
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`

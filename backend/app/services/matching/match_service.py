@@ -90,6 +90,19 @@ async def get_customer_matching_table(
                 ProductMatch.status == "REVIEW",
             )
             stmt = stmt.where(TiktokProduct.id.in_(rev_sub))
+        elif st == "REJECTED":
+            rej_sub = select(ProductMatch.tiktok_product_id).where(
+                ProductMatch.user_id == user.id,
+                ProductMatch.status == "REJECTED",
+            )
+            active_sub = select(ProductMatch.tiktok_product_id).where(
+                ProductMatch.user_id == user.id,
+                ProductMatch.status.in_(("CONFIRMED", "REVIEW")),
+            )
+            stmt = stmt.where(
+                (TiktokProduct.auto_match_status == "REJECTED")
+                | (TiktokProduct.id.in_(rej_sub) & ~TiktokProduct.id.in_(active_sub))
+            )
 
         if search.strip():
             q = f"%{search.strip().lower()}%"
@@ -139,6 +152,7 @@ async def get_customer_matching_table(
             vid_counts = {str(pid): int(cnt) for pid, cnt in vc_rows}
 
         matches_by_tp: dict[uuid.UUID, list[MatchedShopeeItem]] = {}
+        rejected_by_tp: dict[uuid.UUID, list[MatchedShopeeItem]] = {}
         confirmed_by_tp: dict[uuid.UUID, int] = {}
         if tp_ids:
             m_rows = (
@@ -148,17 +162,25 @@ async def get_customer_matching_table(
                     .where(
                         ProductMatch.user_id == user.id,
                         ProductMatch.tiktok_product_id.in_(tp_ids),
-                        ProductMatch.status.in_(("CONFIRMED", "REVIEW")),
+                        ProductMatch.status.in_(("CONFIRMED", "REVIEW", "REJECTED")),
                     )
                     .order_by(ProductMatch.status.asc(), ProductMatch.confidence.desc())
                 )
             ).all()
             for pm, sp in m_rows:
+                if pm.status == "REJECTED":
+                    rej_bucket = rejected_by_tp.setdefault(pm.tiktok_product_id, [])
+                    if len(rej_bucket) < 8:
+                        rej_bucket.append(serialize_match(pm, sp))
+                    continue
                 bucket = matches_by_tp.setdefault(pm.tiktok_product_id, [])
                 if pm.status == "CONFIRMED":
                     confirmed_by_tp[pm.tiktok_product_id] = confirmed_by_tp.get(pm.tiktok_product_id, 0) + 1
                 if len(bucket) < 8:
                     bucket.append(serialize_match(pm, sp))
+            for tp_id, rej_list in rejected_by_tp.items():
+                if not matches_by_tp.get(tp_id):
+                    matches_by_tp[tp_id] = rej_list
 
     await session.commit()
     rows: list[MatchingTableRow] = []

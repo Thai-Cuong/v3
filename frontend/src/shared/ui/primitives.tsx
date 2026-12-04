@@ -133,7 +133,7 @@ export const Select = React.forwardRef<HTMLSelectElement, React.SelectHTMLAttrib
         !hasExplicitWidth(className) && 'w-full',
         !hasExplicitTextSize(className) && 'text-[13px]',
         fieldBase,
-        'h-9 pr-8 cursor-pointer',
+        'h-9 pr-8 cursor-pointer whitespace-nowrap',
         className
       )}
       {...props}

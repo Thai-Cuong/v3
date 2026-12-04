@@ -177,13 +177,16 @@ export function DataTable<T>({
               )}
               {columns.map((col) => {
                 const isSorted = sortCol === col.id
+                const isStickyRight = col.id === 'actions'
                 return (
                   <th
                     key={col.id}
                     className={cn(
                       'px-4 py-2.5 text-[12px] font-semibold text-ink-muted whitespace-nowrap select-none align-middle',
                       col.align === 'center' && 'text-center',
-                      col.align === 'right' && 'text-right'
+                      col.align === 'right' && 'text-right',
+                      isStickyRight &&
+                        'sticky right-0 z-10 bg-surface-subtle shadow-[-6px_0_10px_-8px_rgba(15,23,42,0.18)]'
                     )}
                   >
                     {col.sortValue ? (
@@ -242,7 +245,7 @@ export function DataTable<T>({
                         key={id}
                         onClick={onRowClick ? () => onRowClick(row) : undefined}
                         className={cn(
-                          'transition-colors hover:bg-surface-subtle/65',
+                          'group/row transition-colors hover:bg-surface-subtle/65',
                           checked && 'bg-brand-soft/35 hover:bg-brand-soft/50',
                           focused && 'bg-brand-soft/55 ring-1 ring-inset ring-brand/45',
                           onRowClick && 'cursor-pointer'
@@ -266,18 +269,28 @@ export function DataTable<T>({
                             />
                           </td>
                         )}
-                        {columns.map((col) => (
-                          <td
-                            key={col.id}
-                            className={cn(
-                              'px-4 py-3 text-[13px] text-ink align-middle',
-                              col.align === 'center' && 'text-center',
-                              col.align === 'right' && 'text-right'
-                            )}
-                          >
-                            {col.cell(row)}
-                          </td>
-                        ))}
+                        {columns.map((col) => {
+                          const isStickyRight = col.id === 'actions'
+                          return (
+                            <td
+                              key={col.id}
+                              className={cn(
+                                'px-4 py-3 text-[13px] text-ink align-middle',
+                                col.align === 'center' && 'text-center',
+                                col.align === 'right' && 'text-right',
+                                isStickyRight &&
+                                  cn(
+                                    'sticky right-0 z-10 shadow-[-6px_0_10px_-8px_rgba(15,23,42,0.18)]',
+                                    checked || focused
+                                      ? 'bg-brand-soft'
+                                      : 'bg-surface group-hover/row:bg-surface-subtle'
+                                  )
+                              )}
+                            >
+                              {col.cell(row)}
+                            </td>
+                          )
+                        })}
                       </tr>
                     )
                   })}

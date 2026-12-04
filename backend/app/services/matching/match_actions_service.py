@@ -17,6 +17,7 @@ from app.core.database import get_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.models.auth import User
 from app.models.matching import MatchAudit, ProductMatch, ShopeeProduct
+from app.models.tiktok import TiktokProduct
 from app.schemas.matching import (
     BulkConfirmMatchesRequest,
     ConfirmMatchRequest,
@@ -272,50 +273,148 @@ async def reject_customer_matches(
     realtime: RealtimeHub,
 ) -> MatchActionResponse:
     mids = [parse_matching_uuid(m, "match_id") for m in body.match_ids]
-    rejected_ids: list[str] = []
+    tp_ref = (body.tiktok_product_id or "").strip()
+    updated_ids: list[str] = []
+    affected_tp_ids: set[uuid.UUID] = set()
+    target_status = "REVIEW" if body.restore else "REJECTED"
+    audit_action = "RESTORE" if body.restore else "REJECT"
+
     async with with_tenant_tx(session, user.id):
-        rows = list(
-            (
-                await session.execute(
-                    select(ProductMatch).where(
-                        ProductMatch.user_id == user.id,
-                        ProductMatch.id.in_(mids),
+        rows: list[ProductMatch] = []
+        if tp_ref:
+            tp_row: TiktokProduct | None = None
+            try:
+                tp_uuid = uuid.UUID(tp_ref)
+                tp_row = (
+                    await session.execute(
+                        select(TiktokProduct).where(
+                            TiktokProduct.user_id == user.id,
+                            TiktokProduct.id == tp_uuid,
+                        )
+                    )
+                ).scalar_one_or_none()
+            except ValueError:
+                tp_row = None
+            if tp_row is None:
+                tp_row = (
+                    await session.execute(
+                        select(TiktokProduct).where(
+                            TiktokProduct.user_id == user.id,
+                            TiktokProduct.product_id == tp_ref,
+                        )
+                    )
+                ).scalar_one_or_none()
+            if tp_row is not None:
+                source_statuses = ("REJECTED",) if body.restore else ("REVIEW", "CONFIRMED")
+                rows = list(
+                    (
+                        await session.execute(
+                            select(ProductMatch).where(
+                                ProductMatch.user_id == user.id,
+                                ProductMatch.tiktok_product_id == tp_row.id,
+                                ProductMatch.status.in_(source_statuses),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+        elif mids:
+            rows = list(
+                (
+                    await session.execute(
+                        select(ProductMatch).where(
+                            ProductMatch.user_id == user.id,
+                            ProductMatch.id.in_(mids),
+                        )
                     )
                 )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
         now = datetime.now(UTC)
         for pm in rows:
             old_st = pm.status
-            pm.status = "REJECTED"
+            if body.restore and old_st != "REJECTED":
+                continue
+            if not body.restore and old_st == "REJECTED":
+                continue
+            pm.status = target_status
             pm.updated_at = now
+            affected_tp_ids.add(pm.tiktok_product_id)
             session.add(
                 MatchAudit(
                     user_id=user.id,
                     tiktok_product_id=pm.tiktok_product_id,
                     shopee_product_id=pm.shopee_product_id,
-                    action="REJECT",
+                    action=audit_action,
                     old_status=old_st,
-                    new_status="REJECTED",
+                    new_status=target_status,
                     meta_json={},
                 )
             )
-            rejected_ids.append(str(pm.id))
+            updated_ids.append(str(pm.id))
         await session.flush()
+
+        if affected_tp_ids:
+            tps = list(
+                (
+                    await session.execute(
+                        select(TiktokProduct).where(
+                            TiktokProduct.user_id == user.id,
+                            TiktokProduct.id.in_(affected_tp_ids),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for tp in tps:
+                remaining_statuses = set(
+                    (
+                        await session.execute(
+                            select(ProductMatch.status).where(
+                                ProductMatch.user_id == user.id,
+                                ProductMatch.tiktok_product_id == tp.id,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if "CONFIRMED" in remaining_statuses:
+                    tp.auto_match_status = "CONFIRMED"
+                elif "REVIEW" in remaining_statuses:
+                    tp.auto_match_status = "REVIEW"
+                elif "REJECTED" in remaining_statuses:
+                    tp.auto_match_status = "REJECTED"
+                else:
+                    tp.auto_match_status = "PENDING"
+                tp.updated_at = now
+            await session.flush()
+
     await session.commit()
-    await realtime.emit(user.id, "matching.updated", {"rejected": len(rejected_ids), "silent_tray": True})
-    if rejected_ids:
+    await realtime.emit(
+        user.id,
+        "matching.updated",
+        {"restored": len(updated_ids), "silent_tray": True}
+        if body.restore
+        else {"rejected": len(updated_ids), "silent_tray": True},
+    )
+    if updated_ids:
         await log_activity(
             user.id,
             area="matching",
             level="INFO",
             action_status="UPDATED",
-            message=f"Đã từ chối {len(rejected_ids)} gợi ý sản phẩm Shopee.",
+            message=(
+                f"Đã khôi phục {len(updated_ids)} gợi ý sản phẩm Shopee."
+                if body.restore
+                else f"Đã từ chối {len(updated_ids)} gợi ý sản phẩm Shopee."
+            ),
             realtime=realtime,
         )
-    return MatchActionResponse(updated=len(rejected_ids), match_ids=rejected_ids)
+    return MatchActionResponse(updated=len(updated_ids), match_ids=updated_ids)
 
 
 async def save_customer_product_matches(

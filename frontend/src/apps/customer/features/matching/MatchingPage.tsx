@@ -1,14 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import {
-  Check,
-  LoaderCircle,
-  Percent,
-  RotateCcw,
-  Search,
-  ShoppingBag,
-  Sparkles,
-} from 'lucide-react'
+import { Check, LoaderCircle, Percent, RotateCcw, Search, ShoppingBag, Sparkles } from 'lucide-react'
 import { AUTH_ME_QUERY_KEY } from '@/api/queries/auth'
 import {
   MATCHING_QUERY_KEYS,
@@ -27,18 +19,9 @@ import {
 import { useSettingsValues } from '@/api/queries/system'
 import { useShellUI } from '@/apps/customer/shell/ShellUIProvider'
 import { readLocationQuery } from '@/shared/router'
-import {
-  Button,
-  EmptyState,
-  Input,
-  PageHeader,
-  Pagination,
-  SectionPanel,
-  Select,
-  SelectionToolbar,
-} from '@/shared/ui'
+import { Button, EmptyState, Input, PageHeader, Pagination, SectionPanel, Select, SelectionToolbar } from '@/shared/ui'
 import { MatchingCompareModal } from './CompareModal'
-import { MatchRowCard } from './MatchRowCard'
+import { MatchRowCard, MatchingListHeader } from './MatchRowCard'
 import { MatchingSearchModal, type ModalSearchMode } from './SearchModal'
 import {
   MAX_SELECTED_SHOPEE,
@@ -47,7 +30,7 @@ import {
   type CompareModalState,
 } from './useMatchHelpers'
 
-type MatchFilter = 'ALL' | 'REVIEW' | 'UNMATCHED' | 'CONFIRMED'
+type MatchFilter = 'ALL' | 'REVIEW' | 'UNMATCHED' | 'CONFIRMED' | 'REJECTED'
 type SortOrder = 'default' | 'videos_desc' | 'title_asc'
 const PAGE_SIZE = 20
 
@@ -63,7 +46,8 @@ export default function MatchingPage() {
   const [filter, setFilter] = useState<MatchFilter>(() =>
     initialQuery.status === 'REVIEW' ||
     initialQuery.status === 'UNMATCHED' ||
-    initialQuery.status === 'CONFIRMED'
+    initialQuery.status === 'CONFIRMED' ||
+    initialQuery.status === 'REJECTED'
       ? initialQuery.status
       : initialQuery.status === 'UNMAPPED'
         ? 'UNMATCHED'
@@ -79,6 +63,11 @@ export default function MatchingPage() {
 
   const [searchModalRow, setSearchModalRow] = useState<MatchingTableRow | null>(null)
   const [compareState, setCompareState] = useState<CompareModalState | null>(null)
+  const [lastRejected, setLastRejected] = useState<{
+    title: string
+    tiktokProductId?: string
+    matchIds: string[]
+  } | null>(null)
 
   const serverSortParam = sortOrder === 'title_asc' ? 'title_asc' : ''
   const settingsValuesQuery = useSettingsValues()
@@ -187,7 +176,7 @@ export default function MatchingPage() {
       selectedIds.length > 0 ? rows.filter((r) => selectedIds.includes(r.product_id)) : rows
     const matchIds = targetRows
       .flatMap((r) => r.matches ?? [])
-      .filter((m) => m.match_id && m.status !== 'CONFIRMED')
+      .filter((m) => m.match_id && m.status === 'REVIEW')
       .map((m) => m.match_id!)
     if (matchIds.length === 0) {
       pushToast('warning', 'Không có sản phẩm gợi ý chờ duyệt nào trong danh sách đã chọn.')
@@ -257,17 +246,41 @@ export default function MatchingPage() {
 
   const handleRejectRow = useCallback(
     async (row: MatchingTableRow) => {
-      const matchIds = (row.matches ?? [])
+      const activeIds = (row.matches ?? [])
+        .filter((m) => m.status !== 'REJECTED')
         .map((m) => m.match_id)
         .filter((id): id is string => Boolean(id))
-      if (matchIds.length === 0) {
-        pushToast('info', 'Chưa có gợi ý nào trên sản phẩm này để bỏ qua.')
+      if (row.auto_match_status === 'REJECTED' || activeIds.length === 0) {
+        pushToast('info', 'Chưa có gợi ý chờ duyệt nào trên sản phẩm này để bỏ qua.')
         return
       }
       try {
-        await rejectMut.mutateAsync({ match_ids: matchIds })
-        pushToast('info', `Đã bỏ qua ghép sản phẩm cho "${row.title}".`)
+        const res = await rejectMut.mutateAsync({ tiktok_product_id: row.id, match_ids: activeIds })
+        if (Number(res?.updated ?? 0) > 0) {
+          setLastRejected({ title: row.title || row.product_id, tiktokProductId: row.id, matchIds: activeIds })
+          pushToast('info', `Đã bỏ qua ghép sản phẩm cho "${row.title}".`)
+        } else {
+          pushToast('info', 'Không có gợi ý nào cần bỏ qua trên sản phẩm này.')
+        }
         setCompareState(null)
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : String(err))
+      }
+    },
+    [rejectMut, pushToast]
+  )
+
+  const handleRestoreMatches = useCallback(
+    async (opts: { tiktokProductId?: string; matchIds?: string[]; title?: string }) => {
+      if (!opts.tiktokProductId && !(opts.matchIds && opts.matchIds.length > 0)) return
+      try {
+        await rejectMut.mutateAsync({
+          tiktok_product_id: opts.tiktokProductId,
+          match_ids: opts.matchIds,
+          restore: true,
+        })
+        setLastRejected(null)
+        pushToast('success', opts.title ? `Đã khôi phục "${opts.title}".` : 'Đã khôi phục sản phẩm vừa bỏ qua.')
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : String(err))
       }
@@ -364,11 +377,9 @@ export default function MatchingPage() {
         setSearchModalRow(currentRow)
       } else if (e.key.toLowerCase() === 'a' && currentRow) {
         e.preventDefault()
+        const reviewOnly = (currentRow.matches ?? []).filter((m) => m.status === 'REVIEW')
         const previewKey = activeReviewPreview[currentRow.product_id]
-        const cand =
-          (currentRow.matches ?? []).find((m) => candidateKey(m) === previewKey) ||
-          (currentRow.matches ?? []).find((m) => m.status !== 'CONFIRMED' && m.status !== 'REJECTED') ||
-          currentRow.matches?.[0]
+        const cand = reviewOnly.find((m) => candidateKey(m) === previewKey) || reviewOnly[0]
         void handleConfirmMatchItem(currentRow, cand)
       } else if (e.key.toLowerCase() === 'x' && currentRow) {
         e.preventDefault()
@@ -504,6 +515,7 @@ export default function MatchingPage() {
               <option value="REVIEW">Chờ duyệt</option>
               <option value="UNMATCHED">Chưa ghép</option>
               <option value="CONFIRMED">Đã ghép</option>
+              <option value="REJECTED">Đã bỏ qua</option>
             </Select>
 
             <Select
@@ -513,7 +525,7 @@ export default function MatchingPage() {
                 setSortOrder(e.target.value as SortOrder)
                 setPage(1)
               }}
-              className="w-44 shrink-0"
+              className="w-48 shrink-0"
             >
               <option value="default">Sắp xếp: Mặc định</option>
               <option value="videos_desc">Nhiều video nhất</option>
@@ -540,25 +552,20 @@ export default function MatchingPage() {
           />
         }
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/35 px-5 py-2 text-[12px] text-ink-muted">
-          <span>
-            Bấm vào dòng để tìm sản phẩm Shopee (tối đa {MAX_SELECTED_SHOPEE} sản phẩm).
-          </span>
-          <div className="hidden items-center gap-1.5 font-mono text-[11.5px] text-ink-secondary md:flex">
-            <span>Phím tắt:</span>
-            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">↑↓</kbd>
-            <span>Chọn</span>
-            <span>·</span>
-            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">A</kbd>
-            <span>Duyệt</span>
-            <span>·</span>
-            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">X</kbd>
-            <span>Bỏ qua</span>
-            <span>·</span>
-            <kbd className="rounded border border-line bg-surface px-1.5 py-0.5 text-[11px]">Enter</kbd>
-            <span>Tìm</span>
-          </div>
-        </div>
+        <MatchingListHeader
+          lastRejected={lastRejected}
+          restoring={rejectMut.isPending}
+          showShortcuts={rows.length > 0}
+          onRestore={() =>
+            lastRejected &&
+            void handleRestoreMatches({
+              tiktokProductId: lastRejected.tiktokProductId,
+              matchIds: lastRejected.matchIds,
+              title: lastRejected.title,
+            })
+          }
+          onDismissUndo={() => setLastRejected(null)}
+        />
 
         {tableQuery.isLoading ? (
           <div className="flex flex-col gap-3 p-5">
@@ -600,6 +607,9 @@ export default function MatchingPage() {
                 onRemoveSavedChip={(cand) => void handleRemoveSavedChip(row, cand)}
                 onConfirm={(cand) => void handleConfirmMatchItem(row, cand)}
                 onReject={() => void handleRejectRow(row)}
+                onRestore={() =>
+                  void handleRestoreMatches({ tiktokProductId: row.id, title: row.title || row.product_id })
+                }
               />
             ))}
           </div>

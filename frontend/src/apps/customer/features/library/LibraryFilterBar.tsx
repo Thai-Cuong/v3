@@ -165,7 +165,7 @@ export function LibraryFilterToolbar({
         aria-label="Lọc theo kênh"
         value={channelFilter}
         onChange={(e) => onChannelFilterChange(e.target.value)}
-        className="w-40 shrink-0"
+        className="w-44 shrink-0"
       >
         <option value="">Tất cả kênh ({channels.length})</option>
         {channels.map((c) => (

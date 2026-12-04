@@ -288,7 +288,11 @@ export function useBulkConfirmMatches() {
 
 export function useRejectMatches() {
   const qc = useQueryClient()
-  return useMutation<Record<string, unknown>, Error, RejectMatchesRequest>({
+  return useMutation<
+    Record<string, unknown>,
+    Error,
+    { match_ids?: string[]; tiktok_product_id?: string | null; restore?: boolean }
+  >({
     mutationFn: (body) =>
       apiRequest<Record<string, unknown>>('/matching/reject', {
         method: 'POST',

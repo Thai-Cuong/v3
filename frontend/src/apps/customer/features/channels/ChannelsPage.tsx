@@ -447,7 +447,7 @@ export default function ChannelsPage() {
           selectedIds={selectedIds}
           onSelectedChange={setSelectedIds}
           onRowClick={(c) => navigate('library', { channel: c.handle })}
-          minWidth="860px"
+          minWidth="700px"
           emptyIcon={<Share2 className="h-5 w-5" />}
           emptyTitle="Chưa có kênh TikTok nào"
           emptyDetail="Thêm kênh TikTok bằng @ID hoặc link kênh để bắt đầu quét video."

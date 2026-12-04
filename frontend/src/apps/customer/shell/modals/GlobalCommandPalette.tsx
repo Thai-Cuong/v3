@@ -58,6 +58,7 @@ export function GlobalCommandPalette() {
     openQuotaModal,
     privacyMode,
     togglePrivacyMode,
+    pushToast,
   } = useShellUI()
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
@@ -160,8 +161,10 @@ export function GlobalCommandPalette() {
         subtitle: 'Ẩn hoa hồng, đơn hàng và video trên kênh',
         icon: EyeOff,
         action: () => {
+          const nextHidden = !privacyMode
           togglePrivacyMode()
           closeAndReset()
+          pushToast('info', nextHidden ? 'Đã bật chế độ ẩn doanh thu.' : 'Đã tắt chế độ ẩn doanh thu.')
         },
       },
     ]
@@ -251,6 +254,7 @@ export function GlobalCommandPalette() {
     openDesktopModal,
     openQuotaModal,
     togglePrivacyMode,
+    pushToast,
   ])
 
   useEffect(() => {

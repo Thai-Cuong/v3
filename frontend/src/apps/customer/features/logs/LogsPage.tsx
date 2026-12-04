@@ -279,7 +279,7 @@ export default function LogsPage() {
                 setDaysFilter(e.target.value as DaysFilter)
                 setPage(1)
               }}
-              className="w-36 shrink-0"
+              className="w-40 shrink-0"
             >
               <option value="all">Mọi thời gian</option>
               <option value="1">24 giờ qua</option>

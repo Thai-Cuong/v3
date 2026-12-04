@@ -36,7 +36,7 @@ export function LoginView({
             required
             autoComplete="email"
             data-testid="login-email"
-            placeholder="ban@email.com"
+            placeholder="bạn@email.com"
             value={email}
             onChange={(e) => onEmailChange(e.target.value)}
           />

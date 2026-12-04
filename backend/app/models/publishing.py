@@ -46,7 +46,7 @@ class PublishCampaign(Base):
     end_time_hhmm: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'22:00'"))
     jitter_minutes: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("15"))
     caption_template: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default=text("'{product_title} {hashtags}'")
+        Text, nullable=False, server_default=text("'{product_name} {hashtags}'")
     )
     auto_attach_product: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))

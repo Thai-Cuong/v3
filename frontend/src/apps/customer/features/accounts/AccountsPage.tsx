@@ -538,10 +538,14 @@ export default function AccountsPage() {
           selectedIds={selectedIds}
           onSelectedChange={setSelectedIds}
           onRowClick={(a) => setDetailId(a.id)}
-          minWidth="920px"
+          minWidth="740px"
           emptyIcon={<Users className="h-5 w-5" />}
-          emptyTitle="Không tìm thấy tài khoản phù hợp"
-          emptyDetail="Thử xóa bộ lọc tìm kiếm hoặc thêm tài khoản Shopee mới để bắt đầu đăng tự động."
+          emptyTitle={hasActiveFilters ? 'Không tìm thấy tài khoản phù hợp' : 'Chưa có tài khoản Shopee nào'}
+          emptyDetail={
+            hasActiveFilters
+              ? 'Thử xóa bộ lọc tìm kiếm hoặc chọn trạng thái khác.'
+              : 'Thêm tài khoản Shopee đầu tiên để bắt đầu quản lý video và lên lịch đăng.'
+          }
           emptyAction={
             <Button variant="primary" size="sm" onClick={() => openCreate('single')}>
               <Plus className="h-3.5 w-3.5" /> Thêm tài khoản đầu tiên

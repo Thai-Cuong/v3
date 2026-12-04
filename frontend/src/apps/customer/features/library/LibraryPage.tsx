@@ -48,7 +48,7 @@ export default function LibraryPage() {
     previewToken: ctxToken,
     previewAddr: ctxAddr,
   } = useCustomerAuth()
-  const { pushToast, navigate, openVideoPreview } = useShellUI()
+  const { pushToast, navigate } = useShellUI()
   const { autoPrepareByVideo } = useJobTray()
 
   const initialQuery = useMemo(
@@ -146,7 +146,9 @@ export default function LibraryPage() {
   const totalPages = Math.max(1, videosQuery.data?.total_pages ?? 1)
   const channels = channelsQuery.data?.items ?? []
   const downloads = downloadsQuery.data?.items ?? []
-  const downloadsTotal = downloadsQuery.data?.total ?? downloads.length
+  const activeDownloadsCount = downloads.filter(
+    (d) => d.status !== 'COMPLETED' && d.status !== 'FAILED'
+  ).length
   const failedDownloads = downloads.filter((d) => d.status === 'FAILED').length
   const presets = presetsQuery.data?.items ?? []
   const defaultPreset = useMemo(
@@ -384,18 +386,9 @@ export default function LibraryPage() {
     return v.cover_url || ''
   }
 
-  const openPreviewForVideo = (v: LibraryVideoItem) => {
-    const localId = v.latest_render_asset_id || v.asset_id
-    openVideoPreview({
-      videoId: v.video_id,
-      handle: v.channel_handle || 'tiktok',
-      caption: v.description || '',
-      thumbnailUrl: v.cover_url || '',
-      durationSeconds: v.duration_sec || 0,
-      productTitle: v.products?.[0]?.title,
-      localAssetId: v.local_status !== 'REMOTE' ? localId : undefined,
-      deviceMachineId: v.device_machine_id || undefined,
-    })
+  const openDetailForVideo = (v: LibraryVideoItem) => {
+    setDetailVideo(v)
+    setDetailVideoFailed(false)
   }
 
   const columns = useMemo(
@@ -405,7 +398,7 @@ export default function LibraryPage() {
         defaultPreset,
         downloading: createDownloadsMut.isPending,
         resolveThumbForVideo,
-        openPreviewForVideo,
+        onOpenDetail: openDetailForVideo,
         openQuickPipeline,
         handleDownloadIds: (ids) => void handleDownloadIds(ids),
         handleBulkManualMix: (ids) => void handleBulkManualMix(ids),
@@ -451,7 +444,7 @@ export default function LibraryPage() {
           <LibraryHeaderActions
             viewMode={viewMode}
             onViewModeChange={setViewMode}
-            downloadsTotal={downloadsTotal}
+            downloadsTotal={activeDownloadsCount}
             failedDownloads={failedDownloads}
             onOpenQueue={() => setQueueOpen(true)}
             isFetching={videosQuery.isFetching}
@@ -550,14 +543,15 @@ export default function LibraryPage() {
             selectedIds={selectedIds}
             onSelectedChange={setSelectedIds}
             allFilteredIds={allFilteredIds}
-            onRowClick={(v) => {
-              setDetailVideo(v)
-              setDetailVideoFailed(false)
-            }}
-            minWidth="960px"
+            onRowClick={openDetailForVideo}
+            minWidth="760px"
             emptyIcon={<Film className="h-5 w-5" />}
-            emptyTitle="Không tìm thấy video phù hợp"
-            emptyDetail="Thử bỏ bớt bộ lọc hoặc quay lại Kênh TikTok để quét thêm video mới."
+            emptyTitle={hasActiveFilters ? 'Không tìm thấy video phù hợp' : 'Chưa có video nào'}
+            emptyDetail={
+              hasActiveFilters
+                ? 'Thử bỏ bớt bộ lọc tìm kiếm hoặc chọn trạng thái khác.'
+                : 'Hãy thêm kênh TikTok và quét video để bắt đầu xây dựng thư viện.'
+            }
           />
         ) : (
           <LibraryGridView
@@ -566,11 +560,13 @@ export default function LibraryPage() {
             autoPrepareByVideo={autoPrepareByVideo}
             resolveThumbForVideo={resolveThumbForVideo}
             onToggleSelect={toggleGridSelect}
-            onOpenDetail={(v) => {
-              setDetailVideo(v)
-              setDetailVideoFailed(false)
-            }}
-            onOpenPreview={openPreviewForVideo}
+            onOpenDetail={openDetailForVideo}
+            emptyTitle={hasActiveFilters ? 'Không tìm thấy video phù hợp' : 'Chưa có video nào'}
+            emptyDetail={
+              hasActiveFilters
+                ? 'Thử bỏ bớt bộ lọc tìm kiếm hoặc chọn trạng thái khác.'
+                : 'Hãy thêm kênh TikTok và quét video để bắt đầu xây dựng thư viện.'
+            }
           />
         )}
       </SectionPanel>
@@ -613,7 +609,6 @@ export default function LibraryPage() {
         downloadPending={createDownloadsMut.isPending}
         onClose={() => setDetailVideo(null)}
         onVideoError={() => setDetailVideoFailed(true)}
-        onOpenPreview={openPreviewForVideo}
         onOpenQuickPipeline={(id) => openQuickPipeline([id])}
         onRefreshUrl={(v) => void handleRefreshUrl(v)}
         onDownload={(id) => void handleDownloadIds([id])}

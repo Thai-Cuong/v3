@@ -1,7 +1,7 @@
 import React from 'react'
 import { Download, Play } from 'lucide-react'
 import type { StudioVideoItem } from '@/api/queries/studio'
-import { fmtDuration, fmtRelativeTime } from '@/shared/format'
+import { cleanDisplayText, fmtDuration, fmtRelativeTime } from '@/shared/format'
 import { buildLocalThumbUrl } from '@/shared/localPreview'
 import type { VideoPreviewRequest } from '@/shared/types'
 import { Button, MediaThumb, StatusText, type ColumnSpec } from '@/shared/ui'
@@ -77,7 +77,7 @@ export function buildStudioColumns(params: {
             </button>
             <div className="min-w-0" title={`ID: ${v.video_id}`}>
               <div className="line-clamp-2 text-[13px] font-semibold text-ink">
-                {v.description || '(Không có mô tả)'}
+                {cleanDisplayText(v.description) || '(Không có mô tả)'}
               </div>
               <div className="mt-1 truncate text-[11.5px] text-ink-muted">
                 {handleLabel} ·{' '}
@@ -96,7 +96,7 @@ export function buildStudioColumns(params: {
         v.first_product ? (
           <div className="min-w-0">
             <div className="truncate text-[12.5px] font-medium text-ink">
-              {v.first_product.shopee_title || v.first_product.title}
+              {cleanDisplayText(v.first_product.shopee_title || v.first_product.title)}
             </div>
             <div className="mt-0.5">
               <StatusText

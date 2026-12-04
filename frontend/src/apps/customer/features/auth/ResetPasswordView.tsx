@@ -51,7 +51,7 @@ export function ResetPasswordView({
               required
               disabled={forgotCodeSent || forgotPending}
               data-testid="forgot-email"
-              placeholder="ban@email.com"
+              placeholder="bạn@email.com"
               value={email}
               onChange={(e) => onEmailChange(e.target.value)}
             />

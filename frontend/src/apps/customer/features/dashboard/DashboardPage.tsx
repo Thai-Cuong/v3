@@ -219,10 +219,18 @@ export default function DashboardPage() {
           {
             label: 'Tài khoản Shopee',
             value: data ? `${fmtInt(data.accounts_live)}/${fmtInt(data.accounts_total)}` : '—',
-            sub: data?.accounts_expired
-              ? `${fmtInt(data.accounts_expired)} tài khoản hết hạn Cookie`
-              : 'Tất cả đang hoạt động',
-            tone: data?.accounts_expired ? 'warning' : 'success',
+            sub:
+              data && data.accounts_total === 0
+                ? 'Chưa kết nối tài khoản'
+                : data?.accounts_expired
+                  ? `${fmtInt(data.accounts_expired)} tài khoản hết hạn Cookie`
+                  : 'Tất cả đang hoạt động',
+            tone:
+              data && data.accounts_total === 0
+                ? 'neutral'
+                : data?.accounts_expired
+                  ? 'warning'
+                  : 'success',
             onClick: () => navigate('accounts'),
           },
           {

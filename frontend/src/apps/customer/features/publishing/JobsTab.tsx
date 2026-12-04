@@ -16,7 +16,7 @@ import type {
   PublishingAccountSummary,
   PublishingReadyVideo,
 } from '@/api/queries/publishing'
-import { fmtShortDateTime } from '@/shared/format'
+import { cleanDisplayText, fmtShortDateTime } from '@/shared/format'
 import type { VideoPreviewRequest } from '@/shared/types'
 import {
   Button,
@@ -116,7 +116,7 @@ export function JobsTab({
               </button>
               <div className="min-w-0" title={`ID: ${j.video_id || j.id}`}>
                 <div className="line-clamp-2 text-[13px] font-semibold text-ink">
-                  {j.caption || `Video #${j.video_id || j.id.slice(0, 8)}`}
+                  {cleanDisplayText(j.caption) || `Video #${j.video_id || j.id.slice(0, 8)}`}
                 </div>
                 <div className="mt-0.5 truncate font-mono text-[11.5px] text-ink-muted">
                   #{j.video_id || j.local_asset_id || j.id.slice(0, 8)}
@@ -139,8 +139,8 @@ export function JobsTab({
             <div className="min-w-0">
               <div className="truncate font-semibold text-ink">{j.account_name || '—'}</div>
               <div className="flex items-center gap-1.5 text-[11.5px] text-ink-muted">
-                <span className="truncate" title={firstProd?.title || undefined}>
-                  {firstProd ? firstProd.title || `SP #${firstProd.item_id}` : 'Không gắn giỏ'}
+                <span className="truncate" title={cleanDisplayText(firstProd?.title) || undefined}>
+                  {firstProd ? cleanDisplayText(firstProd.title) || `SP #${firstProd.item_id}` : 'Không gắn giỏ'}
                 </span>
                 {extra > 0 && (
                   <span className="shrink-0 font-mono text-[11px] font-semibold text-brand">
@@ -356,7 +356,7 @@ export function JobsTab({
         data={jobs}
         getRowId={(j) => j.id}
         loading={loading}
-        minWidth="940px"
+        minWidth="760px"
         onRowClick={onRowClick}
         emptyIcon={<CalendarClock className="h-5 w-5" />}
         emptyTitle="Chưa có bài đăng nào"

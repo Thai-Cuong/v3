@@ -339,9 +339,10 @@ export default function StudioPage() {
               variant="primary"
               loading={applyMixBulkMut.isPending}
               disabled={unmixedAndFailedOnPage.length === 0 || !activePresetId}
+              title="Chỉ tính các video đã tải MP4 về máy và chưa Mix xong trên trang này"
               onClick={() => void handleMixVideos(unmixedAndFailedOnPage)}
             >
-              <Clapperboard className="h-3.5 w-3.5" /> Mix tất cả chưa xong (
+              <Clapperboard className="h-3.5 w-3.5" /> Mix video đã tải (
               {unmixedAndFailedOnPage.length})
             </Button>
           </>
@@ -453,7 +454,7 @@ export default function StudioPage() {
           selectedIds={selectedIds}
           onSelectedChange={setSelectedIds}
           onRowClick={(v) => setAbVideo(v)}
-          minWidth="900px"
+          minWidth="740px"
           emptyIcon={<Film className="h-5 w-5" />}
           emptyTitle={
             hasActiveFilters

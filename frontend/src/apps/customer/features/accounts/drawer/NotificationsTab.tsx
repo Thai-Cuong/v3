@@ -1,7 +1,7 @@
 import React from 'react'
 import { CheckCheck, RefreshCw } from 'lucide-react'
 import type { AccountNotificationsResponse } from '@/api/queries/accounts'
-import { cn, fmtShortDateTime } from '@/shared/format'
+import { cn, fmtShortDateTime, parseSafeBoldSegments } from '@/shared/format'
 import { Button } from '@/shared/ui'
 
 export function NotificationsTab({
@@ -65,7 +65,19 @@ export function NotificationsTab({
             >
               <div className="flex items-baseline justify-between gap-2">
                 <span className="text-[13.5px] font-semibold text-ink">
-                  {n.title || 'Thông báo Shopee'}
+                  {(() => {
+                    const segs = parseSafeBoldSegments(n.title)
+                    if (segs.length === 0) return 'Thông báo Shopee'
+                    return segs.map((seg, sIdx) =>
+                      seg.bold ? (
+                        <strong key={sIdx} className="font-bold text-ink">
+                          {seg.text}
+                        </strong>
+                      ) : (
+                        <React.Fragment key={sIdx}>{seg.text}</React.Fragment>
+                      )
+                    )
+                  })()}
                 </span>
                 <span className="shrink-0 font-mono text-[11.5px] text-ink-muted tabular-nums">
                   {fmtShortDateTime(n.createtime)}
@@ -73,7 +85,15 @@ export function NotificationsTab({
               </div>
               {n.content && (
                 <p className="mt-1 text-[13px] leading-relaxed text-ink-secondary">
-                  {n.content}
+                  {parseSafeBoldSegments(n.content).map((seg, sIdx) =>
+                    seg.bold ? (
+                      <strong key={sIdx} className="font-semibold text-ink">
+                        {seg.text}
+                      </strong>
+                    ) : (
+                      <React.Fragment key={sIdx}>{seg.text}</React.Fragment>
+                    )
+                  )}
                 </p>
               )}
             </div>
