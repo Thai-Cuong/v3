@@ -29,7 +29,8 @@ POOL_DIR = Path(__file__).resolve().parents[2]
 if str(POOL_DIR) not in sys.path:
     sys.path.insert(0, str(POOL_DIR))
 
-import device_gen_3layer as dg  # noqa: E402
+import config  # noqa: E402
+import profiles as dg  # noqa: E402
 
 EXPECTED_12_MODELS = {
     "SM-S918B",
@@ -112,6 +113,7 @@ def test_v3_config_defaults_and_dockerfile(tmp_path: Path) -> None:
     pool = _load_pool_server({"SVS_PROFILES_DIR": str(tmp_path / "profiles")})
     assert pool.SIGNER_WORKERS == 2
     assert pool.PROVISION_WORKERS == 1
+    assert pool.MAX_TCP_CONNS == 128
     assert pool.MAX_SIGNS_PER_WORKER == 100
     assert pool.MAX_PROVISIONS_PER_WORKER == 4
     assert pool.REQUIRED_B1_LEN == 76
@@ -382,35 +384,55 @@ def test_tcp_rpc_framing_ephemeral_port(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_qiling_runtime_and_assets_ready() -> None:
+def test_qiling_runtime_and_assets_ready(tmp_path: Path) -> None:
     pool = _load_pool_server()
     so_path = Path(pool._find_so_path(pool.ROOTFS_PATH))
     if Path(pool.ROOTFS_PATH).is_dir():
         assert so_path.is_file(), f"Expected libshpssdk.so in {pool.ROOTFS_PATH}"
     if Path(pool.SIGNER_SRC_DIR).is_dir():
         assert (Path(pool.SIGNER_SRC_DIR) / "tune_qiling_parameters_v2.py").is_file()
-    if dg.ASSETS_DIR.is_dir():
-        assert Path(dg.S22_LIVE_SO).is_file()
-        assert Path(dg.S22_Z_BIN_PATH).is_file()
-        assert Path(dg.S22_CMD_MAP_PATH).is_file()
-        frames = dg.load_ground_truth_4_frames(dg.S22_Z_BIN_PATH)
+    if config.ASSETS_DIR.is_dir():
+        assert Path(config.S22_LIVE_SO).is_file()
+        assert Path(config.S22_Z_BIN_PATH).is_file()
+        assert Path(config.S22_CMD_MAP_PATH).is_file()
+        frames = dg.load_ground_truth_4_frames(config.S22_Z_BIN_PATH)
         assert len(frames) == 4
 
-    from qiling_runtime import load_s22_native_6500_signer_bundle
+    from qiling_core import load_s22_native_6500_signer_bundle
+    from qiling_core import s22_runtime as s22_mod
 
-    bundle = load_s22_native_6500_signer_bundle(
-        signer_src_dir=pool.SIGNER_SRC_DIR,
-        assets_dir=dg.ASSETS_DIR,
-    )
-    assert len(bundle) == 4
-    for forbidden_mod in (
-        "requests",
-        "shopee_video_qiling_pipeline",
-        "test_exp9_live_unisearch_check",
-        "test_step3_exp4d_trace_kcldcfg_rules_8192",
-        "test_step3_exp4e_full_apk_parity",
-    ):
-        assert forbidden_mod not in sys.modules, f"Legacy module {forbidden_mod} must not be imported"
+    signer_src_dir = pool.SIGNER_SRC_DIR
+    used_stub = False
+    if not os.getenv("SVS_SIGNER_SRC_DIR") and not (Path(signer_src_dir) / "tune_qiling_parameters_v2.py").is_file():
+        stub_dir = tmp_path / "stub_signer_src"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        (stub_dir / "tune_qiling_parameters_v2.py").write_text(
+            "class TunedShopeeSignerV2:\n    pass\n\ndef _build_profile_meta(*args, **kwargs):\n    return {}\n",
+            encoding="utf-8",
+        )
+        signer_src_dir = str(stub_dir)
+        used_stub = True
+
+    try:
+        bundle = load_s22_native_6500_signer_bundle(
+            signer_src_dir=signer_src_dir,
+            assets_dir=config.ASSETS_DIR,
+        )
+        assert len(bundle) == 4
+        for forbidden_mod in (
+            "requests",
+            "shopee_video_qiling_pipeline",
+            "test_exp9_live_unisearch_check",
+            "test_step3_exp4d_trace_kcldcfg_rules_8192",
+            "test_step3_exp4e_full_apk_parity",
+        ):
+            assert forbidden_mod not in sys.modules, f"Legacy module {forbidden_mod} must not be imported"
+    finally:
+        if used_stub:
+            sys.modules.pop("tune_qiling_parameters_v2", None)
+            if signer_src_dir in sys.path:
+                sys.path.remove(signer_src_dir)
+            s22_mod._CACHED_SIGNER_BUNDLES.pop((signer_src_dir, str(config.ASSETS_DIR)), None)
 
 
 @pytest.mark.qiling_slow
@@ -446,6 +468,7 @@ def test_real_qiling_provision_76b_and_sign_request_ephemeral_port(tmp_path: Pat
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
     )
 
     try:

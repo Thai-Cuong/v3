@@ -68,7 +68,7 @@ BACKEND_DOCKERFILE_PATH = V3_ROOT / "backend" / "Dockerfile"
 SIGNER_DOCKERFILE_PATH = V3_ROOT / "signer-pool" / "Dockerfile"
 CONFIG_PY_PATH = V3_ROOT / "backend" / "app" / "core" / "config.py"
 POOL_SERVER_PY_PATH = V3_ROOT / "signer-pool" / "pool_server.py"
-DEVICE_GEN_PY_PATH = V3_ROOT / "signer-pool" / "device_gen_3layer.py"
+SIGNER_CONFIG_PY_PATH = V3_ROOT / "signer-pool" / "config.py"
 
 EXPECTED_RESOURCE_SPECS: dict[str, tuple[str, str, str]] = {
     "caddy": ("0.25", "256m", "unless-stopped"),
@@ -798,9 +798,9 @@ def test_python_dockerfiles_env_example_and_readme_completeness() -> None:
         f".env.example missing docker-compose variables: {sorted(compose_vars - env_entries.keys())}"
     )
 
-    # Check all `os.getenv("SVS_...")` in pool_server.py & device_gen_3layer.py
+    # Check all `os.getenv("SVS_...")` in config.py & pool_server.py
     signer_getenv_vars: set[str] = set()
-    for py_path in (POOL_SERVER_PY_PATH, DEVICE_GEN_PY_PATH):
+    for py_path in (SIGNER_CONFIG_PY_PATH, POOL_SERVER_PY_PATH):
         tree = ast.parse(py_path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if (

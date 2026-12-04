@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 04 — Thiết Kế Database PostgreSQL 16 Chuẩn (V3 Schema)
 
 ## 1. Nguyên tắc thiết kế DB V3

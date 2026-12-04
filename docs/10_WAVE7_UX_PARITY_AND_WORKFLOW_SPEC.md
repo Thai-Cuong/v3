@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 10 — Wave 7: Chuẩn Hóa Giao Diện 1:1 (AI Studio UX Parity), Luồng Tự Chuẩn Bị & Tối Ưu Vận Hành Hàng Loạt
 
 > **Mã Wave:** `WAVE-7-UX-PARITY-AND-PRO-WORKFLOW`  

@@ -57,6 +57,7 @@ from app.workers.arq_settings import build_worker_jobs
 from app.workers.profile_prewarmer import (
     DEFAULT_PREWARMER_MAX_BATCH,
     get_prewarmer_lock_key,
+    reset_template_cache,
     run_profile_prewarmer,
 )
 from tests.conftest import UserFactory
@@ -262,6 +263,19 @@ async def _run_concurrent_fake_signer(
                 req = json.loads(line.decode("utf-8"))
                 if req.get("secret") != secret:
                     resp: dict[str, Any] = {"ok": False, "error": "unauthorized"}
+                elif req.get("action") == "list_templates":
+                    resp = {
+                        "ok": True,
+                        "templates": [
+                            {
+                                "hw_key": "samsung_s23_ultra_SM_S918B",
+                                "short": "s23u",
+                                "model": "SM-S918B",
+                                "weight_pct": 12,
+                                "live_verified_76b": True,
+                            }
+                        ],
+                    }
                 elif req.get("action") == "provision_profile":
                     stats["provisions"] += 1
                     await asyncio.sleep(provision_delay_sec)
@@ -622,6 +636,7 @@ async def test_aud023_profile_prewarmer_redis_lock_and_bounded_batch(
     assert prewarm_crons[0].unique is True
 
     # Verify overlapping invocations are blocked by Redis lock `svs:lock:profile_prewarmer`
+    reset_template_cache()
     secret = "aud023-lock-secret-123456"
     async with _run_concurrent_fake_signer(secret=secret, provision_delay_sec=0.25) as (host, port, _):
         client = SignerClient(host=host, port=port, secret=secret)

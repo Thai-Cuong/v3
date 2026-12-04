@@ -439,17 +439,21 @@ async def test_aud030_hung_worker_os_pid_terminated_and_no_deadlock_on_1_and_2_w
 
 
 def test_aud025_desktop_cors_effective_web_url_and_real_ldflags_build(tmp_path: Path) -> None:
-    main_go = (DESKTOP_DIR / "cmd" / "shopeevideo" / "main.go").read_text(encoding="utf-8")
+    runtime_go = (DESKTOP_DIR / "internal" / "app" / "runtime.go").read_text(encoding="utf-8")
     server_go = (DESKTOP_DIR / "internal" / "localhttp" / "server.go").read_text(encoding="utf-8")
+    localhttp_handlers_src = "\n".join(
+        (DESKTOP_DIR / "internal" / "localhttp" / name).read_text(encoding="utf-8")
+        for name in ("server.go", "handlers_media.go", "handlers_import.go")
+    )
     store_go = (DESKTOP_DIR / "internal" / "config" / "store.go").read_text(encoding="utf-8")
 
-    # 1) main.go passes OriginsFunc combining ServerURL and EffectiveWebURL()
-    assert "st.EffectiveWebURL()" in main_go
-    assert "OriginsFunc: getAllowedOrigins" in main_go
+    # 1) app/runtime.go passes OriginsFunc combining ServerURL and EffectiveWebURL()
+    assert "st.EffectiveWebURL()" in runtime_go
+    assert "OriginsFunc: getAllowedOrigins" in runtime_go
 
-    # 2) All 5 browser-accessible localhttp routes call setCORS(w, r, getOrigins()...) while /pair stays non-CORS
-    cors_calls = re.findall(r"setCORS\(w,\s*r,\s*getOrigins\(\)\.\.\.\)", server_go)
-    assert len(cors_calls) == 5, f"Expected 5 CORS-protected routes in localhttp/server.go, found {len(cors_calls)}"
+    # 2) All 5 browser-accessible localhttp routes call setCORS(w, r, h.getOrigins()...) while /pair stays non-CORS
+    cors_calls = re.findall(r"setCORS\(w,\s*r,\s*(?:h\.)?getOrigins\(\)\.\.\.\)", localhttp_handlers_src)
+    assert len(cors_calls) == 5, f"Expected 5 CORS-protected routes in localhttp handlers, found {len(cors_calls)}"
     pair_section = server_go.split('mux.HandleFunc("/pair"', 1)[1].split('mux.HandleFunc("/media/"', 1)[0]
     assert "setCORS" not in pair_section, "/pair local IPC endpoint must never emit CORS headers"
 
@@ -475,6 +479,8 @@ def test_aud025_desktop_cors_effective_web_url_and_real_ldflags_build(tmp_path: 
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert build_proc.returncode == 0, f"go build -ldflags failed:\n{build_proc.stdout}"
     exe_bytes = out_exe.read_bytes()
@@ -490,6 +496,8 @@ def test_aud025_desktop_cors_effective_web_url_and_real_ldflags_build(tmp_path: 
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert test_proc.returncode == 0, f"Go config/localhttp tests failed:\n{test_proc.stdout}"
 
@@ -514,5 +522,7 @@ def test_aud026_desktop_tunnel_allows_ibytedtos_and_matches_downloader() -> None
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert tunnel_proc.returncode == 0, f"Go tunnel tests failed:\n{tunnel_proc.stdout}"

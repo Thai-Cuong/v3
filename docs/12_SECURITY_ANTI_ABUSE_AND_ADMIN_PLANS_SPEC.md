@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 12 — Wave 8: Kiến Trúc Phòng Thủ 5 Trụ Cột (Chống Biến Web Thành API, Chống Replay, Bỏ Trừ Quota TikTok & Quản Trị Gói Nâng Cao)
 
 > **Mã Wave:** `WAVE-8-SECURITY-FAIRUSE-AND-ADMIN-PLANS`  

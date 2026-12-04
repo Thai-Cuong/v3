@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 01 — Phạm Vi Sản Phẩm, Nghiệp Vụ Thương Mại & Khóa Giao Diện
 
 ## 1. Phần mềm Shopee Video Studio V3 làm gì?

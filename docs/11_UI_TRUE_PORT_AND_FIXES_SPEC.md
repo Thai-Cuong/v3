@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 11 — Kế Hoạch & Đặc Tả Port Chuẩn 100% Giao Diện `shopee-video-studio` Sang V3 + Vá Lỗi Thực Chiến
 
 > **Nguyên tắc sống còn:** **PORT THẲNG 100% mã nguồn JSX, UI Kit, bố cục, cột bảng, thanh lọc, nút bấm và câu chữ tiếng Việt từ `v2/frontend/shopee-video-studio/src/` sang `v3/frontend/src/`** (tuyệt đối KHÔNG sửa vá trên giao diện AI cũ của V3!), chỉ nối vào lớp API thật / TanStack Query của V3, giữ trọn năng lực V3-only (Auth, Admin, Multi-PC, Dual Quota, Tab Thiết bị read-only, Excel/Sheets, `Cần kiểm tra kết quả`, Wave 6/7 backend) và vá toàn bộ lỗi thực tế đã phát hiện.

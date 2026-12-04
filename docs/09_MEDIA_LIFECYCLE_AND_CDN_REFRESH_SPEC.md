@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # Đặc tả & Kế hoạch Nâng cấp Wave 6: Vá P0 Ảnh Sản Phẩm TikTok, Quản lý Vòng đời File Media, Tự hồi phục Link 2 Tầng & Đồng bộ Lưu trữ PC
 
 > **Mã đợt thay đổi:** `WAVE-6-MEDIA-CDN-LIFECYCLE`  

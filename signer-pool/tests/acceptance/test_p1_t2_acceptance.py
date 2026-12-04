@@ -50,8 +50,9 @@ DESKTOP_DIR = REPO_ROOT / "desktop"
 if str(POOL_DIR) not in sys.path:
     sys.path.insert(0, str(POOL_DIR))
 
-import device_gen_3layer as dg  # noqa: E402
+import config  # noqa: E402
 import pool_server as ps  # noqa: E402
+import profiles as dg  # noqa: E402
 
 EXPECTED_12_MODELS = {
     "SM-S918B",
@@ -270,6 +271,8 @@ def test_generate_openapi_ts_script_contract(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert proc_fail.returncode != 0
     assert not out_ts.exists()
@@ -364,6 +367,7 @@ def test_live_pool_server_subprocess_tcp_protocol_and_teardown(tmp_path: Path) -
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
     )
     try:
         deadline = time.monotonic() + 15.0
@@ -517,7 +521,7 @@ def test_live_pool_server_subprocess_tcp_protocol_and_teardown(tmp_path: Path) -
     assert not _is_port_open(port), f"Ephemeral port {port} still bound after teardown"
 
 
-def test_qiling_runtime_ast_self_contained_zero_legacy_imports() -> None:
+def test_qiling_runtime_ast_self_contained_zero_legacy_imports(tmp_path: Path) -> None:
     """AST & runtime audit proving signer-pool never imports v2/tests/, shopee_video_qiling_pipeline, or requests."""
     forbidden_prefixes = (
         "requests",
@@ -545,17 +549,37 @@ def test_qiling_runtime_ast_self_contained_zero_legacy_imports() -> None:
                     f"Forbidden from-import '{node.module}' in {py_file}"
                 )
 
-    from qiling_runtime import load_s22_native_6500_signer_bundle
+    from qiling_core import load_s22_native_6500_signer_bundle
+    from qiling_core import s22_runtime as s22_mod
 
-    bundle = load_s22_native_6500_signer_bundle(
-        signer_src_dir=ps.SIGNER_SRC_DIR,
-        assets_dir=dg.ASSETS_DIR,
-    )
-    assert len(bundle) == 4
-    for mod_name in list(sys.modules):
-        assert not mod_name.startswith(forbidden_prefixes), (
-            f"Forbidden module '{mod_name}' entered sys.modules during Qiling bundle load"
+    signer_src_dir = ps.SIGNER_SRC_DIR
+    used_stub = False
+    if not os.getenv("SVS_SIGNER_SRC_DIR") and not (Path(signer_src_dir) / "tune_qiling_parameters_v2.py").is_file():
+        stub_dir = tmp_path / "stub_signer_src"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        (stub_dir / "tune_qiling_parameters_v2.py").write_text(
+            "class TunedShopeeSignerV2:\n    pass\n\ndef _build_profile_meta(*args, **kwargs):\n    return {}\n",
+            encoding="utf-8",
         )
+        signer_src_dir = str(stub_dir)
+        used_stub = True
+
+    try:
+        bundle = load_s22_native_6500_signer_bundle(
+            signer_src_dir=signer_src_dir,
+            assets_dir=config.ASSETS_DIR,
+        )
+        assert len(bundle) == 4
+        for mod_name in list(sys.modules):
+            assert not mod_name.startswith(forbidden_prefixes), (
+                f"Forbidden module '{mod_name}' entered sys.modules during Qiling bundle load"
+            )
+    finally:
+        if used_stub:
+            sys.modules.pop("tune_qiling_parameters_v2", None)
+            if signer_src_dir in sys.path:
+                sys.path.remove(signer_src_dir)
+            s22_mod._CACHED_SIGNER_BUNDLES.pop((signer_src_dir, str(config.ASSETS_DIR)), None)
 
 
 @pytest.mark.qiling_slow
@@ -586,6 +610,7 @@ def test_live_pool_server_real_qiling_provision_76b_and_warm_sign(tmp_path: Path
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
     )
     try:
         deadline = time.monotonic() + 15.0
@@ -682,6 +707,8 @@ def test_live_pool_server_real_qiling_provision_76b_and_warm_sign(tmp_path: Path
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
         else:
             proc.terminate()
@@ -723,6 +750,8 @@ def test_desktop_go_contracts_and_binary_build(tmp_path: Path) -> None:
         cwd=str(DESKTOP_DIR),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert build.returncode == 0, f"go build failed: {build.stderr}"
     assert out_exe.is_file() and out_exe.stat().st_size > 1_000_000

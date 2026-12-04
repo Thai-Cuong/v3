@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 02 — Kiến Trúc Tổng Thể & Hạ Tầng Oracle VPS
 
 ## 1. Sơ đồ kiến trúc tổng thể 4 khối & Đường đi dữ liệu chuẩn

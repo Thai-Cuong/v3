@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 07 — Kế Hoạch Chia Pha Triển Khai (UI Song Hành Từ Pha 1), Vai Trò Tester & Ma Trận Test Case
 
 ## 1. Quy trình làm việc bắt buộc cho MỖI Pha (Coder → Automated Gate → Chrome DevTools Tester)

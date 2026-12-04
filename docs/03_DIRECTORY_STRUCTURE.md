@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 03 — Cấu Trúc Thư Mục Chuẩn & Ma Trận Di Cư Từ V2 Sang V3
 
 ## 1. Cây thư mục chuẩn của `e:\PROJECT\SHOPEE VIDEO APP\ShopeeVideoStudio_Git\v3\`

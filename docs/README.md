@@ -1,7 +1,7 @@
 # Shopee Video Studio V3 — Bộ Tài Liệu Thiết Kế Chuẩn (Single Source of Truth)
 
 > **Trạng thái hiện hành:** **Design Lock v2.2 (Tài liệu `13`–`15`)** — Kiến trúc tái cấu trúc chuẩn hóa toàn dự án (chốt `1A – 2B – 3A`, tách biệt Admin Portal `/admin/*` khỏi Customer App `/*`, 33 bảng DB + 17 hàm SQL `SECURITY DEFINER`, 39 Test Case mới).  
-> **Lưu ý về tài liệu `01`–`12`:** Là hồ sơ thiết kế gốc của bản V3 Baseline (30 bảng / 10 hàm `SECURITY DEFINER`). Mọi sai khác về kiến trúc, DB schema, cấu trúc thư mục và phân quyền Admin đều **lấy bộ tài liệu `13`–`15` làm chuẩn cao nhất** (các file `01`–`12` sẽ được gắn banner `[LEGACY / SUPERSEDED BY DOC 13–15]` ở cuối Pha 5).  
+> **Lưu ý về tài liệu `01`–`12`:** Là hồ sơ thiết kế gốc của bản V3 Baseline (30 bảng / 10 hàm `SECURITY DEFINER`). Mọi sai khác về kiến trúc, DB schema, cấu trúc thư mục và phân quyền Admin đều **lấy bộ tài liệu `13`–`15` làm chuẩn cao nhất** (các file `01`–`12` đã được gắn banner `[LEGACY / SUPERSEDED BY DOC 13–15]`).  
 > **Vị trí dự án:** `e:\PROJECT\SHOPEE VIDEO APP\ShopeeVideoStudio_Git\v3\` *(Dự án & Git Repo ĐỘC LẬP 100%, tách biệt hoàn toàn khỏi `v2/`)*  
 > **Git Repository riêng của V3:** `https://github.com/Thai-Cuong/v3` *(SSH Deploy Key riêng: `git@github-svs-v3:Thai-Cuong/v3.git`)*  
 > **Hạ tầng đích:** Oracle Cloud Ubuntu ARM64 (`3 OCPU · 18 GB RAM · 150 GB SSD`) + Ứng dụng máy tính Windows (`ShopeeVideo.exe`).  

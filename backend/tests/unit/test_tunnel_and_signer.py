@@ -51,7 +51,22 @@ from app.services.infra.tunnel_proxy_client import (
     TunnelProxyClient,
     get_action_timeouts,
 )
-from app.workers.profile_prewarmer import HARDWARE_TEMPLATES, run_profile_prewarmer
+from app.workers.profile_prewarmer import reset_template_cache, run_profile_prewarmer
+
+_FAKE_SIGNER_TEMPLATES: list[dict[str, Any]] = [
+    {"hw_key": "samsung_s23_ultra_SM_S918B", "short": "s23u", "model": "SM-S918B", "weight_pct": 12, "live_verified_76b": True},
+    {"hw_key": "samsung_s22_ultra_SM_S908U1", "short": "s22u", "model": "SM-S908U1", "weight_pct": 10, "live_verified_76b": True},
+    {"hw_key": "samsung_s24_ultra_SM_S928B", "short": "s24u", "model": "SM-S928B", "weight_pct": 8, "live_verified_76b": True},
+    {"hw_key": "samsung_a54_SM_A546E", "short": "a54", "model": "SM-A546E", "weight_pct": 7, "live_verified_76b": False},
+    {"hw_key": "samsung_a55_SM_A556E", "short": "a55", "model": "SM-A556E", "weight_pct": 5, "live_verified_76b": False},
+    {"hw_key": "xiaomi_13_pro_2210132G", "short": "x13p", "model": "2210132G", "weight_pct": 10, "live_verified_76b": True},
+    {"hw_key": "xiaomi_14_23127PN0CG", "short": "x14", "model": "23127PN0CG", "weight_pct": 8, "live_verified_76b": True},
+    {"hw_key": "redmi_note13_pro_2312DRA50G", "short": "rn13p", "model": "2312DRA50G", "weight_pct": 12, "live_verified_76b": True},
+    {"hw_key": "oppo_find_x6_pro_PGEM10", "short": "fx6p", "model": "PGEM10", "weight_pct": 8, "live_verified_76b": True},
+    {"hw_key": "oppo_reno10_pro_CPH2525", "short": "r10p", "model": "CPH2525", "weight_pct": 8, "live_verified_76b": True},
+    {"hw_key": "vivo_x100_pro_V2309A", "short": "vx100", "model": "V2309A", "weight_pct": 6, "live_verified_76b": False},
+    {"hw_key": "google_pixel_8_pro", "short": "px8p", "model": "Pixel 8 Pro", "weight_pct": 6, "live_verified_76b": False},
+]
 
 
 def _build_p2_test_app() -> FastAPI:
@@ -149,10 +164,13 @@ async def _run_fake_signer_tcp_server(
                                 }
                             ],
                         }
+                    elif action == "list_templates":
+                        resp = {"ok": True, "templates": list(_FAKE_SIGNER_TEMPLATES)}
                     elif action == "provision_profile":
                         inp = req.get("input") or {}
                         hw_key = str(inp.get("hw_key") or "samsung_s23_ultra_SM_S918B")
-                        model = str(HARDWARE_TEMPLATES.get(hw_key, {}).get("model", "SM-S918B"))
+                        by_key = {t["hw_key"]: t for t in _FAKE_SIGNER_TEMPLATES}
+                        model = str(by_key.get(hw_key, {}).get("model", "SM-S918B"))
                         resp = {
                             "ok": True,
                             "profile_name": str(inp.get("profile_name") or ""),
@@ -213,6 +231,10 @@ async def test_tc21_signer_client_tcp_rpc_and_reconnect() -> None:
             assert health["sign_workers"] == 2
             assert health["provision_workers"] == 1
 
+            templates = await client.list_templates()
+            assert len(templates) == 12
+            assert sum(int(t["weight_pct"]) for t in templates) == 100
+
             profiles = await client.list_profiles(limit=50)
             assert len(profiles) == 1
             assert profiles[0]["b1_len"] == 76
@@ -250,9 +272,8 @@ async def test_tc21_signer_client_tcp_rpc_and_reconnect() -> None:
 
 
 async def test_tc21_profile_prewarmer_fills_ready_pool_in_pg16(db_session: AsyncSession) -> None:
+    reset_template_cache()
     secret = "test-prewarmer-secret-123456"
-    assert len(HARDWARE_TEMPLATES) == 12
-    assert sum(int(m["weight_pct"]) for m in HARDWARE_TEMPLATES.values()) == 100
 
     async with _run_fake_signer_tcp_server(secret=secret, b1_len_override=76) as (host, port, _):
         client = SignerClient(host=host, port=port, secret=secret)

@@ -1,3 +1,5 @@
+> **[LEGACY / SUPERSEDED BY DOC 13–15]** Tài liệu đặc tả gốc V3 Baseline — chỉ giữ để tham chiếu lịch sử. Mọi chuẩn kiến trúc, DB schema, phân quyền Admin và kiểm thử hiện hành lấy bộ **Design Lock v2.2 (`docs/13`–`15`)** làm chuẩn cao nhất.
+
 # 08 — Kiến Trúc Hệ Thống Multi-Agent Vận Hành & Kiểm Chứng 2 Cấp – 2 Vòng Trên Antigravity
 
 > **Mục đích tài liệu:** Đặc tả kỹ thuật khép kín cho hệ thống AI Multi-Agent triển khai dự án **Shopee Video Studio V3** trên **Antigravity (`/swarm`)** tại máy Windows cục bộ: cơ cấu đội hình, quyền hạn, **Git Repo độc lập tại `v3/`**, giao nhận bằng Git Commit + nhánh QA riêng (`qa/r1-*`, `qa/r2-*`), kho bằng chứng vật lý bất biến, cô lập Port/DB/Redis/Mutex, Tự Audit bắt buộc, **Đánh giá chéo 2 Cấp – 2 Vòng độc lập (`verifier-r1` → `verifier-r2`)**, chống báo cáo láo & chống rò rỉ bí mật.  

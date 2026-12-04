@@ -78,6 +78,7 @@ from app.workers.profile_prewarmer import (
     PREWARMER_LOCK_KEY,
     _release_prewarmer_lock,
     get_prewarmer_lock_key,
+    reset_template_cache,
     run_profile_prewarmer,
 )
 from tests.conftest import UserFactory, get_test_migration_url
@@ -556,6 +557,19 @@ async def _ephemeral_signer_rpc_server(
                 msg = json.loads(raw.decode("utf-8"))
                 if msg.get("secret") != secret:
                     out: dict[str, Any] = {"ok": False, "error": "bad_secret"}
+                elif msg.get("action") == "list_templates":
+                    out = {
+                        "ok": True,
+                        "templates": [
+                            {
+                                "hw_key": "samsung_s23_ultra_SM_S918B",
+                                "short": "s23u",
+                                "model": "SM-S918B",
+                                "weight_pct": 12,
+                                "live_verified_76b": True,
+                            }
+                        ],
+                    }
                 elif msg.get("action") == "provision_profile":
                     telemetry["total_provisions"] += 1
                     telemetry["provision_peer_ports"].add(peer_port)
@@ -1001,6 +1015,7 @@ async def test_r1_aud023_prewarmer_distributed_lock_lua_ownership_and_worker_cro
     assert await rq.get(PREWARMER_LOCK_KEY) is None
 
     # Verify concurrent cycle skips cleanly while active cycle provisions max_batch=2
+    reset_template_cache()
     rpc_secret = "r1_aud023_" + uuid.uuid4().hex[:10]
     async with _ephemeral_signer_rpc_server(secret=rpc_secret, provision_sleep=0.20) as (host, port, _):
         s_client = SignerClient(host=host, port=port, secret=rpc_secret)

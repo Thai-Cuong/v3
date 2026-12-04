@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SVS_SIGNER_PORT=9091 \
     SVS_SIGNER_WORKERS=2 \
     SVS_PROVISION_WORKERS=1 \
+    SVS_MAX_TCP_CONNS=128 \
     SVS_MAX_SIGNS_PER_WORKER=100 \
     SVS_MAX_PROVISIONS_PER_WORKER=4 \
     SVS_SIGNER_TIMEOUT_SEC=25.0 \
@@ -27,9 +28,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
+COPY config.py /app/config.py
 COPY pool_server.py /app/pool_server.py
-COPY device_gen_3layer.py /app/device_gen_3layer.py
-COPY qiling_runtime /app/qiling_runtime
+COPY workers.py /app/workers.py
+COPY profiles /app/profiles
+COPY qiling_core /app/qiling_core
 
 RUN groupadd -r svs && useradd -r -g svs -d /app -s /sbin/nologin svs \
     && mkdir -p /opt/svs/native/profiles \

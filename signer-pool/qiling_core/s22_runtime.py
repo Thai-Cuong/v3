@@ -1,10 +1,10 @@
 """
-Self-contained S22 Ultra SDK 6500 Qiling runtime package for `v2/signer-pool/`.
+Self-contained S22 Ultra SDK 6500 Qiling runtime package for `signer-pool/`.
 
-Extracts the runtime classes & constants required by `device_gen_3layer.py`
+Extracts the runtime classes & constants required by `profiles/`
 (`S22_171_LIBS`, `S22_CB51_MAP`, `load_s22_real_getprop`, `build_exp9_device_props`,
 `Exp10AAblationSigner`, `S22ExactTraceReplaySigner`, `S22Native6500QilingSigner`)
-so production provisioning has ZERO dependency on `v2/tests/`.
+so production provisioning has ZERO dependency on external legacy directories.
 """
 from __future__ import annotations
 
@@ -24,19 +24,11 @@ POOL_DIR = Path(__file__).resolve().parent.parent
 
 
 def resolve_assets_dir(assets_dir: str | Path | None = None) -> Path:
-    if assets_dir:
-        return Path(assets_dir)
-    env_dir = (os.getenv("SVS_S22_ASSETS_DIR") or "").strip()
-    if env_dir:
-        return Path(env_dir)
-    for cand in (POOL_DIR / "assets", Path("/opt/svs/native/s22_assets")):
-        if cand.is_dir():
-            return cand
-    for parent in POOL_DIR.parents:
-        v2_assets = parent / "v2" / "signer-pool" / "assets"
-        if v2_assets.is_dir():
-            return v2_assets
-    return POOL_DIR / "assets"
+    if str(POOL_DIR) not in sys.path:
+        sys.path.insert(0, str(POOL_DIR))
+    from config import resolve_assets_dir as _resolve_config_assets_dir
+
+    return _resolve_config_assets_dir(assets_dir)
 
 
 S22_171_LIBS: list[str] = [
@@ -357,10 +349,14 @@ def load_s22_native_6500_signer_bundle(
     """
     Lazily constructs `(Exp9UnifiedLiveSigner, Exp10AAblationSigner,
     S22ExactTraceReplaySigner, S22Native6500QilingSigner)` backed by
-    `v2/signer-pool/assets/` and `SVS_SIGNER_SRC_DIR` (never `v2/tests/`).
+    `config.ASSETS_DIR` (`SVS_S22_ASSETS_DIR`) and `SVS_SIGNER_SRC_DIR`.
     """
     resolved_assets = resolve_assets_dir(assets_dir)
-    resolved_src = (signer_src_dir or os.getenv("SVS_SIGNER_SRC_DIR") or "").strip()
+    if str(POOL_DIR) not in sys.path:
+        sys.path.insert(0, str(POOL_DIR))
+    from config import DEFAULT_SIGNER_SRC_DIR
+
+    resolved_src = (signer_src_dir or os.getenv("SVS_SIGNER_SRC_DIR") or DEFAULT_SIGNER_SRC_DIR).strip()
     cache_key = (resolved_src, str(resolved_assets))
     if cache_key in _CACHED_SIGNER_BUNDLES:
         return _CACHED_SIGNER_BUNDLES[cache_key]

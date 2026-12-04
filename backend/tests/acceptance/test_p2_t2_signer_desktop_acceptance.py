@@ -69,10 +69,9 @@ from app.services.infra.tunnel_proxy_client import (
     get_action_timeouts,
 )
 from app.workers.profile_prewarmer import (
-    HARDWARE_TEMPLATES,
-    LIVE_VERIFIED_76B_HW_KEYS,
     PROFILE_NAME_RE,
     pick_weighted_hw_key,
+    reset_template_cache,
     run_profile_prewarmer,
 )
 from tests.conftest import V3_ROOT, UserFactory
@@ -197,10 +196,16 @@ async def _run_mock_signer_pool(
                                 }
                             ],
                         }
+                    elif action == "list_templates":
+                        resp = {
+                            "ok": True,
+                            "templates": _load_signer_pool_template_summaries(),
+                        }
                     elif action == "provision_profile":
                         inp = req.get("input") or {}
                         hw_key = str(inp.get("hw_key") or "samsung_s23_ultra_SM_S918B")
-                        model = str(HARDWARE_TEMPLATES.get(hw_key, {}).get("model", "SM-S918B"))
+                        by_key = {t["hw_key"]: t for t in _load_signer_pool_template_summaries()}
+                        model = str(by_key.get(hw_key, {}).get("model", "SM-S918B"))
                         resp = {
                             "ok": True,
                             "profile_name": str(inp.get("profile_name") or ""),
@@ -247,15 +252,45 @@ async def _run_mock_signer_pool(
         await server.wait_closed()
 
 
-def _load_signer_pool_hw_templates() -> dict[str, dict[str, Any]]:
-    gen_path = V3_ROOT / "signer-pool" / "device_gen_3layer.py"
-    spec = importlib.util.spec_from_file_location("_r1_device_gen_3layer", gen_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    templates = getattr(mod, "HARDWARE_TEMPLATES", None)
-    assert isinstance(templates, dict)
-    return dict(templates)
+def _load_signer_pool_template_summaries() -> list[dict[str, Any]]:
+    tpl_mod = _load_signer_pool_module("profiles/templates.py")
+    fn = getattr(tpl_mod, "list_template_summaries", None)
+    assert callable(fn)
+    return list(fn())
+
+
+async def _fetch_templates_via_real_pool_rpc(secret: str) -> list[dict[str, Any]]:
+    pool_mod = _load_signer_pool_module("pool_server.py", {"SIGNER_POOL_SECRET": secret})
+
+    class _NoopPool:
+        max_workers = 1
+
+        def is_alive(self) -> bool:
+            return True
+
+    server = await asyncio.start_server(
+        lambda r, w: pool_mod.handle_client(r, w, _NoopPool(), _NoopPool()),
+        "127.0.0.1",
+        0,
+    )
+    host, port = server.sockets[0].getsockname()[:2]
+    try:
+        bad_client = SignerClient(host=str(host), port=int(port), secret="wrong-secret")
+        try:
+            with pytest.raises(SignerClientError) as bad_exc:
+                await bad_client.list_templates()
+            assert "unauthorized" in str(bad_exc.value)
+        finally:
+            await bad_client.close()
+
+        client = SignerClient(host=str(host), port=int(port), secret=secret)
+        try:
+            return await client.list_templates()
+        finally:
+            await client.close()
+    finally:
+        server.close()
+        await server.wait_closed()
 
 
 # =============================================================================
@@ -266,13 +301,14 @@ def _load_signer_pool_hw_templates() -> dict[str, dict[str, Any]]:
 async def test_r1_tc21_signer_client_rpc_reconnect_errors_and_12_hw_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pool_templates = _load_signer_pool_hw_templates()
-    assert set(HARDWARE_TEMPLATES.keys()) == set(pool_templates.keys())
-    assert len(HARDWARE_TEMPLATES) == 12
-    assert sum(int(v["weight_pct"]) for v in HARDWARE_TEMPLATES.values()) == 100
-    for hw_key, meta in HARDWARE_TEMPLATES.items():
-        assert meta["model"] == pool_templates[hw_key]["model"]
-        assert int(meta["weight_pct"]) == int(pool_templates[hw_key]["weight_pct"])
+    rpc_secret = "r1-rpc-tpl-secret-" + uuid.uuid4().hex[:10]
+    rpc_templates = await _fetch_templates_via_real_pool_rpc(rpc_secret)
+    assert len(rpc_templates) == 12
+    assert sum(int(t["weight_pct"]) for t in rpc_templates) == 100
+    assert sum(1 for t in rpc_templates if t["live_verified_76b"]) == 8
+    for item in rpc_templates:
+        assert set(item.keys()) == {"hw_key", "short", "model", "weight_pct", "live_verified_76b"}
+        assert item["short"] and item["model"]
 
     secret = "r1-signer-secret-" + uuid.uuid4().hex[:12]
     async with _run_mock_signer_pool(secret=secret, drop_first_sign=True) as (host, port, requests_log):
@@ -360,6 +396,7 @@ async def test_r1_tc21_signer_client_rpc_reconnect_errors_and_12_hw_parity(
 async def test_r1_tc21_profile_prewarmer_pg16_ready_pool_and_76b_enforcement(
     db_session: AsyncSession,
 ) -> None:
+    reset_template_cache()
     secret = "r1-prewarm-secret-" + uuid.uuid4().hex[:12]
     async with _run_mock_signer_pool(secret=secret, b1_len=76) as (host, port, _):
         client = SignerClient(host=host, port=port, secret=secret)
@@ -1172,7 +1209,7 @@ def test_r1_r2fix_validate_seed_id_and_non_qualcomm_template_metadata(
         "pool_server.py",
         {"SVS_PROFILES_DIR": str(tmp_path / "profiles_seed_check")},
     )
-    dg_mod = _load_signer_pool_module("device_gen_3layer.py")
+    tpl_mod = _load_signer_pool_module("profiles/templates.py")
 
     validate_seed = pool_mod._validate_seed_id
 
@@ -1233,14 +1270,15 @@ def test_r1_r2fix_validate_seed_id_and_non_qualcomm_template_metadata(
         assert got_val is None and got_err == "invalid_seed_id", f"Expected reject for {bad_seed!r}"
 
     # 5. Non-Qualcomm templates cleaned of Qualcomm Adreno fingerprints + LIVE_VERIFIED_76B_HW_KEYS parity
-    dg_templates: dict[str, dict[str, Any]] = dg_mod.HARDWARE_TEMPLATES
-    dg_live_keys: tuple[str, ...] = tuple(dg_mod.LIVE_VERIFIED_76B_HW_KEYS)
-    allocate_hw = dg_mod.allocate_hw_for_seed
+    dg_templates: dict[str, dict[str, Any]] = tpl_mod.HARDWARE_TEMPLATES
+    dg_live_keys: tuple[str, ...] = tuple(tpl_mod.LIVE_VERIFIED_76B_HW_KEYS)
+    allocate_hw = tpl_mod.allocate_hw_for_seed
+    template_summaries = list(tpl_mod.list_template_summaries())
 
     assert len(dg_templates) == 12
     assert sum(int(m["weight_pct"]) for m in dg_templates.values()) == 100
-    assert dg_live_keys == LIVE_VERIFIED_76B_HW_KEYS
     assert len(dg_live_keys) == 8
+    assert tuple(t["hw_key"] for t in template_summaries if t["live_verified_76b"]) == dg_live_keys
 
     non_qualcomm_keys = (
         "samsung_a54_SM_A546E",
@@ -1265,7 +1303,7 @@ def test_r1_r2fix_validate_seed_id_and_non_qualcomm_template_metadata(
 
     rng = random.Random(20261202)
     for _ in range(200):
-        assert pick_weighted_hw_key(rng) in LIVE_VERIFIED_76B_HW_KEYS
+        assert pick_weighted_hw_key(template_summaries, rng) in dg_live_keys
 
 
 @pytest.mark.qiling_slow
@@ -1366,7 +1404,10 @@ async def test_r1_r2fix_real_pool_server_64bit_uid_fallback_and_prewarmer_76b(
                     await writer.wait_closed()
 
             # 2. Exact cold/empty-pool fallback call shape with real 64-bit Shopee UID > 2_147_483_647 + hw_key="auto"
-            verified_models = {HARDWARE_TEMPLATES[k]["model"] for k in LIVE_VERIFIED_76B_HW_KEYS}
+            reset_template_cache()
+            live_templates = await real_client.list_templates()
+            live_hw_keys = {t["hw_key"] for t in live_templates if t.get("live_verified_76b")}
+            verified_models = {t["model"] for t in live_templates if t.get("live_verified_76b")}
             prov = await real_client.provision_profile(
                 profile_name="r1_uid_6638062355",
                 seed_id="6638062355",
@@ -1400,7 +1441,7 @@ async def test_r1_r2fix_real_pool_server_64bit_uid_fallback_and_prewarmer_76b(
             pw_row = (await db_session.execute(select(PrewarmedProfile))).scalar_one()
             assert pw_row.status == "READY"
             assert pw_row.b1_len == 76
-            assert pw_row.hw_key in LIVE_VERIFIED_76B_HW_KEYS
+            assert pw_row.hw_key in live_hw_keys
 
             # 4. Sign request against the newly provisioned 64-bit UID fallback profile
             signed = await real_client.sign_request(
@@ -1438,7 +1479,7 @@ def test_r1_r2fix_desktop_go_v3_cors_whitelist_and_effective_web_url(
     tmp_path: Path,
 ) -> None:
     desktop_dir = V3_ROOT / "desktop"
-    server_go = (desktop_dir / "internal" / "localhttp" / "server.go").read_text(encoding="utf-8")
+    cors_go = (desktop_dir / "internal" / "localhttp" / "cors.go").read_text(encoding="utf-8")
     store_go = (desktop_dir / "internal" / "config" / "store.go").read_text(encoding="utf-8")
 
     # 1. Verify all 8 V3 dev/QA ports on both 127.0.0.1 and localhost in `isAllowedLocalCORSOrigin`
@@ -1446,7 +1487,7 @@ def test_r1_r2fix_desktop_go_v3_cors_whitelist_and_effective_web_url(
     for v3_port in required_v3_ports:
         for host in ("127.0.0.1", "localhost"):
             origin_literal = f'"http://{host}:{v3_port}"'
-            assert origin_literal in server_go, f"Missing V3 dev CORS origin {origin_literal} in server.go"
+            assert origin_literal in cors_go, f"Missing V3 dev CORS origin {origin_literal} in cors.go"
 
     # 2. Verify V3 API-to-Vite web URL mappings in `EffectiveWebURL`
     for expected_snippet in (
