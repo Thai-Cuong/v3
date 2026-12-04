@@ -168,7 +168,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
 
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPaths = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPaths.length).toBe(103)
+    expect(topLevelPaths.length).toBe(107)
     expect(schemaText).toContain('"/api/v3/matching/products/{product_id}/refresh-media": {')
     expect(schemaText).toContain('RefreshProductMediaResponse: {')
     expect(schemaText).toContain('refreshed_from_video_id: string;')
@@ -293,8 +293,8 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
       'https://p16-oec-sg.ibyteimg.com/deleted-by-seller-404.jpeg'
     )
 
-    // Both `Tự bắt khung` / `Full ảnh` and `Làm mới ảnh` appear side-by-side
-    expect(screen.getByRole('button', { name: /Full ảnh/i })).toBeInTheDocument()
+    // Both `Tự chọn vùng` / `Cả ảnh` and `Làm mới ảnh` appear side-by-side
+    expect(screen.getByRole('button', { name: /Cả ảnh/i })).toBeInTheDocument()
     const refreshBtn = screen.getByTestId('refresh-product-media-btn')
     expect(refreshBtn).toHaveTextContent(/Làm mới ảnh/i)
 
@@ -359,7 +359,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
     expect(searchCall?.body).toMatchObject({
       product_id: PROD_ID_64,
       image_index: 1,
-      mode: 'image',
+      mode: 'hybrid',
     })
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['matching'] })
   })
@@ -442,7 +442,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
     const videoCell = await screen.findByText(/Review túi canvas đi học siêu bền/i)
     fireEvent.click(videoCell)
 
-    const refreshBtn = await screen.findByRole('button', { name: /Làm mới link & ảnh bìa/i })
+    const refreshBtn = await screen.findByRole('button', { name: /Làm mới link & ảnh/i })
     fireEvent.click(refreshBtn)
 
     await waitFor(() => {
@@ -509,13 +509,13 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
 
     renderWithR1Harness(<SettingsPage />, qc)
 
-    const cleanBtn = await screen.findByRole('button', { name: /Dọn tệp tạm & Mix cũ PC/i })
+    const cleanBtn = await screen.findByRole('button', { name: /^Dọn bộ nhớ$/i })
     fireEvent.click(cleanBtn)
 
     const dialog = await screen.findByRole('dialog')
-    expect(dialog).toHaveTextContent(/Dọn tệp tạm & Mix cũ trên máy tính \(PC\)\?/i)
+    expect(dialog).toHaveTextContent(/Dọn bộ nhớ máy tính\?/i)
     expect(dialog).toHaveTextContent(
-      /Giữ an toàn toàn bộ video đang có lịch hẹn đăng bài; tự đồng bộ lại trạng thái thư viện sau khi dọn\./i
+      /Các video đang có lịch đăng sẽ được giữ nguyên\./i
     )
 
     fireEvent.click(within(dialog).getByRole('button', { name: /Dọn ngay/i }))
@@ -523,7 +523,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
     await waitFor(() => {
       expect(cleanupEndpoint).toContain('/api/v3/system/cleanup-storage?retention_days=14')
     })
-    expect(await screen.findByText(/Đã dọn 2 tệp tạm, 3 bản Mix cũ/i)).toBeInTheDocument()
+    expect(await screen.findByText(/Đã dọn 2 file tạm, 3 bản Mix cũ/i)).toBeInTheDocument()
 
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['system', 'diagnostics'] })
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['library'] })

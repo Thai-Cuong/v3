@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import copy
+import gc
 import hashlib
 import json
 import logging
@@ -589,8 +591,11 @@ def decode_risk_token_info(risk_token: str) -> dict[str, Any]:
     def _b64d(s: str) -> bytes:
         return base64.b64decode(s + ("=" * ((-len(s)) % 4)))
 
-    b0 = _b64d(parts[0])
-    b1 = _b64d(parts[1])
+    try:
+        b0 = _b64d(parts[0])
+        b1 = _b64d(parts[1])
+    except (binascii.Error, ValueError):
+        return {"valid": False, "risk_token_len": len(tok), "b1_len": -1}
     return {
         "valid": True,
         "risk_token_len": len(tok),
@@ -1089,8 +1094,12 @@ def provision_device_profile(
     )
 
     state: dict[str, Any] = {"phase": "init", "hook_error": None}
+    signer_ref: list[Any] = [signer]
 
     def hook_aes_3layer(ql):
+        active_signer = signer_ref[0]
+        if active_signer is None:
+            return
         ptr = ql.arch.regs.x0
         size = int(ql.arch.regs.x1)
         if size > 15 and ptr > 0x1000:
@@ -1119,12 +1128,12 @@ def provision_device_profile(
                                 tmpl["tags"], seed_id, hw_key, spc_f=spc_f_val, now_ms=now_ms, round_idx=2, is_65530=False
                             )
                         raw = pack_inner_tlv_buffer(tmpl["tag_order"], tmap, xor_key)
-                    new_ptr = signer.curr_heap
-                    signer.curr_heap += (len(raw) + 63) & ~15
+                    new_ptr = active_signer.curr_heap
+                    active_signer.curr_heap += (len(raw) + 63) & ~15
                     ql.mem.write(new_ptr, raw)
                     ql.arch.regs.x0 = new_ptr
                     ql.arch.regs.x1 = len(raw)
-                    signer.last_zlib_buf = raw
+                    active_signer.last_zlib_buf = raw
             except Exception as exc:
                 state["hook_error"] = f"{state['phase']}: {exc}"
                 _LOG.error("hook_aes_3layer failed in phase=%s: %s", state["phase"], exc)
@@ -1133,109 +1142,139 @@ def provision_device_profile(
         if state.get("hook_error"):
             raise RuntimeError(f"hook_aes_3layer_failed: {state['hook_error']}")
 
-    signer.ql.hook_address(hook_aes_3layer, signer.base_addr + 0x73C3C)
+    hook_handle = signer.ql.hook_address(hook_aes_3layer, signer.base_addr + 0x73C3C)
 
-    signer.set_app_id(1001)
-    for op, val in ordered_init_cmds:
-        signer.execute_command(op, param_str=val)
+    try:
+        signer.set_app_id(1001)
+        for op, val in ordered_init_cmds:
+            signer.execute_command(op, param_str=val)
 
-    with tls_client.Session(client_identifier="okhttp4_android_13", random_tls_extension_order=True) as sess:
-        state["phase"] = "65533"
-        obj_65533 = signer.execute_command(65533, "")
-        _check_hook_error()
-        b64_65533 = base64.b64encode(obj_65533.wvvvuwww).decode("ascii")
-        url_cfg = "https://df.infra.sz.shopee.vn/v3/config"
-        sig_cfg = signer.sign_request(url_cfg, b64_65533.encode("utf-8"))
-        hdr_cfg = {
-            "sdkVersion": "6500",
-            "os": "android",
-            "osver": hw["os_release"],
-            "model": hw["model"],
-            "brand": hw["brand"],
-            "Content-Type": "text/plain",
-            "shopee-traceid": str(uuid.uuid4()),
-            "appId": "1001",
-        }
-        for k, v in sig_cfg.items():
-            if k not in ("af-ac-enc-dat", "af-ac-enc-sz-token", "sfid", "x-sap-sec"):
-                hdr_cfg[k] = v
-        r_cfg = sess.post(url_cfg, data=b64_65533, headers=hdr_cfg, timeout_seconds=30)
-        if r_cfg.status_code != 200:
-            return {"ok": False, "error": f"/v3/config failed: HTTP {r_cfg.status_code}"}
-        try:
-            cfg_json = r_cfg.json()
-        except Exception as exc:
-            return {"ok": False, "error": f"/v3/config invalid_json: {exc}"}
-        cfg_data = (cfg_json or {}).get("data", "")
+        with tls_client.Session(client_identifier="okhttp4_android_13", random_tls_extension_order=True) as sess:
+            state["phase"] = "65533"
+            obj_65533 = signer.execute_command(65533, "")
+            _check_hook_error()
+            b64_65533 = base64.b64encode(obj_65533.wvvvuwww).decode("ascii")
+            url_cfg = "https://df.infra.sz.shopee.vn/v3/config"
+            sig_cfg = signer.sign_request(url_cfg, b64_65533.encode("utf-8"))
+            hdr_cfg = {
+                "sdkVersion": "6500",
+                "os": "android",
+                "osver": hw["os_release"],
+                "model": hw["model"],
+                "brand": hw["brand"],
+                "Content-Type": "text/plain",
+                "shopee-traceid": str(uuid.uuid4()),
+                "appId": "1001",
+            }
+            for k, v in sig_cfg.items():
+                if k not in ("af-ac-enc-dat", "af-ac-enc-sz-token", "sfid", "x-sap-sec"):
+                    hdr_cfg[k] = v
+            r_cfg = sess.post(url_cfg, data=b64_65533, headers=hdr_cfg, timeout_seconds=30)
+            if r_cfg.status_code != 200:
+                return {"ok": False, "error": f"/v3/config failed: HTTP {r_cfg.status_code}"}
+            try:
+                cfg_json = r_cfg.json()
+            except Exception as exc:
+                return {"ok": False, "error": f"/v3/config invalid_json: {exc}"}
+            cfg_data = (cfg_json or {}).get("data", "")
 
-        signer.execute_command(4341, s22_cmd_map["4341"])
-        signer.execute_command(4219, "188")
-        state["phase"] = "65530"
-        signer.execute_command(65530, '{"token":""}')
-        _check_hook_error()
-        signer.execute_command(65481, "")
-        signer.execute_command(65477, "")
+            signer.execute_command(4341, s22_cmd_map["4341"])
+            signer.execute_command(4219, "188")
+            state["phase"] = "65530"
+            signer.execute_command(65530, '{"token":""}')
+            _check_hook_error()
+            signer.execute_command(65481, "")
+            signer.execute_command(65477, "")
 
-        obj_65532 = signer.execute_command(65532, cfg_data)
-        if obj_65532.wvvvuwwu:
-            signer.shared_prefs_store["kcldcfg"] = obj_65532.wvvvuwwu
-            signer.shared_prefs_store["32f5e6effd5c827c046906d02b1f57f3"] = obj_65532.wvvvuwwu
+            obj_65532 = signer.execute_command(65532, cfg_data)
+            if obj_65532.wvvvuwwu:
+                signer.shared_prefs_store["kcldcfg"] = obj_65532.wvvvuwwu
+                signer.shared_prefs_store["32f5e6effd5c827c046906d02b1f57f3"] = obj_65532.wvvvuwwu
 
-        signer.last_zlib_buf = b""
-        state["phase"] = "65535_r1"
-        obj_65535_r1 = signer.execute_command(65535, '{"token":""}')
-        _check_hook_error()
-        r1_zlib = signer.last_zlib_buf
-        r1_enc_dat_raw = bytes(obj_65535_r1.wvvvuwww or b"")
-        r1_b64 = base64.b64encode(r1_enc_dat_raw).decode("ascii")
-        r1_tlv = parse_inner_tlv_clean(r1_zlib)
+            signer.last_zlib_buf = b""
+            state["phase"] = "65535_r1"
+            obj_65535_r1 = signer.execute_command(65535, '{"token":""}')
+            _check_hook_error()
+            r1_zlib = signer.last_zlib_buf
+            r1_enc_dat_raw = bytes(obj_65535_r1.wvvvuwww or b"")
+            r1_b64 = base64.b64encode(r1_enc_dat_raw).decode("ascii")
+            r1_tlv = parse_inner_tlv_clean(r1_zlib)
 
-        url_rep = "https://df.infra.sz.shopee.vn/v3/shpsec/report"
-        sig_rep = signer.sign_request(url_rep, r1_b64.encode("utf-8"))
-        hdr_rep = {
-            "sdkVersion": "6500",
-            "os": "android",
-            "osver": hw["sdk_int"],
-            "model": hw["model"],
-            "brand": hw["brand"],
-            "Content-Type": "text/plain",
-            "shopee-traceid": str(uuid.uuid4()),
-            "appId": "1001",
-            "postType": "1",
-            "szdet": str(int(time.time() * 1000)),
-        }
-        for k, v in sig_rep.items():
-            if k not in ("af-ac-enc-dat", "af-ac-enc-sz-token", "sfid", "x-sap-sec"):
-                hdr_rep[k] = v
+            url_rep = "https://df.infra.sz.shopee.vn/v3/shpsec/report"
+            sig_rep = signer.sign_request(url_rep, r1_b64.encode("utf-8"))
+            hdr_rep = {
+                "sdkVersion": "6500",
+                "os": "android",
+                "osver": hw["sdk_int"],
+                "model": hw["model"],
+                "brand": hw["brand"],
+                "Content-Type": "text/plain",
+                "shopee-traceid": str(uuid.uuid4()),
+                "appId": "1001",
+                "postType": "1",
+                "szdet": str(int(time.time() * 1000)),
+            }
+            for k, v in sig_rep.items():
+                if k not in ("af-ac-enc-dat", "af-ac-enc-sz-token", "sfid", "x-sap-sec"):
+                    hdr_rep[k] = v
 
-        r_rep = sess.post(url_rep, data=r1_b64, headers=hdr_rep, timeout_seconds=30)
-        if r_rep.status_code != 200:
+            r_rep = sess.post(url_rep, data=r1_b64, headers=hdr_rep, timeout_seconds=30)
+            if r_rep.status_code != 200:
+                return {"ok": False, "error": f"/v3/shpsec/report failed: HTTP {r_rep.status_code}"}
+            try:
+                resp_json = r_rep.json()
+            except Exception as exc:
+                return {"ok": False, "error": f"/v3/shpsec/report invalid_json: {exc}"}
+
+        risk_token = ((resp_json or {}).get("data") or {}).get("riskToken", "")
+        rt_info = decode_risk_token_info(risk_token)
+        if not risk_token or not rt_info.get("valid"):
             return {"ok": False, "error": f"/v3/shpsec/report failed: HTTP {r_rep.status_code}"}
+        if rt_info.get("b1_len") != 76:
+            return {"ok": False, "error": f"profile_not_3layer_76b: b1_len={rt_info.get('b1_len')}"}
+
+        signer.device_token = risk_token
+        signer.execute_command(4095, risk_token)
+        signer.execute_command(58, f"{risk_token}&{int(time.time() * 1000)}")
+        signer.last_zlib_buf = b""
+        state["phase"] = "65535_r2"
+        obj_65535_r2 = signer.execute_command(65535, '{"token":""}')
+        _check_hook_error()
+        r2_enc_dat_raw = bytes(obj_65535_r2.wvvvuwww or b"")
+    finally:
         try:
-            resp_json = r_rep.json()
-        except Exception as exc:
-            return {"ok": False, "error": f"/v3/shpsec/report invalid_json: {exc}"}
+            if hook_handle is not None and signer_ref[0] is not None:
+                signer_ref[0].ql.hook_del(hook_handle)
+        except Exception:
+            pass
+        signer_ref[0] = None
+        S22Native6500QilingSigner._instance = None
+        Exp9UnifiedLiveSigner._instance = None
+        gc.collect()
 
-    risk_token = ((resp_json or {}).get("data") or {}).get("riskToken", "")
-    rt_info = decode_risk_token_info(risk_token)
-    if not risk_token or not rt_info.get("valid"):
-        return {"ok": False, "error": f"/v3/shpsec/report failed: HTTP {r_rep.status_code} {resp_json}"}
-    if rt_info.get("b1_len") != 76:
-        return {"ok": False, "error": f"profile_not_3layer_76b: b1_len={rt_info.get('b1_len')}"}
-
-    signer.device_token = risk_token
-    signer.execute_command(4095, risk_token)
-    signer.execute_command(58, f"{risk_token}&{int(time.time() * 1000)}")
-    signer.last_zlib_buf = b""
-    state["phase"] = "65535_r2"
-    obj_65535_r2 = signer.execute_command(65535, '{"token":""}')
-    _check_hook_error()
-    r2_enc_dat_raw = bytes(obj_65535_r2.wvvvuwww or b"")
-
-    # Sync deterministic properties from generated Layer 2 tags
-    props["android_id"] = r1_tlv["tags"].get(5, props.get("android_id", ""))
-    props["ro.serialno"] = r1_tlv["tags"].get(3, "")
-    props["wifi_mac"] = r1_tlv["tags"].get(2, "")
+    # Sync deterministic properties from generated Layer 1/2 tags so signing matches tags_310.json
+    r1_tags = r1_tlv["tags"]
+    serial_val = r1_tags.get(3, "")
+    mac_val = r1_tags.get(2, "")
+    props["android_id"] = r1_tags.get(5, props.get("android_id", ""))
+    props["ro.serialno"] = serial_val
+    props["ro.boot.serialno"] = serial_val
+    props["wifi_mac"] = mac_val
+    props["mac_addr"] = mac_val
+    props["local_ip"] = r1_tags.get(64, props.get("local_ip", ""))
+    props["gaid"] = _det_uuid(f"gaid_{seed_id}_{hw_key}")
+    props["apk_rand1"] = r1_tags.get(218, props.get("apk_rand1", ""))
+    props["apk_rand2"] = r1_tags.get(219, props.get("apk_rand2", ""))
+    props["ro.product.manufacturer"] = hw["brand"]
+    props["soc"] = hw["soc_model"]
+    props["gl_vendor"] = hw["gpu_vendor"]
+    props["gl_renderer"] = hw["gpu_renderer"]
+    props["gl_version"] = hw["gl_version"]
+    props["gpu"] = f"{hw['gpu_renderer']}|{hw['gpu_vendor']}|{hw['gl_version']}"
+    props["screen"] = hw["screen_res"]
+    ram_parts = [p.strip().rstrip("B") for p in str(hw.get("ram_str", "")).split(",")]
+    if len(ram_parts) >= 3 and ram_parts[1].isdigit() and ram_parts[2].isdigit():
+        props["ram"] = f"{ram_parts[1]}|{ram_parts[2]}"
     props["spc_f"] = spc_f_val
     props["b1_len"] = rt_info["b1_len"]
     props["risk_token_len"] = rt_info["risk_token_len"]

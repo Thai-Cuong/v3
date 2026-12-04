@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
+import math
 import re
 import secrets
 import time
@@ -30,6 +32,7 @@ from app.models.auth import User
 from app.models.matching import ProductMatch, ShopeeProduct
 from app.models.shopee import ShopeeAccount
 from app.models.tiktok import TiktokProduct
+from app.services.egress_client import EgressInternalError
 from app.services.shopee_gateway import ShopeeGateway, get_shopee_gateway
 from app.services.shopee_headers import DEFAULT_DEVICE_SDK, DeviceInfo, HeaderGroup
 
@@ -251,6 +254,56 @@ def _text_similarity(query: str, title: str) -> float:
         return 0.0
     overlap = len(q_tokens & t_tokens)
     return round(min(1.0, overlap / max(1, len(q_tokens))), 4)
+
+
+def extract_image_recall_score(raw_item: dict[str, Any] | None) -> float | None:
+    """Extract Shopee's real AI visual similarity score from `raw_item["search_info"].recall_score_list`.
+
+    Prefers `recall_level == 0` (typically `recall_score_list[0].score`), falling back to the first
+    positive score in `recall_score_list`. Clamped to `[0.0, 1.0]` rounded to 4 decimals (`Numeric(5, 4)`),
+    or `None` when absent/unparseable.
+    """
+    if not isinstance(raw_item, dict):
+        return None
+    raw_info = raw_item.get("search_info")
+    info_obj: dict[str, Any] | None = None
+    if isinstance(raw_info, dict):
+        info_obj = raw_info
+    elif isinstance(raw_info, str) and raw_info.strip():
+        try:
+            parsed = json.loads(raw_info)
+            if isinstance(parsed, dict):
+                info_obj = parsed
+        except (TypeError, ValueError, json.JSONDecodeError):
+            info_obj = None
+    if not info_obj:
+        return None
+
+    recall_list = info_obj.get("recall_score_list")
+    if not isinstance(recall_list, list) or not recall_list:
+        return None
+
+    def _valid_score(entry: Any) -> float | None:
+        if not isinstance(entry, dict):
+            return None
+        val = _safe_float(entry.get("score"), -1.0)
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        if 1.0 < val <= 100.0:
+            val = val / 100.0
+        return round(min(1.0, max(0.0, val)), 4)
+
+    for entry in recall_list:
+        if isinstance(entry, dict) and _safe_int(entry.get("recall_level"), -1) == 0:
+            score = _valid_score(entry)
+            if score is not None:
+                return score
+
+    for entry in recall_list:
+        score = _valid_score(entry)
+        if score is not None:
+            return score
+    return None
 
 
 def crop_image_bytes(
@@ -480,22 +533,30 @@ class MatcherEngine:
             ) from exc
 
         _, proxy_url, egress_mode, _ = _account_request_context(account)
-        resp = await self._gateway._egress.request(
-            user_id=user.id,
-            egress_mode=egress_mode,
-            method="GET",
-            url=clean_url,
-            headers=[
-                ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0"),
-                ("Accept", "image/*,*/*;q=0.8"),
-            ],
-            body_bytes=None,
-            tls_profile="standard",
-            proxy_url=proxy_url or None,
-            target_machine_id=target_machine_id,
-            follow_redirects=False,
-            timeout_sec=20.0,
-        )
+        try:
+            resp = await self._gateway._egress.request(
+                user_id=user.id,
+                egress_mode=egress_mode,
+                method="GET",
+                url=clean_url,
+                headers=[
+                    ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0"),
+                    ("Accept", "image/*,*/*;q=0.8"),
+                ],
+                body_bytes=None,
+                tls_profile="standard",
+                proxy_url=proxy_url or None,
+                target_machine_id=target_machine_id,
+                follow_redirects=False,
+                timeout_sec=20.0,
+            )
+        except EgressInternalError as exc:
+            raise AppError(
+                status_code=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+                details={"image_url": clean_url},
+            ) from exc
         if resp.status_code < 200 or resp.status_code >= 300 or not resp.body_bytes:
             raise AppError(
                 status_code=502,
@@ -659,7 +720,8 @@ class MatcherEngine:
             shop_id = _str_id(item_obj.get("shopid") or item_obj.get("shop_id"))
             if not item_id or not shop_id:
                 continue
-            img_score = round(max(0.45, 0.96 - idx * 0.03), 4)
+            recall_score = extract_image_recall_score(raw)
+            img_score = recall_score if recall_score is not None else round(max(0.45, 0.96 - idx * 0.03), 4)
             img_ref = normalize_shopee_image_url(item_obj.get("image") or item_obj.get("image_url") or "")
             img_album = extract_shopee_images(item_obj, primary_url=img_ref)
             if not img_ref and img_album:
@@ -752,7 +814,8 @@ class MatcherEngine:
             if not item_id or not shop_id:
                 continue
             title = str(info.get("name") or info.get("title") or "").strip()
-            t_score = max(_text_similarity(keyword, title), round(max(0.4, 0.90 - idx * 0.03), 4))
+            # Use genuine token overlap with a modest rank prior so top results never fake 90%+ confidence.
+            t_score = round(min(0.95, max(_text_similarity(keyword, title), max(0.35, 0.72 - idx * 0.03))), 4)
             img_ref = normalize_shopee_image_url(info.get("image") or info.get("image_url") or "")
             img_album = extract_shopee_images(info, primary_url=img_ref)
             if not img_ref and img_album:
@@ -928,7 +991,7 @@ class MatcherEngine:
 
         raw_cookie = ""
         proxy_url = ""
-        egress_mode: Literal["pc_tunnel", "proxy"] = "proxy"
+        egress_mode: Literal["pc_tunnel", "proxy"] = "pc_tunnel"
         if account is not None:
             raw_cookie, proxy_url, egress_mode, _ = _account_request_context(account)
 
@@ -954,19 +1017,26 @@ class MatcherEngine:
             ("Cookie", cookie_val),
         ]
 
-        resp = await self._gateway._egress.request(
-            user_id=user.id,
-            egress_mode=egress_mode,
-            method="GET",
-            url=url,
-            headers=headers,
-            body_bytes=None,
-            tls_profile="okhttp4_h1",
-            proxy_url=proxy_url or None,
-            target_machine_id=target_machine_id,
-            follow_redirects=False,
-            timeout_sec=15.0,
-        )
+        try:
+            resp = await self._gateway._egress.request(
+                user_id=user.id,
+                egress_mode=egress_mode,
+                method="GET",
+                url=url,
+                headers=headers,
+                body_bytes=None,
+                tls_profile="okhttp4_h1",
+                proxy_url=proxy_url or None,
+                target_machine_id=target_machine_id,
+                follow_redirects=False,
+                timeout_sec=15.0,
+            )
+        except EgressInternalError as exc:
+            raise AppError(
+                status_code=exc.status_code,
+                code=exc.code,
+                message=exc.message,
+            ) from exc
         if resp.status_code != 200:
             return []
         try:
@@ -1138,7 +1208,8 @@ class MatcherEngine:
         merged: dict[str, MatchCandidate] = {}
 
         if mode in ("hybrid", "image") and image_bytes:
-            cropped_jpeg, cropped_size = crop_image_bytes(image_bytes, crop_box)
+            cropped_jpeg, img_dims = await asyncio.to_thread(crop_image_bytes, image_bytes, crop_box)
+            cropped_size = img_dims
             cdn_file_id = await self.upload_search_image(
                 session,
                 user,
@@ -1155,14 +1226,12 @@ class MatcherEngine:
                 target_machine_id=target_machine_id,
             )
             requests_made += 1
-            if boxes:
-                b0 = boxes[0]
-                bbox_str = (
-                    f"{_safe_int(b0.get('left'), 0)},{_safe_int(b0.get('top'), 0)},"
-                    f"{_safe_int(b0.get('width'), cropped_size[0])},{_safe_int(b0.get('height'), cropped_size[1])}"
-                )
+            norm_boxes = normalize_detected_boxes(boxes, img_dims[0], img_dims[1]) if boxes else []
+            if norm_boxes:
+                b0 = norm_boxes[0]
+                bbox_str = f"{b0['x']},{b0['y']},{b0['w']},{b0['h']}"
             else:
-                bbox_str = f"0,0,{cropped_size[0]},{cropped_size[1]}"
+                bbox_str = f"0,0,{img_dims[0]},{img_dims[1]}"
 
             img_cands = await self.search_by_image(
                 session,
@@ -1205,7 +1274,11 @@ class MatcherEngine:
                 else:
                     merged[c.external_id] = c
 
-        ranked = sorted(merged.values(), key=lambda x: (x.confidence, x.comm_rate, x.sold_count), reverse=True)[:limit]
+        ranked = sorted(
+            merged.values(),
+            key=lambda x: (x.source == "hybrid", x.confidence, x.comm_rate, x.sold_count),
+            reverse=True,
+        )[:limit]
 
         # 3. Upsert ShopeeProduct & ProductMatch (REVIEW) in PG if tiktok_product is linked
         await self._upsert_candidates_and_matches(

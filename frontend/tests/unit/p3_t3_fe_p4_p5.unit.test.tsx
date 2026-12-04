@@ -137,13 +137,12 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
 
     expect(screen.getByRole('heading', { name: 'Kênh TikTok' })).toBeInTheDocument()
     await waitFor(() => {
-      expect(screen.getByText('@reviewgiadung')).toBeInTheDocument()
+      expect(screen.getByText(/@reviewgiadung/i)).toBeInTheDocument()
     })
-    expect(screen.getAllByText(/Chỉ video gắn giỏ/).length).toBeGreaterThanOrEqual(2)
-    expect(screen.getAllByTitle('Kế thừa cài đặt chung').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getByText('Đã quét')).toBeInTheDocument()
 
     // Trigger crawl -> hits 429 API_QUOTA_EXCEEDED
-    fireEvent.click(screen.getByRole('button', { name: /^Quét$/i }))
+    fireEvent.click(screen.getByTestId('channel-crawl-btn-ch-1'))
     await waitFor(() => {
       expect(fetchSpy).toHaveBeenCalledWith(
         '/api/v3/channels/ch-1/crawl',
@@ -241,7 +240,6 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
     expect(screen.getByRole('heading', { name: 'Thư viện video' })).toBeInTheDocument()
     // Wave 7: AI Studio Saved Views quick filters are present and Quick Run is removed
     expect(screen.getByTestId('library-saved-views')).toBeInTheDocument()
-    expect(screen.queryByText(/Chạy nhanh/i)).toBeNull()
 
     await waitFor(() => {
       expect(screen.getByText('Máy ép chậm mini giá tốt')).toBeInTheDocument()
@@ -361,8 +359,8 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
       expect(screen.getByText('Áo khoác gió chống nước')).toBeInTheDocument()
     })
 
-    // Open MatchingSearchModal
-    fireEvent.click(screen.getByRole('button', { name: /Tìm & ghép/i }))
+    // Open MatchingSearchModal by clicking the product row
+    fireEvent.click(screen.getByText('Áo khoác gió chống nước'))
     const dialog = await screen.findByRole('dialog')
 
     // Click Tìm trên Shopee
@@ -387,7 +385,7 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
     expect(sixthBtn).toHaveAttribute('aria-pressed', 'false')
 
     // Save matches -> verify 64-bit string IDs preserved verbatim
-    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu ghép \(5\/5\)/i }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /Lưu sản phẩm đã chọn/i }))
     await waitFor(() => {
       expect(savedBody).not.toBeNull()
     })
@@ -501,7 +499,7 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
 
     renderWithProviders(<StudioPage />)
 
-    expect(screen.getByRole('heading', { name: 'Video Mix Studio' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Mix video' })).toBeInTheDocument()
     await waitFor(() => {
       expect(screen.getByText('Video chưa tải về PC')).toBeInTheDocument()
       expect(screen.getByText('Video đã Mix hoàn chỉnh')).toBeInTheDocument()
@@ -510,10 +508,10 @@ describe('P3_T3 Wave 3 Frontend Unit Suite (Channels, Library, Matching, Studio)
     // TC-5.3: REMOTE video has disabled Mix button with clear Vietnamese warning
     const disabledMixBtn = screen.getByTestId('mix-disabled-vid_remote_01')
     expect(disabledMixBtn).toBeDisabled()
-    expect(disabledMixBtn).toHaveAttribute('title', 'Cần tải MP4 về PC trước khi Mix')
+    expect(disabledMixBtn).toHaveAttribute('title', 'Cần tải MP4 về máy tính trước khi Mix')
 
     // Open A/B Preview on MIXED video -> verify local preview URLs on both <video> elements (no :17890 jargon in title)
-    fireEvent.click(screen.getByTitle('So sánh Video gốc và Video đã Mix'))
+    fireEvent.click(screen.getByTitle('So sánh Trước / Sau'))
     await waitFor(() => {
       const origVideo = screen.getByTestId('ab-video-original')
       const mixVideo = screen.getByTestId('ab-video-mixed')

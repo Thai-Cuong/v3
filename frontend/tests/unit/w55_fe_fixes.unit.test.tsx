@@ -160,12 +160,12 @@ describe('Wave 5.5 Frontend P1 Fixes (AUD-012, AUD-018, AUD-029, AUD-032, AUD-03
       )
 
       // AUD-032: No SOCKS5 labels or hints anywhere in the modal
-      expect(screen.getByText('Proxy riêng (HTTP/HTTPS)')).toBeInTheDocument()
+      expect(screen.getByText('Dùng Proxy riêng')).toBeInTheDocument()
       expect(document.body.textContent || '').not.toMatch(/socks5/i)
 
       const nameInput = screen.getByTestId('account-name-input')
       fireEvent.change(nameInput, { target: { value: 'Shop Đổi Tên' } })
-      fireEvent.click(screen.getByRole('button', { name: /Lưu thay đổi/i }))
+      fireEvent.click(screen.getByTestId('account-form-submit'))
 
       await waitFor(() => {
         expect(capturedPatchBodies.length).toBe(1)
@@ -195,7 +195,7 @@ describe('Wave 5.5 Frontend P1 Fixes (AUD-012, AUD-018, AUD-029, AUD-032, AUD-03
       fireEvent.change(screen.getByTestId('account-proxy-input'), {
         target: { value: 'http://newuser:newpass@5.6.7.8:9000' },
       })
-      fireEvent.click(screen.getByRole('button', { name: /Lưu thay đổi/i }))
+      fireEvent.click(screen.getByTestId('account-form-submit'))
 
       await waitFor(() => {
         expect(capturedBodies.length).toBe(1)
@@ -208,7 +208,7 @@ describe('Wave 5.5 Frontend P1 Fixes (AUD-012, AUD-018, AUD-029, AUD-032, AUD-03
         <AccountFormModal open onOpenChange={vi.fn()} editing={maskedAccount} />
       )
       fireEvent.change(screen.getByTestId('account-proxy-input'), { target: { value: '' } })
-      fireEvent.click(screen.getByRole('button', { name: /Lưu thay đổi/i }))
+      fireEvent.click(screen.getByTestId('account-form-submit'))
 
       await waitFor(() => {
         expect(capturedBodies.length).toBe(2)
@@ -345,7 +345,7 @@ describe('Wave 5.5 Frontend P1 Fixes (AUD-012, AUD-018, AUD-029, AUD-032, AUD-03
       fireEvent.click(titleEl)
 
       await waitFor(() => {
-        expect(screen.getByRole('button', { name: /Làm mới link & ảnh bìa/i })).toBeInTheDocument()
+        expect(screen.getByRole('button', { name: /Làm mới link & ảnh/i })).toBeInTheDocument()
       })
       expect(screen.queryByRole('link', { name: /Mở link nguồn/i })).not.toBeInTheDocument()
     })

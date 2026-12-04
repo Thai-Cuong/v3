@@ -122,16 +122,23 @@ async def isolated_runtime(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Non
             await conn.execute(
                 text(
                     """
+                    DELETE FROM plans WHERE code NOT IN ('free', 'vip1', 'vip2', 'vip3');
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
                     INSERT INTO plans (
                         code, display_name, max_shopee_accounts, daily_publish_per_account,
                         daily_api_units_limit, max_tiktok_channels, max_desktop_devices,
-                        price_vnd_monthly, is_active
+                        price_vnd_monthly, is_active, extra_limits_json
                     )
                     VALUES
-                        ('free', 'Dùng thử', 1,  2,   30,   3, 1, 0, TRUE),
-                        ('vip1', 'VIP 1',    2,  5,  200,  10, 2, 0, TRUE),
-                        ('vip2', 'VIP 2',    3, 50, 1000,  30, 3, 0, TRUE),
-                        ('vip3', 'VIP 3',   10, 50, 5000, 100, 5, 0, TRUE)
+                        ('free', 'Dùng thử', 1,  2,   30,   3, 1, 0, TRUE, '{"max_new_channels_per_day": 3, "tiktok_crawl_cooldown_sec": 180, "tiktok_crawls_per_hour": 10}'::jsonb),
+                        ('vip1', 'VIP 1',    2,  5,  200,  10, 2, 0, TRUE, '{"max_new_channels_per_day": 10, "tiktok_crawl_cooldown_sec": 180, "tiktok_crawls_per_hour": 20}'::jsonb),
+                        ('vip2', 'VIP 2',    3, 50, 1000,  30, 3, 0, TRUE, '{"max_new_channels_per_day": 25, "tiktok_crawl_cooldown_sec": 120, "tiktok_crawls_per_hour": 40}'::jsonb),
+                        ('vip3', 'VIP 3',   10, 50, 5000, 100, 5, 0, TRUE, '{"max_new_channels_per_day": 50, "tiktok_crawl_cooldown_sec": 60, "tiktok_crawls_per_hour": 60}'::jsonb)
                     ON CONFLICT (code) DO UPDATE SET
                         display_name = EXCLUDED.display_name,
                         max_shopee_accounts = EXCLUDED.max_shopee_accounts,
@@ -140,7 +147,8 @@ async def isolated_runtime(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Non
                         max_tiktok_channels = EXCLUDED.max_tiktok_channels,
                         max_desktop_devices = EXCLUDED.max_desktop_devices,
                         price_vnd_monthly = EXCLUDED.price_vnd_monthly,
-                        is_active = EXCLUDED.is_active;
+                        is_active = EXCLUDED.is_active,
+                        extra_limits_json = EXCLUDED.extra_limits_json;
                     """
                 )
             )

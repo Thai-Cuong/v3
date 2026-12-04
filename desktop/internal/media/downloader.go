@@ -167,8 +167,11 @@ func isBlockedIP(ip net.IP) bool {
 
 func validatePublicURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return fmt.Errorf("invalid download URL")
+	}
+	if port := u.Port(); port != "" && port != "80" && port != "443" {
+		return fmt.Errorf("download port not allowed: %s", port)
 	}
 	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
 	if host == "localhost" ||
@@ -322,6 +325,10 @@ func DownloadMP4(ctx context.Context, store *AssetStore, assetID, cdnURL, ttChai
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("downloaded file too small (%d bytes)", n)
 	}
+	if !IsValidVideoMagicHeader(tmpPath) {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("downloaded file does not have a valid video container header")
+	}
 
 	// Validate MP4 integrity via ffprobe when ffprobe is available on PATH.
 	meta, probeErr := ProbeVideoMeta(ctx, tmpPath)
@@ -353,4 +360,26 @@ func DownloadMP4(ctx context.Context, store *AssetStore, assetID, cdnURL, ttChai
 		DurationMS: meta.DurationMS,
 		Meta:       meta,
 	}, nil
+}
+
+// IsValidVideoMagicHeader checks for valid MP4/MOV ISO BMFF container atoms or WebM/MKV EBML magic bytes.
+func IsValidVideoMagicHeader(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [16]byte
+	n, err := io.ReadFull(f, hdr[:12])
+	if err != nil || n < 12 {
+		return false
+	}
+	box := string(hdr[4:8])
+	if box == "ftyp" || box == "moov" || box == "mdat" || box == "wide" || box == "free" {
+		return true
+	}
+	if hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3 {
+		return true
+	}
+	return false
 }

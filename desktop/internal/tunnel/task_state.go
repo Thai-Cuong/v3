@@ -2,6 +2,8 @@ package tunnel
 
 import (
 	"encoding/json"
+	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -31,9 +33,16 @@ func openTaskJournal(root string) (*taskJournal, error) {
 	loaded := false
 	if raw, err := os.ReadFile(j.path); err == nil {
 		if err := json.Unmarshal(raw, &j.Tasks); err != nil {
-			return nil, err
+			backupPath := fmt.Sprintf("%s.corrupt.%s", j.path, time.Now().Format("20060102_150405"))
+			if rErr := os.Rename(j.path, backupPath); rErr != nil {
+				_ = os.WriteFile(backupPath, raw, 0o600)
+				_ = os.Remove(j.path)
+			}
+			log.Printf("[ShopeeVideo] Cảnh báo tasks.json bị hỏng JSON (%v). Đã sao lưu sang %s và khởi tạo journal mới.", err, backupPath)
+			j.Tasks = map[string]taskRecord{}
+		} else {
+			loaded = true
 		}
-		loaded = true
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -66,6 +75,35 @@ func (j *taskJournal) begin(id, action string) (taskRecord, bool, error) {
 		return taskRecord{}, false, err
 	}
 	return taskRecord{}, false, nil
+}
+
+func (j *taskJournal) beginOrRetry(id, action string, isCachedValid func(taskRecord) bool) (taskRecord, string, error) {
+	if j == nil || id == "" {
+		return taskRecord{}, "started", nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if old, ok := j.Tasks[id]; ok {
+		if old.Status == "COMPLETED" && isCachedValid != nil && isCachedValid(old) {
+			return old, "duplicate", nil
+		}
+		if old.Status == "FAILED" || (old.Status == "COMPLETED" && safeToRecreateLocalArtifact(old.Action)) {
+			prev := old
+			j.Tasks[id] = taskRecord{Status: "RUNNING", Action: action, UpdatedAt: time.Now().UTC()}
+			if err := j.saveLocked(); err != nil {
+				j.Tasks[id] = prev
+				return taskRecord{}, "", err
+			}
+			return taskRecord{}, "started", nil
+		}
+		return old, "recovery_required", nil
+	}
+	j.Tasks[id] = taskRecord{Status: "RUNNING", Action: action, UpdatedAt: time.Now().UTC()}
+	if err := j.saveLocked(); err != nil {
+		delete(j.Tasks, id)
+		return taskRecord{}, "", err
+	}
+	return taskRecord{}, "started", nil
 }
 
 func (j *taskJournal) finish(id, status string, response map[string]any) {
@@ -125,7 +163,10 @@ func (j *taskJournal) saveLocked() error {
 	_ = tmp.Close()
 	if err == nil {
 		_ = os.Chmod(name, 0o600)
-		err = os.Rename(name, j.path)
+		if rErr := os.Rename(name, j.path); rErr != nil {
+			_ = os.Remove(name)
+			err = rErr
+		}
 	} else {
 		_ = os.Remove(name)
 	}

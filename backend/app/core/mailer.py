@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import smtplib
 from datetime import UTC, datetime
 from email.message import EmailMessage
@@ -11,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.models.auth import EmailOutbox
+
+logger = logging.getLogger(__name__)
 
 
 def _build_email_content(purpose: str, otp_code: str, user_name: str) -> tuple[str, str]:
@@ -23,10 +26,10 @@ def _build_email_content(purpose: str, otp_code: str, user_name: str) -> tuple[s
             f"Mã có hiệu lực trong 15 phút và sẽ tự hủy sau 5 lần nhập sai.\n"
         )
     else:
-        subject = "[Shopee Video Studio] Mã xác nhận địa chỉ Email"
+        subject = "[Shopee Video Studio] Mã xác nhận email"
         body = (
             f"{greeting}\n\n"
-            f"Mã xác nhận Email của bạn là: {otp_code}\n"
+            f"Mã xác nhận email của bạn là: {otp_code}\n"
             f"Mã có hiệu lực trong 15 phút và sẽ tự hủy sau 5 lần nhập sai.\n"
         )
     return subject, body
@@ -105,9 +108,18 @@ async def send_email_otp(
         except Exception as exc:
             outbox.status = "FAILED"
             outbox.error = str(exc)[:500]
-    else:
+    elif cfg.is_local:
         outbox.status = "SENT"
         outbox.sent_at = datetime.now(UTC)
+    else:
+        outbox.status = "FAILED"
+        outbox.error = "SMTP_HOST chưa được cấu hình trong môi trường production."
+        logger.error(
+            "Email delivery FAILED for %s (purpose=%s): SMTP_HOST is empty in non-local environment (%s).",
+            to_email,
+            purpose,
+            cfg.app_env,
+        )
 
     await session.flush()
     return outbox

@@ -618,7 +618,7 @@ async def test_r1_tc_3_1_dual_egress_sync_wire_replay_quota_refund_and_429_cap(
     assert create_res.status_code == 201, create_res.text
     c_body = create_res.json()
     acc_id = c_body["id"]
-    assert c_body["proxy_url"] == "http://***:***@203.113.148.22:8080"
+    assert c_body["proxy_url"] == "203.113.148.22:8080:proxyuser:proxypass"
 
     # `check-live` in `proxy` mode -> uses tls_executor (+2 requests, +1 sign)
     chk_proxy = await client.post(f"/api/v3/accounts/{acc_id}/check-live", headers=hdr)

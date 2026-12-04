@@ -785,7 +785,6 @@ async def test_aud014_matching_price_cache_order_bulk_upsert_and_audit_commit(
             json={
                 "product_id": "tp_014_1",
                 "mode": "image",
-                "image_url": "https://cdn.example.com/shared.jpg",
                 "account_id": str(acc.id),
             },
         )
@@ -799,7 +798,6 @@ async def test_aud014_matching_price_cache_order_bulk_upsert_and_audit_commit(
             json={
                 "product_id": "tp_014_1",
                 "mode": "image",
-                "image_url": "https://cdn.example.com/shared.jpg",
                 "account_id": str(acc.id),
             },
         )
@@ -807,7 +805,7 @@ async def test_aud014_matching_price_cache_order_bulk_upsert_and_audit_commit(
         assert s2.json()["cached"] is True
         assert len(fetch_img_calls) == 1  # Cache checked BEFORE fetch_image_from_url!
 
-        # 3. bulk_auto_match with mode="image" on tp2 (cache HIT!) still upserts ShopeeProduct+ProductMatch and confirms!
+        # 3. Method A bulk_auto_match with mode="image" on tp2 (cache HIT!) upserts ShopeeProduct+ProductMatch and moves to REVIEW (no blind auto-confirm)
         bulk_res = await async_client.post(
             "/api/v3/matching/bulk-auto",
             headers=headers,
@@ -815,16 +813,16 @@ async def test_aud014_matching_price_cache_order_bulk_upsert_and_audit_commit(
                 "account_id": str(acc.id),
                 "product_ids": ["tp_014_2"],
                 "mode": "image",
-                "high_confidence_pct": 85,
             },
         )
         assert bulk_res.status_code == 200, bulk_res.text
-        assert bulk_res.json()["auto_confirmed"] == 1
+        assert bulk_res.json()["auto_confirmed"] == 0
+        assert bulk_res.json()["review_needed"] == 1
         db_session.expire_all()
         async with with_tenant_tx(db_session, user.id):
             db_tp2 = await db_session.get(TiktokProduct, tp2_id)
             assert db_tp2 is not None
-            assert db_tp2.auto_match_status == "MATCHED"
+            assert db_tp2.auto_match_status == "REVIEW"
 
         # 4. Confirm 6th match -> 409 AND MatchAudit(CONFIRM_BLOCKED_MAX_5) persisted (not rolled back!)
         async with with_tenant_tx(db_session, user.id):

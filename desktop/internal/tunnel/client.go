@@ -22,6 +22,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"svs/desktop/internal/config"
 	"svs/desktop/internal/media"
 	"svs/desktop/internal/uploader"
 )
@@ -32,7 +33,10 @@ const (
 	wsPingInterval     = 25 * time.Second
 	wsPongWait         = 65 * time.Second
 	maxProtocolVersion = 2
+	maxConcurrentRPC   = 32
 )
+
+var extractFrameSem = make(chan struct{}, 2)
 
 var allowedSuffixes = []string{
 	".shopee.vn",
@@ -279,6 +283,7 @@ type RunConfig struct {
 	DeviceToken   string
 	PreviewToken  string
 	PreviewAddr   string
+	AppVersion    string
 	OnStateChange func(ConnectionState)
 	OnWebURL      func(string)
 }
@@ -382,6 +387,13 @@ func connectOnce(ctx context.Context, wsURL string, cfg RunConfig, store *media.
 	if cfg.PreviewAddr != "" {
 		headers.Set("X-Preview-Addr", cfg.PreviewAddr)
 	}
+	appVersion := strings.TrimSpace(cfg.AppVersion)
+	if appVersion == "" {
+		appVersion = config.AppVersion
+	}
+	if appVersion != "" {
+		headers.Set("X-App-Version", appVersion)
+	}
 
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	ws, resp, err := dialer.DialContext(ctx, wsURL, headers)
@@ -453,6 +465,8 @@ func serveWSLoop(ctx context.Context, ws *websocket.Conn, store *media.AssetStor
 		}
 	}()
 
+	rpcSem := make(chan struct{}, maxConcurrentRPC)
+
 	for {
 		mt, raw, err := ws.ReadMessage()
 		if err != nil {
@@ -472,9 +486,19 @@ func serveWSLoop(ctx context.Context, ws *websocket.Conn, store *media.AssetStor
 			continue
 		}
 
+		select {
+		case rpcSem <- struct{}{}:
+		default:
+			_ = writer.writeJSON(rpcResponse{ID: req.ID, OK: false, Error: "rpc_concurrency_limit_exceeded"})
+			continue
+		}
+
 		activeTasks.Add(1)
 		go func(r rpcRequest) {
-			defer activeTasks.Done()
+			defer func() {
+				<-rpcSem
+				activeTasks.Done()
+			}()
 			resp := dispatchRPC(connCtx, r, store, journal)
 			if wErr := writer.writeJSON(resp); wErr != nil {
 				log.Printf("[ShopeeVideo] WS write response failed (id=%s action=%s): %v", r.ID, r.Action, wErr)
@@ -484,29 +508,26 @@ func serveWSLoop(ctx context.Context, ws *websocket.Conn, store *media.AssetStor
 }
 
 func dispatchRPC(ctx context.Context, cmd rpcRequest, store *media.AssetStore, journal *taskJournal) rpcResponse {
-	if cmd.ProtocolVersion > maxProtocolVersion {
+	if cmd.ProtocolVersion < 0 || cmd.ProtocolVersion > maxProtocolVersion {
 		return rpcResponse{ID: cmd.ID, OK: false, Error: "unsupported_protocol_version"}
 	}
 	if cmd.Payload == nil {
 		cmd.Payload = map[string]any{}
 	}
 
-	useJournal := cmd.MessageID != "" && cmd.Action != "http_proxy" && cmd.Action != "set_concurrency"
+	useJournal := cmd.MessageID != "" && cmd.Action != "http_proxy" && cmd.Action != "set_concurrency" && cmd.Action != "check_ip" && cmd.Action != "hardware_profile"
 	if useJournal {
-		if prior, exists, err := journal.begin(cmd.MessageID, cmd.Action); err != nil {
+		prior, outcome, err := journal.beginOrRetry(cmd.MessageID, cmd.Action, func(rec taskRecord) bool {
+			return cachedTaskResultValid(store, rec)
+		})
+		if err != nil {
 			return rpcResponse{ID: cmd.ID, OK: false, Error: "task_journal_write_failed"}
-		} else if exists {
-			if prior.Status == "COMPLETED" && cachedTaskResultValid(store, prior) {
-				return rpcResponse{ID: cmd.ID, OK: true, Error: "duplicate_command", Data: prior.Response}
-			}
-			if prior.Status == "FAILED" || (prior.Status == "COMPLETED" && safeToRecreateLocalArtifact(prior.Action)) {
-				journal.forget(cmd.MessageID)
-				if _, _, err := journal.begin(cmd.MessageID, cmd.Action); err != nil {
-					return rpcResponse{ID: cmd.ID, OK: false, Error: "task_journal_write_failed"}
-				}
-			} else {
-				return rpcResponse{ID: cmd.ID, OK: false, Error: "task_recovery_required"}
-			}
+		}
+		switch outcome {
+		case "duplicate":
+			return rpcResponse{ID: cmd.ID, OK: true, Error: "duplicate_command", Data: prior.Response}
+		case "recovery_required":
+			return rpcResponse{ID: cmd.ID, OK: false, Error: "task_recovery_required"}
 		}
 	}
 
@@ -559,6 +580,35 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 			"set_cookies": presp.SetCookies,
 			"body_b64":    presp.BodyB64,
 			"elapsed_ms":  presp.ElapsedMS,
+		}
+
+	case "check_ip":
+		res, err := executeCheckIP(ctx)
+		if err != nil {
+			return false, err.Error(), nil
+		}
+		return true, "", map[string]any{
+			"ip":         res.IP,
+			"isp":        res.ISP,
+			"country":    res.Country,
+			"latency_ms": res.LatencyMS,
+		}
+
+	case "hardware_profile":
+		refresh, _ := payload["refresh"].(bool)
+		prof := media.DetectHardwareProfile(ctx, refresh)
+		return true, "", map[string]any{
+			"os":                 prof.OS,
+			"arch":               prof.Arch,
+			"cpu_model":          prof.CPUModel,
+			"cpu_cores":          prof.CPUCores,
+			"ram_gb":             prof.RAMGB,
+			"gpu_name":           prof.GPUName,
+			"gpu_vendor":         prof.GPUVendor,
+			"gpus":               prof.GPUs,
+			"ffmpeg_ok":          prof.FFmpegOK,
+			"available_encoders": prof.AvailableEncoders,
+			"recommended":        prof.Recommended,
 		}
 
 	case "set_concurrency":
@@ -615,7 +665,9 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		if rawOpt, err := json.Marshal(payload["options"]); err == nil {
 			_ = json.Unmarshal(rawOpt, &opt)
 		}
-		meta, err := media.RunMix(ctx, srcPath, dstPath, opt)
+		mixCtx, mixCancel := context.WithTimeout(ctx, 20*time.Minute)
+		defer mixCancel()
+		meta, err := media.RunMix(mixCtx, srcPath, dstPath, opt)
 		if err != nil {
 			return false, err.Error(), nil
 		}
@@ -629,6 +681,7 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 			"fps":         meta.FPS,
 			"md5":         meta.MD5,
 			"sha256":      meta.SHA256,
+			"encoder":     meta.ResolvedEncoder,
 		}
 
 	case "probe":
@@ -637,7 +690,9 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		if !ok {
 			return false, "asset_not_found", nil
 		}
-		meta, _ := media.ProbeVideoMeta(ctx, p)
+		probeCtx, probeCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer probeCancel()
+		meta, _ := media.ProbeVideoMeta(probeCtx, p)
 		meta.FileSize = sz
 		return true, "", map[string]any{
 			"asset_id":    assetID,
@@ -675,6 +730,7 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		ffOK, ffPath, fpOK := media.CheckFFmpegTools()
 		ffInfo := media.FFmpegInstallStatus()
 		return true, "", map[string]any{
+			"data_dir":             store.RootDir(),
 			"media_bytes":          st.MediaBytes,
 			"renders_bytes":        st.RendersBytes,
 			"thumbs_bytes":         st.ThumbsBytes,
@@ -753,6 +809,12 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 			store.PruneMissingAsset(assetID)
 			return false, "asset_not_found", nil
 		}
+		select {
+		case extractFrameSem <- struct{}{}:
+			defer func() { <-extractFrameSem }()
+		case <-ctx.Done():
+			return false, "cancelled", nil
+		}
 		tmpF, err := os.CreateTemp(store.ThumbDir(), assetID+"_rpc_frame_*.jpg")
 		if err != nil {
 			return false, err.Error(), nil
@@ -760,7 +822,9 @@ func executeRPCAction(ctx context.Context, action string, payload map[string]any
 		tmpJPG := tmpF.Name()
 		_ = tmpF.Close()
 		defer os.Remove(tmpJPG)
-		if err := media.ExtractFrameJPEG(ctx, srcPath, sec, tmpJPG); err != nil {
+		frameCtx, frameCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer frameCancel()
+		if err := media.ExtractFrameJPEG(frameCtx, srcPath, sec, tmpJPG); err != nil {
 			return false, err.Error(), nil
 		}
 		raw, err := os.ReadFile(tmpJPG)

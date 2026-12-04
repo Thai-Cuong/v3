@@ -64,14 +64,16 @@ cp .env.example .env
 # Build Frontend tĩnh để Caddy phục vụ tại /srv/frontend
 cd frontend && npm ci && npm run build && cd ..
 
-# (Trên Windows hoặc cross-compile Go) Build ShopeeVideo.exe vào ./downloads/
-cd desktop
-GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o ../downloads/ShopeeVideo.exe ./cmd/shopeevideo
-cd ..
+# (Trên Windows) Build ShopeeVideo.exe Production chuẩn bằng script release (-trimpath -s -w -H=windowsgui + resource manifest):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\infra\scripts\build_desktop_release.ps1 -ServerURL "https://shopeevideo.duckdns.org" -OutputPath "downloads\ShopeeVideo.exe"
 ```
 
 ### 3.3. Khởi chạy 8 container Production
 ```bash
+# Đảm bảo thư mục bind-mount profiles có quyền ghi cho container signer-pool (non-root USER svs):
+mkdir -p /opt/svs/native/profiles && chmod 775 /opt/svs/native/profiles
+# (Khuyến nghị: sau khi build image, lấy UID user svs bằng `docker compose run --rm --entrypoint id signer-pool` rồi `chown -R <uid>:<gid> /opt/svs/native/profiles`)
+
 docker compose up -d --build
 docker compose ps
 ```

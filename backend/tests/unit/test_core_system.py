@@ -346,31 +346,37 @@ async def test_settings_39_schema_patch_revision_validation_and_rls(
     headers_a = {"Authorization": f"Bearer {token_a}"}
     headers_b = {"Authorization": f"Bearer {token_b}"}
 
-    # 1. Verify exact 45 settings across 7 sections (Wave 7)
+    # 1. Verify exact 27 canonical settings across 6 clean sections
     schema_resp = await async_client.get("/api/v3/settings/schema", headers=headers_a)
     assert schema_resp.status_code == 200, schema_resp.text
     schema_data = schema_resp.json()
-    assert schema_data["total"] == 45
-    assert len(schema_data["items"]) == 45
-    assert len(schema_data["sections"]) == 7
+    assert schema_data["total"] == 27
+    assert len(schema_data["items"]) == 27
+    assert len(schema_data["sections"]) == 6
     assert schema_data["sections"] == [
-        "Thu thập TikTok",
+        "Tối ưu FFmpeg",
+        "Luồng chạy & Tự động",
+        "Quét kênh TikTok",
         "Ghép sản phẩm",
-        "Video Mix & FFmpeg",
-        "Đăng & Lịch Shopee",
-        "Tài khoản Shopee",
-        "Lưu trữ & Cảnh báo",
-        "Hiệu năng & Tự động hóa",
+        "Lịch đăng & Tài khoản",
+        "Hệ thống & Bộ nhớ",
     ]
-    assert len({item["key"] for item in schema_data["items"]}) == 45
+    assert len({item["key"] for item in schema_data["items"]}) == 27
 
     # 2. Initial GET returns defaults + revision 1
     get1 = await async_client.get("/api/v3/settings", headers=headers_a)
     assert get1.status_code == 200
     d1 = get1.json()
     assert d1["revision"] == 1
-    assert d1["values"]["tiktok.default_video_count"] == 50
+    assert d1["values"]["tiktok.default_video_count"] == 30
+    assert d1["values"]["tiktok.only_with_products"] is True
     assert d1["values"]["matching.default_mode"] == "HYBRID"
+    assert d1["values"]["shopee.search_result_limit"] == 30
+    assert d1["values"]["publish.default_daily_quota"] == 50
+    assert d1["values"]["publish.no_cart_policy"] == "post_without_cart"
+    assert d1["values"]["ffmpeg.hw_accel"] == "auto"
+    assert d1["values"]["ffmpeg.preset"] == "veryfast"
+    assert d1["values"]["storage.retention_days"] == 14
 
     # 3. Valid PATCH saves & increments revision; User B remains isolated
     patch1 = await async_client.patch(
@@ -382,7 +388,8 @@ async def test_settings_39_schema_patch_revision_validation_and_rls(
                 "tiktok.default_video_count": 120,
                 "matching.default_mode": "IMAGE",
                 "publish.default_window_start": "09:15",
-                "mix.speed": 1.05,
+                "ffmpeg.hw_accel": "nvenc",
+                "ffmpeg.threads": 4,
             },
         },
     )
@@ -392,7 +399,8 @@ async def test_settings_39_schema_patch_revision_validation_and_rls(
     assert p1_data["values"]["tiktok.default_video_count"] == 120
     assert p1_data["values"]["matching.default_mode"] == "IMAGE"
     assert p1_data["values"]["publish.default_window_start"] == "09:15"
-    assert p1_data["values"]["mix.speed"] == 1.05
+    assert p1_data["values"]["ffmpeg.hw_accel"] == "nvenc"
+    assert p1_data["values"]["ffmpeg.threads"] == 4
 
     # Read back confirms persistence
     get2 = await async_client.get("/api/v3/settings", headers=headers_a)
@@ -402,7 +410,7 @@ async def test_settings_39_schema_patch_revision_validation_and_rls(
     # User B still sees default values (RLS isolation)
     get_b = await async_client.get("/api/v3/settings", headers=headers_b)
     assert get_b.json()["revision"] == 1
-    assert get_b.json()["values"]["tiktok.default_video_count"] == 50
+    assert get_b.json()["values"]["tiktok.default_video_count"] == 30
 
     # 4. Stale base_revision returns 409 CONFLICT
     conflict = await async_client.patch(
@@ -600,8 +608,9 @@ async def test_events_prune_logs_rls_isolation_diagnostics_and_cleanup(
     assert sum_resp.status_code == 200
     assert sum_resp.json()["total"] == 3
     assert sum_resp.json()["level_counts"]["ERROR"] == 1
+    assert "auth" in sum_resp.json()["area_counts"]
 
-    # Prune logs > 30 days as User A -> deletes ONLY User A's 2 old logs, leaves User B untouched
+    # Prune logs > 30 days as User A -> deletes ONLY User A's 2 old logs, records 1 PRUNED audit row, leaves User B untouched
     prune_resp = await async_client.post("/api/v3/system/prune-logs", params={"days": 30}, headers=headers_a)
     assert prune_resp.status_code == 200, prune_resp.text
     assert prune_resp.json()["deleted_count"] == 2
@@ -610,7 +619,7 @@ async def test_events_prune_logs_rls_isolation_diagnostics_and_cleanup(
         rem_a = (await db_session.execute(select(func.count(ActivityEvent.id)))).scalar_one()
     async with with_tenant_tx(db_session, user_b.id):
         rem_b = (await db_session.execute(select(func.count(ActivityEvent.id)))).scalar_one()
-    assert rem_a == 1
+    assert rem_a == 2
     assert rem_b == 1
 
     # Diagnostics does not leak secrets and reports PG + 2 Redis OK
@@ -621,7 +630,7 @@ async def test_events_prune_logs_rls_isolation_diagnostics_and_cleanup(
     assert diag_data["redis_queue_ok"] is True
     assert diag_data["redis_cache_ok"] is True
     assert diag_data["desktop_online"] is False
-    assert diag_data["storage"]["events_count"] == 1
+    assert diag_data["storage"]["events_count"] == 2
     assert "svs_app_local_dev" not in diag_resp.text
     assert "unit-test-" not in diag_resp.text
 

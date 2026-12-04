@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any
 
@@ -15,6 +16,8 @@ from starlette.responses import Response
 class ErrorCode:
     UNAUTHORIZED = "UNAUTHORIZED"
     TOKEN_EXPIRED = "TOKEN_EXPIRED"
+    TOKEN_REVOKED = "TOKEN_REVOKED"
+    FORBIDDEN = "FORBIDDEN"
     INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
     ACCOUNT_LOCKED = "ACCOUNT_LOCKED"
     EMAIL_NOT_VERIFIED = "EMAIL_NOT_VERIFIED"
@@ -30,7 +33,13 @@ class ErrorCode:
     PUBLISH_QUOTA_EXCEEDED = "PUBLISH_QUOTA_EXCEEDED"
     ACCOUNT_LIMIT_REACHED = "ACCOUNT_LIMIT_REACHED"
     CHANNEL_LIMIT_REACHED = "CHANNEL_LIMIT_REACHED"
+    CHANNEL_DAILY_CREATE_LIMIT = "CHANNEL_DAILY_CREATE_LIMIT"
+    CRAWL_COOLDOWN = "CRAWL_COOLDOWN"
+    CRAWL_HOURLY_LIMIT = "CRAWL_HOURLY_LIMIT"
     DEVICE_LIMIT_REACHED = "DEVICE_LIMIT_REACHED"
+    DESKTOP_OFFLINE = "DESKTOP_OFFLINE"
+    REQUEST_TIMESTAMP_EXPIRED = "REQUEST_TIMESTAMP_EXPIRED"
+    REPLAY_DETECTED = "REPLAY_DETECTED"
     VALIDATION_ERROR = "VALIDATION_ERROR"
     RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
     INVALID_TOKEN = "INVALID_TOKEN"
@@ -129,7 +138,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         status_to_code = {
             400: ErrorCode.BAD_REQUEST,
             401: ErrorCode.UNAUTHORIZED,
-            403: ErrorCode.ADMIN_REQUIRED,
+            403: ErrorCode.FORBIDDEN,
             404: ErrorCode.NOT_FOUND,
             409: ErrorCode.CONFLICT,
             422: ErrorCode.VALIDATION_ERROR,
@@ -149,13 +158,20 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
-        _ = exc
+        req_id = get_request_id(request)
+        logging.getLogger(__name__).exception(
+            "Unhandled 500 exception on %s %s (request_id=%s): %s",
+            request.method,
+            request.url.path,
+            req_id,
+            exc,
+        )
         return JSONResponse(
             status_code=500,
             content=build_error_payload(
                 code=ErrorCode.INTERNAL_ERROR,
                 message="Đã xảy ra lỗi hệ thống nội bộ.",
                 details={},
-                request_id=get_request_id(request),
+                request_id=req_id,
             ),
         )

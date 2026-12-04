@@ -2,7 +2,6 @@ import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'rea
 import {
   AlertTriangle,
   CalendarClock,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clapperboard,
@@ -23,7 +22,7 @@ import {
 import { useDesktopDevices } from '@/api/queries/desktop'
 import { useAuth } from '@/shared/authContext'
 import { cn } from '@/shared/format'
-import { normalizeQuota, type NavRoute } from '@/shared/types'
+import { type NavRoute } from '@/shared/types'
 import { ConfirmDialog, ToastViewport, VideoPreviewModal } from '@/components/ui'
 import { AuthViews } from '@/components/AuthViews'
 import { BackgroundJobTray } from '@/components/BackgroundJobTray'
@@ -54,13 +53,13 @@ export interface NavItem {
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { id: 'dashboard', label: 'Tổng quan', section: 'Vận hành', icon: LayoutDashboard },
-  { id: 'accounts', label: 'Tài khoản Shopee', section: 'Vận hành', icon: Users },
-  { id: 'channels', label: 'Kênh TikTok', section: 'Vận hành', icon: Share2 },
+  { id: 'dashboard', label: 'Tổng quan', section: 'Quản lý', icon: LayoutDashboard },
+  { id: 'accounts', label: 'Tài khoản Shopee', section: 'Quản lý', icon: Users },
+  { id: 'channels', label: 'Kênh TikTok', section: 'Quản lý', icon: Share2 },
   { id: 'library', label: 'Thư viện video', section: 'Nội dung', icon: Film },
   { id: 'matching', label: 'Ghép sản phẩm', section: 'Nội dung', icon: Search },
-  { id: 'studio', label: 'Video Mix Studio', section: 'Nội dung', icon: Clapperboard },
-  { id: 'publishing', label: 'Đăng & Lịch', section: 'Đăng bài', icon: CalendarClock },
+  { id: 'studio', label: 'Mix video', section: 'Nội dung', icon: Clapperboard },
+  { id: 'publishing', label: 'Lịch đăng', section: 'Đăng bài', icon: CalendarClock },
   { id: 'logs', label: 'Nhật ký', section: 'Hệ thống', icon: ScrollText },
   { id: 'settings', label: 'Cài đặt', section: 'Hệ thống', icon: Settings },
   { id: 'admin', label: 'Quản trị', section: 'Hệ thống', icon: Shield, adminOnly: true },
@@ -81,7 +80,7 @@ class PageErrorBoundary extends React.Component<
       return (
         <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-red-200 bg-red-50/70 px-6 py-10 text-center">
           <AlertTriangle className="h-8 w-8 text-red-600" />
-          <div className="text-[14px] font-semibold text-red-900">Đã xảy ra lỗi hiển thị tại màn hình này</div>
+          <div className="text-[14px] font-semibold text-red-900">Màn hình này gặp lỗi hiển thị</div>
           <p className="max-w-md text-[12.5px] text-red-700">{this.state.error.message || 'Lỗi không xác định'}</p>
           <button
             type="button"
@@ -106,11 +105,9 @@ export function AppShell() {
     route,
     navigate,
     user,
-    quota,
     backendOnline,
     logout,
     desktopOnline,
-    desktopOnlineCount,
     openDesktopModal,
     openQuotaModal,
     openChangePasswordModal,
@@ -185,13 +182,10 @@ export function AppShell() {
 
   const displayName = (user.name || '').trim() || user.email
   const initialChar = displayName.slice(0, 1).toUpperCase()
-  const normQuota = normalizeQuota(quota)
-  const totalApiUsed = normQuota.totalApiUnitsUsed
-  const totalApiLimit = normQuota.dailyApiUnitsLimit
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-ink">
-      {/* Crisp Top Header */}
+      {/* Crisp Top Header — 1:1 with shopee-video-studio */}
       <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-line bg-surface px-5">
         {/* Zone 1: Brand */}
         <div className="flex min-w-0 items-center gap-3">
@@ -209,12 +203,12 @@ export function AppShell() {
           </button>
         </div>
 
-        {/* Zone 2 & 3: Quick Search (/), Quota Button, Desktop Companion, User Menu */}
+        {/* Zone 2 & 3: Quick Search (/), Background Job Tray, Desktop Companion, Account */}
         <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             onClick={() => setCommandOpen(true)}
-            title="Mở tìm kiếm nhanh (Ctrl+K hoặc phím /)"
+            title="Tìm nhanh (/ hoặc Ctrl+K)"
             className="hidden h-8 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-line bg-surface-subtle/60 px-2.5 text-[12.5px] text-ink-muted transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink lg:inline-flex"
           >
             <Search className="h-3.5 w-3.5" />
@@ -228,24 +222,6 @@ export function AppShell() {
 
           <button
             type="button"
-            data-testid="topbar-quota-button"
-            onClick={openQuotaModal}
-            className={cn(
-              'hidden h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 text-[12.5px] font-medium transition-colors md:inline-flex',
-              normQuota.planExpired
-                ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100/70'
-                : 'border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink'
-            )}
-          >
-            <ShieldCheck className="h-3.5 w-3.5 text-brand" />
-            <span>{normQuota.displayName}</span>
-            <span className="font-mono text-[11.5px] text-ink-muted tabular-nums">
-              {totalApiUsed}/{totalApiLimit}
-            </span>
-          </button>
-
-          <button
-            type="button"
             data-testid="topbar-desktop-button"
             onClick={openDesktopModal}
             className={cn(
@@ -256,17 +232,17 @@ export function AppShell() {
             )}
           >
             <Laptop className={cn('h-3.5 w-3.5', desktopOnline ? 'text-emerald-600' : 'text-amber-700')} />
-            <span>{desktopOnline ? `Online (${desktopOnlineCount} PC)` : 'Chưa kết nối PC'}</span>
+            <span>{desktopOnline ? 'App PC: Đã kết nối' : 'App PC: Mất kết nối'}</span>
           </button>
 
-          {/* User Button + Dropdown Menu */}
           <div ref={userMenuRef} className="relative">
             <button
               type="button"
+              data-testid="topbar-user-button"
               onClick={() => setUserMenuOpen((v) => !v)}
               aria-expanded={userMenuOpen}
               aria-haspopup="menu"
-              className="inline-flex h-8 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-line bg-surface pl-1.5 pr-2 text-[12.5px] font-medium text-ink transition-colors hover:bg-surface-subtle"
+              className="inline-flex h-8 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-line bg-surface pl-1.5 pr-2.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-surface-subtle"
             >
               {user.avatar_url ? (
                 <img
@@ -280,29 +256,24 @@ export function AppShell() {
                   {initialChar}
                 </span>
               )}
-              <span className="hidden max-w-[130px] truncate sm:inline">{displayName}</span>
-              <ChevronDown className="h-3.5 w-3.5 text-ink-muted" />
+              <span className="hidden sm:inline">{displayName}</span>
             </button>
 
             {userMenuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 top-10 z-50 w-64 rounded-xl border border-line bg-surface p-1.5 shadow-xl"
+                className="absolute right-0 top-10 z-50 w-60 rounded-xl border border-line bg-surface p-1.5 shadow-xl"
               >
                 <div className="border-b border-line-subtle px-2.5 py-2">
                   <div className="truncate text-[13px] font-semibold text-ink">{displayName}</div>
                   <div className="truncate text-[11.5px] text-ink-muted">{user.email}</div>
-                  {quota && (
-                    <div className="mt-1.5 rounded-md bg-brand-soft px-2 py-1 font-mono text-[11.5px] font-medium text-brand tabular-nums">
-                      {totalApiUsed}/{totalApiLimit} lượt gọi hôm nay
-                    </div>
-                  )}
                 </div>
 
                 <div className="mt-1 space-y-0.5">
                   <button
                     type="button"
                     role="menuitem"
+                    data-testid="usermenu-quota"
                     onClick={() => {
                       setUserMenuOpen(false)
                       openQuotaModal()
@@ -310,12 +281,13 @@ export function AppShell() {
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
                   >
                     <ShieldCheck className="h-3.5 w-3.5 text-brand" />
-                    <span>Quota &amp; Gói dịch vụ</span>
+                    <span>Gói dịch vụ</span>
                   </button>
 
                   <button
                     type="button"
                     role="menuitem"
+                    data-testid="usermenu-change-password"
                     onClick={() => {
                       setUserMenuOpen(false)
                       openChangePasswordModal()
@@ -326,9 +298,26 @@ export function AppShell() {
                     <span>Đổi mật khẩu</span>
                   </button>
 
+                  {user.role === 'admin' && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="usermenu-admin"
+                      onClick={() => {
+                        setUserMenuOpen(false)
+                        navigate('admin')
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+                    >
+                      <Shield className="h-3.5 w-3.5 text-ink-muted" />
+                      <span>Quản trị</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     role="menuitem"
+                    data-testid="usermenu-logout"
                     onClick={() => {
                       setUserMenuOpen(false)
                       setLogoutConfirmOpen(true)
@@ -411,12 +400,12 @@ export function AppShell() {
 
         {/* Active Page Canvas */}
         <main className="min-w-0 flex-1 px-5 py-5 lg:px-6">
-          <div className="flex w-full flex-col gap-4">
+          <div className="w-full">
             {!backendOnline && (
-              <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-[12.5px] font-medium text-amber-900">
+              <div className="mb-4 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-[12.5px] font-medium text-amber-900">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
                 <span>
-                  Máy chủ đang tạm ngắt kết nối hoặc ở trạng thái degraded. Vui lòng kiểm tra kết nối mạng hoặc thử tải lại.
+                  Mất kết nối tới máy chủ. Kiểm tra lại mạng hoặc tải lại trang.
                 </span>
               </div>
             )}
@@ -426,7 +415,7 @@ export function AppShell() {
                 fallback={
                   <div className="flex items-center justify-center gap-2 py-16 text-[13.5px] text-ink-muted">
                     <LoaderCircle className="h-4 w-4 animate-spin text-brand" />
-                    <span>Đang tải giao diện...</span>
+                    <span>Đang tải...</span>
                   </div>
                 }
               >
@@ -456,8 +445,8 @@ export function AppShell() {
       <ConfirmDialog
         open={logoutConfirmOpen}
         onOpenChange={setLogoutConfirmOpen}
-        title="Đăng xuất khỏi Shopee Video Studio?"
-        description="Phiên làm việc trên trình duyệt này sẽ kết thúc. Bạn có thể đăng nhập lại bất cứ lúc nào."
+        title="Đăng xuất?"
+        description="Bạn sẽ cần đăng nhập lại để tiếp tục sử dụng."
         confirmLabel="Đăng xuất"
         danger
         loading={loggingOut}

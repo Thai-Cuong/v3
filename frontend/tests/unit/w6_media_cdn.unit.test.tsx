@@ -139,8 +139,8 @@ describe('Wave 6 Frontend: M4 Product Media Refresh, Library Cross-Invalidation 
 
       renderWithProviders(<MatchingSearchModal row={baseRow} onClose={vi.fn()} />, qc)
 
-      // Both Full ảnh and Làm mới ảnh are present
-      expect(screen.getByRole('button', { name: /Full ảnh/i })).toBeInTheDocument()
+      // Both Cả ảnh and Làm mới ảnh are present
+      expect(screen.getByRole('button', { name: /Cả ảnh/i })).toBeInTheDocument()
       const refreshBtn = screen.getByTestId('refresh-product-media-btn')
       expect(refreshBtn).toHaveTextContent(/Làm mới ảnh/i)
 
@@ -254,7 +254,7 @@ describe('Wave 6 Frontend: M4 Product Media Refresh, Library Cross-Invalidation 
       const rowText = await screen.findByText(/Video Wave 6 test/i)
       fireEvent.click(rowText)
 
-      const refreshBtn = await screen.findByRole('button', { name: /Làm mới link & ảnh bìa/i })
+      const refreshBtn = await screen.findByRole('button', { name: /Làm mới link & ảnh/i })
       fireEvent.click(refreshBtn)
 
       await waitFor(() => {
@@ -319,13 +319,13 @@ describe('Wave 6 Frontend: M4 Product Media Refresh, Library Cross-Invalidation 
       renderWithProviders(<SettingsPage />, qc)
 
       const cleanupBtn = await screen.findByRole('button', {
-        name: /Dọn tệp tạm & Mix cũ PC/i,
+        name: /^Dọn bộ nhớ$/i,
       })
       fireEvent.click(cleanupBtn)
 
       const dialog = await screen.findByRole('dialog')
       expect(dialog).toHaveTextContent(
-        /Giữ an toàn toàn bộ video đang có lịch hẹn đăng bài; tự đồng bộ lại trạng thái thư viện sau khi dọn\./i
+        /Các video đang có lịch đăng sẽ được giữ nguyên\./i
       )
 
       fireEvent.click(within(dialog).getByRole('button', { name: /Dọn ngay/i }))

@@ -257,16 +257,21 @@ async def test_w7_10_settings_45_concurrency_push_and_per_account_serial_publish
     user_a, token_a, _ = await create_verified_user(email="w7_conc_a@test.local", plan_code="vip2")
     headers_a = {"Authorization": f"Bearer {token_a}"}
 
-    # 1. Verify 45 settings & 6 new keys with bounds validation
+    # 1. Verify 27 canonical settings & per-module concurrency keys with bounds validation
     schema_resp = await async_client.get("/api/v3/settings/schema", headers=headers_a)
     assert schema_resp.status_code == 200
     keys = {it["key"] for it in schema_resp.json()["items"]}
-    assert schema_resp.json()["total"] == 45
+    assert schema_resp.json()["total"] == 27
     assert {
+        "ffmpeg.hw_accel",
+        "ffmpeg.preset",
+        "ffmpeg.threads",
         "download.max_concurrency",
         "mix.max_concurrency",
+        "matching.max_concurrency",
         "publish.max_concurrency",
-        "sync.max_concurrency",
+        "tiktok.sync_max_concurrency",
+        "shopee.sync_max_concurrency",
         "pipeline.auto_prepare_on_match",
         "pipeline.auto_prepare_no_cart_videos",
     }.issubset(keys)
@@ -311,8 +316,10 @@ async def test_w7_10_settings_45_concurrency_push_and_per_account_serial_publish
                 "changes": {
                     "download.max_concurrency": 5,
                     "mix.max_concurrency": 3,
+                    "matching.max_concurrency": 3,
                     "publish.max_concurrency": 2,
-                    "sync.max_concurrency": 3,
+                    "tiktok.sync_max_concurrency": 3,
+                    "shopee.sync_max_concurrency": 3,
                     "pipeline.auto_prepare_on_match": True,
                     "pipeline.auto_prepare_no_cart_videos": True,
                 }

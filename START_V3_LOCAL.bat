@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions
 chcp 65001 >nul
+set "PYTHONUTF8=1"
 cd /d "%~dp0"
 
 title Shopee Video Studio V3 - Local Launcher
@@ -27,7 +28,7 @@ if exist "%V3_ROOT%\.env" (
         if not "%%A"=="" if not defined %%A set "%%A=%%B"
     )
 ) else (
-    echo [1/5] Khong thay .env, su dung cau hinh local dev mac dinh (setup_local_env.py).
+    echo [1/5] Khong thay .env, su dung cau hinh local dev mac dinh ^(setup_local_env.py^).
 )
 
 rem --- Dong bo JWT_SECRET <-> JWT_SECRET_KEY va tu sinh secret 32-byte hex neu thieu ---
@@ -77,7 +78,7 @@ set "PG_APP_AUTH=%SVS_PG_APP_USER%:%SVS_PG_APP_PASS%"
 set "PG_MIG_AUTH=%SVS_PG_MIGRATOR_USER%:%SVS_PG_MIGRATOR_PASS%"
 if not defined DATABASE_URL set "DATABASE_URL=postgresql+asyncpg://%PG_APP_AUTH%@%SVS_TEST_PG_HOST%:%SVS_TEST_PG_PORT%/%POSTGRES_DB%"
 set "LOCAL_MIGRATION_URL=%MIGRATION_DATABASE_URL%"
-if not defined LOCAL_MIGRATION_URL set "LOCAL_MIGRATION_URL=postgresql+asyncpg://%PG_MIG_AUTH%@%SVS_TEST_PG_HOST%:%SVS_TEST_PG_PORT%/%POSTGRES_DB%"
+if not defined LOCAL_MIGRATION_URL set "LOCAL_MIGRATION_URL=postgresql+psycopg://%PG_MIG_AUTH%@%SVS_TEST_PG_HOST%:%SVS_TEST_PG_PORT%/%POSTGRES_DB%"
 
 if not defined REDIS_QUEUE_URL set "REDIS_QUEUE_URL=redis://127.0.0.1:6379/0"
 if not defined REDIS_CACHE_URL set "REDIS_CACHE_URL=redis://127.0.0.1:6380/0"
@@ -118,17 +119,34 @@ if not "%MIG_RC%"=="0" (
     exit /b 1
 )
 
-rem --- Xoa sach MIGRATION_DATABASE_URL truoc khi mo cac tien trinh runtime ---
+rem --- Xoa sach thong tin quyen cao truoc khi mo cac tien trinh runtime ---
 set "MIGRATION_DATABASE_URL="
 set "LOCAL_MIGRATION_URL="
 set "PG_MIG_AUTH="
 set "SVS_PG_MIGRATOR_PASS="
+set "SVS_MIGRATOR_PASSWORD="
+set "POSTGRES_PASSWORD="
 
 echo [4/5] Dang khoi chay 4 dich vu nen V3 (su dung role svs_app)...
-start "SVS V3 Signer Pool (:9091)" cmd /k "cd /d ""%V3_ROOT%\signer-pool"" && ""%VENV_PY%"" -u pool_server.py"
-start "SVS V3 API Gateway (:8000)" cmd /k "cd /d ""%V3_ROOT%\backend"" && ""%VENV_PY%"" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1"
-start "SVS V3 ARQ Worker" cmd /k "cd /d ""%V3_ROOT%\backend"" && ""%VENV_PY%"" -m arq app.workers.arq_settings.WorkerSettings"
-start "SVS V3 Frontend Vite (:5176)" cmd /k "cd /d ""%V3_ROOT%\frontend"" && npm run dev -- --port 5176"
+start "SVS V3 Signer Pool (:9091)" /D "%V3_ROOT%\signer-pool" cmd /k ""%VENV_PY%" -u pool_server.py"
+start "SVS V3 API Gateway (:8000)" /D "%V3_ROOT%\backend" cmd /k ""%VENV_PY%" -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1"
+start "SVS V3 ARQ Worker" /D "%V3_ROOT%\backend" cmd /k ""%VENV_PY%" -m arq app.workers.arq_settings.WorkerSettings"
+
+rem --- Khoi chay Frontend Vite & Desktop Companion trong scope sach khong ke thua secret backend ---
+setlocal
+set "SVS_MASTER_KEY="
+set "JWT_SECRET="
+set "JWT_SECRET_KEY="
+set "INTERNAL_SECRET="
+set "SIGNER_POOL_SECRET="
+set "DATABASE_URL="
+set "SVS_PG_APP_PASS="
+set "SVS_APP_PASSWORD="
+set "PG_APP_AUTH="
+set "SMTP_PASSWORD="
+set "REDIS_QUEUE_PASSWORD="
+set "REDIS_CACHE_PASSWORD="
+start "SVS V3 Frontend Vite (:5176)" /D "%V3_ROOT%\frontend" cmd /k "npm run dev -- --port 5176"
 
 rem --- Tuy chon mo ShopeeVideo.exe o che do Local Dev (SVS_DEV_MODE=true) ---
 set "SVS_DEV_MODE=true"
@@ -141,6 +159,7 @@ if exist "%V3_ROOT%\desktop\ShopeeVideo.exe" (
 ) else (
     echo [5/5] Chua co file ShopeeVideo.exe ^(bo qua khoi chay Desktop Companion^).
 )
+endlocal
 
 echo.
 echo ========================================================================

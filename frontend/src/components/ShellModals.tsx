@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertCircle,
@@ -11,6 +12,7 @@ import {
   Download,
   EyeOff,
   Film,
+  HardDrive,
   KeyRound,
   Laptop,
   LayoutDashboard,
@@ -27,6 +29,7 @@ import {
   Sparkles,
   Trash2,
   Users,
+  X,
 } from 'lucide-react'
 import { ApiError } from '@/api/client'
 import { useChangePasswordMutation } from '@/api/queries/auth'
@@ -39,7 +42,7 @@ import {
 } from '@/api/queries/desktop'
 import { useCommandSearch } from '@/api/queries/system'
 import { useAuth } from '@/shared/authContext'
-import { cn, fmtDateOnly, fmtInt, fmtRelativeTime } from '@/shared/format'
+import { cn, fmtDateOnly, fmtInt, fmtRelativeTime, safeExternalHttpUrl } from '@/shared/format'
 import { normalizeQuota, type DesktopDeviceInfo, type NavRoute } from '@/shared/types'
 import { Button, ConfirmDialog, Dialog, FormField, Input, StatusText } from '@/components/ui'
 
@@ -52,16 +55,16 @@ interface QuickNavItem {
 }
 
 const QUICK_NAV_ITEMS: QuickNavItem[] = [
-  { id: 'dashboard', label: 'Tổng quan', description: 'Tiến độ vận hành và cảnh báo cần xử lý', icon: LayoutDashboard },
-  { id: 'accounts', label: 'Tài khoản Shopee', description: 'Quản lý Cookie, quyền giỏ hàng và mạng Proxy', icon: Users },
-  { id: 'channels', label: 'Kênh TikTok', description: 'Quản lý kênh nguồn TikTok và lịch quét video', icon: Share2 },
-  { id: 'library', label: 'Thư viện video', description: 'Kho video TikTok đã thu thập và trạng thái MP4', icon: Film },
-  { id: 'matching', label: 'Ghép sản phẩm', description: 'Tìm sản phẩm Shopee bằng ảnh tự bắt khung và từ khóa', icon: Search },
-  { id: 'studio', label: 'Video Mix Studio', description: 'Xử lý chống trùng video và so sánh trực tiếp trên máy tính', icon: Clapperboard },
-  { id: 'publishing', label: 'Đăng & Lịch', description: 'Lên lịch đăng, Lịch tự động và nhập Excel/Sheets', icon: CalendarClock },
-  { id: 'logs', label: 'Nhật ký', description: 'Nhật ký hoạt động và theo dõi lỗi hệ thống', icon: ScrollText },
-  { id: 'settings', label: 'Cài đặt', description: 'Cấu hình vận hành, luồng song song và tự chuẩn bị video', icon: Settings },
-  { id: 'admin', label: 'Quản trị', description: 'Quản lý người dùng, gói VIP và hạn mức hệ thống', icon: Shield, adminOnly: true },
+  { id: 'dashboard', label: 'Tổng quan', description: 'Tình hình hoạt động và cảnh báo', icon: LayoutDashboard },
+  { id: 'accounts', label: 'Tài khoản Shopee', description: 'Quản lý Cookie, Proxy và quyền tài khoản', icon: Users },
+  { id: 'channels', label: 'Kênh TikTok', description: 'Thêm và quét video từ kênh TikTok', icon: Share2 },
+  { id: 'library', label: 'Thư viện video', description: 'Xem, lọc và tải file MP4 về máy', icon: Film },
+  { id: 'matching', label: 'Ghép sản phẩm', description: 'Tìm và ghép sản phẩm Shopee vào giỏ', icon: Search },
+  { id: 'studio', label: 'Mix video', description: 'Mix video chống trùng hàng loạt', icon: Clapperboard },
+  { id: 'publishing', label: 'Lịch đăng', description: 'Tạo bài đăng, lịch tự động và nhập Excel', icon: CalendarClock },
+  { id: 'logs', label: 'Nhật ký', description: 'Xem lịch sử hoạt động và lỗi', icon: ScrollText },
+  { id: 'settings', label: 'Cài đặt', description: 'Cài đặt mặc định của phần mềm', icon: Settings },
+  { id: 'admin', label: 'Quản trị', description: 'Quản lý người dùng, gói dịch vụ và UID Shopee', icon: Shield, adminOnly: true },
 ]
 
 interface PaletteEntry {
@@ -69,7 +72,6 @@ interface PaletteEntry {
   group: string
   title: string
   subtitle: string
-  badge?: string
   icon: typeof Search
   action: () => void
 }
@@ -88,19 +90,22 @@ export function GlobalCommandPalette() {
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
+  const inputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
       const isInput =
         target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
       if (!isInput && e.key === '/') {
         e.preventDefault()
         setCommandOpen(true)
       } else if ((e.ctrlKey || e.metaKey || e.altKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setCommandOpen((v) => !v)
+      } else if (e.key === 'Escape') {
+        setCommandOpen(false)
       }
     }
     window.addEventListener('keydown', onKey)
@@ -113,10 +118,14 @@ export function GlobalCommandPalette() {
       setActiveIdx(0)
       return
     }
-    const timer = window.setTimeout(() => {
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 20)
+    const debounceTimer = window.setTimeout(() => {
       setDebouncedQuery(query.trim())
-    }, 250)
-    return () => window.clearTimeout(timer)
+    }, 220)
+    return () => {
+      window.clearTimeout(focusTimer)
+      window.clearTimeout(debounceTimer)
+    }
   }, [query, commandOpen])
 
   const searchQuery = useCommandSearch(debouncedQuery, commandOpen)
@@ -138,7 +147,7 @@ export function GlobalCommandPalette() {
       if (!q || item.label.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)) {
         list.push({
           id: `page_${item.id}`,
-          group: 'Điều hướng trang',
+          group: 'Chuyển trang nhanh',
           title: item.label,
           subtitle: item.description,
           icon: item.icon,
@@ -154,9 +163,9 @@ export function GlobalCommandPalette() {
       {
         id: 'act_desktop',
         group: 'Thao tác nhanh',
-        title: 'Kiểm tra kết nối máy tính (ShopeeVideo.exe)',
-        subtitle: 'Xem thiết bị đang kết nối hoặc ghép nối máy tính mới',
-        icon: Laptop,
+        title: 'Kết nối App máy tính',
+        subtitle: 'Xem trạng thái hoặc kết nối máy tính mới',
+        icon: Sparkles,
         action: () => {
           closeAndReset()
           openDesktopModal()
@@ -165,30 +174,19 @@ export function GlobalCommandPalette() {
       {
         id: 'act_quota',
         group: 'Thao tác nhanh',
-        title: 'Xem hạn mức hôm nay & gói dịch vụ',
-        subtitle: 'Kiểm tra hạn mức quét TikTok và đăng Shopee trong ngày',
-        icon: ShieldCheck,
+        title: 'Xem gói dịch vụ',
+        subtitle: 'Kiểm tra giới hạn tài khoản và lượt đăng hôm nay',
+        icon: Sparkles,
         action: () => {
           closeAndReset()
           openQuotaModal()
         },
       },
       {
-        id: 'act_new_auto_schedule',
-        group: 'Thao tác nhanh',
-        title: 'Tạo lịch tự động mới',
-        subtitle: 'Mở trang Đăng & Lịch để thiết lập lịch tự động theo khung giờ',
-        icon: Sparkles,
-        action: () => {
-          navigate('publishing', { q: '' })
-          closeAndReset()
-        },
-      },
-      {
         id: 'act_privacy',
         group: 'Thao tác nhanh',
-        title: privacyMode ? 'Tắt chế độ Riêng tư' : 'Bật chế độ Riêng tư (Ctrl+Shift+H)',
-        subtitle: 'Che mờ hoa hồng, doanh thu và ẩn các tab nhạy cảm',
+        title: privacyMode ? 'Tắt ẩn doanh thu' : 'Bật ẩn doanh thu (Ctrl+Shift+H)',
+        subtitle: 'Ẩn hoa hồng, đơn hàng và video trên kênh',
         icon: EyeOff,
         action: () => {
           togglePrivacyMode()
@@ -207,13 +205,12 @@ export function GlobalCommandPalette() {
       remoteResults.accounts.forEach((acc) => {
         list.push({
           id: `acc_${acc.id}`,
-          group: `Tài khoản Shopee (${remoteResults.accounts.length})`,
+          group: 'Tài khoản Shopee',
           title: acc.name,
-          subtitle: `${acc.username ? `@${acc.username} · ` : ''}UID: ${acc.spc_u || '—'}`,
-          badge: acc.cookie_status === 'LIVE' ? 'Sống' : acc.cookie_status,
+          subtitle: `${acc.username ? `@${acc.username} · ` : ''}${acc.cookie_status === 'LIVE' ? 'Hoạt động' : 'Hết hạn'}`,
           icon: Users,
           action: () => {
-            navigate('accounts', { q: acc.spc_u || acc.name })
+            navigate('accounts', { q: acc.name })
             closeAndReset()
           },
         })
@@ -221,7 +218,7 @@ export function GlobalCommandPalette() {
       remoteResults.channels.forEach((ch) => {
         list.push({
           id: `ch_${ch.id}`,
-          group: `Kênh TikTok (${remoteResults.channels.length})`,
+          group: 'Kênh TikTok',
           title: ch.display_name || `@${ch.handle}`,
           subtitle: `@${ch.handle} · ${fmtInt(ch.video_count)} video`,
           icon: Share2,
@@ -231,12 +228,25 @@ export function GlobalCommandPalette() {
           },
         })
       })
+      remoteResults.matching_rows.forEach((m) => {
+        list.push({
+          id: `mr_${m.product_id}`,
+          group: 'Ghép sản phẩm',
+          title: m.title || m.product_id,
+          subtitle: m.row_status === 'CONFIRMED' ? 'Đã ghép' : m.row_status === 'REVIEW' ? 'Chờ duyệt' : 'Chưa ghép',
+          icon: Search,
+          action: () => {
+            navigate('matching', { q: (m.title || m.product_id).slice(0, 28) })
+            closeAndReset()
+          },
+        })
+      })
       remoteResults.videos.forEach((v) => {
         list.push({
           id: `vid_${v.video_id}`,
-          group: `Thư viện video (${remoteResults.videos.length})`,
-          title: v.caption || v.video_id,
-          subtitle: `@${v.handle || '—'} · ${v.local_status === 'MIXED' ? 'Đã Mix' : v.local_status === 'DOWNLOADED' ? 'Đã tải' : 'Chưa tải'}`,
+          group: 'Video trong thư viện',
+          title: v.caption || `#${v.video_id}`,
+          subtitle: `#${v.video_id} · @${v.handle || '—'}`,
           icon: Film,
           action: () => {
             navigate('library', { q: v.video_id })
@@ -244,23 +254,10 @@ export function GlobalCommandPalette() {
           },
         })
       })
-      remoteResults.matching_rows.forEach((m) => {
-        list.push({
-          id: `mr_${m.product_id}`,
-          group: `Ghép sản phẩm (${remoteResults.matching_rows.length})`,
-          title: m.title || m.product_id,
-          subtitle: m.row_status === 'CONFIRMED' ? 'Đã ghép' : 'Chờ duyệt',
-          icon: Search,
-          action: () => {
-            navigate('matching', { q: m.title || m.product_id })
-            closeAndReset()
-          },
-        })
-      })
       remoteResults.publish_jobs.forEach((job) => {
         list.push({
           id: `job_${job.id}`,
-          group: `Lịch đăng bài (${remoteResults.publish_jobs.length})`,
+          group: 'Lịch đăng bài',
           title: job.caption || job.video_id || job.id,
           subtitle: `${job.account_name || '—'} · ${job.target_date}`,
           icon: CalendarClock,
@@ -272,7 +269,7 @@ export function GlobalCommandPalette() {
       })
     }
 
-    return list
+    return list.slice(0, 20)
   }, [
     query,
     user?.role,
@@ -290,6 +287,8 @@ export function GlobalCommandPalette() {
     setActiveIdx(0)
   }, [query, debouncedQuery])
 
+  if (!commandOpen) return null
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault()
@@ -306,38 +305,48 @@ export function GlobalCommandPalette() {
     }
   }
 
-  return (
-    <Dialog
-      open={commandOpen}
-      onOpenChange={(open) => {
-        if (!open) closeAndReset()
-        else setCommandOpen(true)
-      }}
-      title="Tìm kiếm & Điều hướng nhanh"
-      description="Chuyển nhanh tới bất kỳ chức năng hoặc tìm tài khoản, kênh, video, sản phẩm (hỗ trợ không dấu)."
-      size="md"
-    >
-      <div className="flex flex-col gap-3" data-testid="command-palette" onKeyDown={handleKeyDown}>
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+  return createPortal(
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-ink/40 px-4 pt-[10vh] backdrop-blur-[1px]">
+      <div className="fixed inset-0" onClick={closeAndReset} />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Tìm kiếm và điều hướng nhanh"
+        data-testid="command-palette"
+        className="relative z-10 flex w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-2xl"
+        onKeyDown={handleKeyDown}
+      >
+        <div className="flex items-center gap-3 border-b border-line px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-ink-muted" />
           <input
+            ref={inputRef}
             type="text"
-            autoFocus
             data-testid="command-palette-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Nhập tên trang, tài khoản Shopee, kênh TikTok hoặc video..."
-            className="h-10 w-full rounded-lg border border-line bg-surface pl-9 pr-8 text-[13.5px] text-ink placeholder:text-ink-faint focus:border-brand focus:outline-none"
+            placeholder="Tìm trang, tài khoản, kênh TikTok, video, sản phẩm..."
+            className="h-7 flex-1 bg-transparent text-[14px] text-ink placeholder:text-ink-faint focus:outline-none"
           />
           {searchQuery.isFetching && (
-            <LoaderCircle className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-ink-faint" />
+            <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-ink-faint" />
           )}
+          <span className="hidden rounded border border-line bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-ink-muted sm:inline">
+            ESC
+          </span>
+          <button
+            type="button"
+            onClick={closeAndReset}
+            className="flex h-7 w-7 items-center justify-center rounded-md text-ink-muted hover:bg-surface-subtle hover:text-ink"
+            aria-label="Đóng"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
 
-        <div className="flex max-h-80 flex-col gap-0.5 overflow-y-auto" data-testid="command-palette-results">
+        <div className="max-h-[58vh] overflow-y-auto p-2" data-testid="command-palette-results">
           {entries.length === 0 && !searchQuery.isFetching ? (
-            <div className="py-6 text-center text-[12.5px] text-ink-muted">
-              Không tìm thấy mục phù hợp với &ldquo;{query}&rdquo;.
+            <div className="px-4 py-10 text-center text-[13px] text-ink-muted">
+              Không có kết quả cho “{query}”.
             </div>
           ) : (
             entries.map((entry, idx) => {
@@ -347,7 +356,7 @@ export function GlobalCommandPalette() {
               return (
                 <React.Fragment key={entry.id}>
                   {showHeader && (
-                    <div className="mt-2 px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-ink-muted first:mt-0">
+                    <div className="mt-2 mb-1 px-2.5 text-[11px] font-semibold text-ink-faint first:mt-0">
                       {entry.group}
                     </div>
                   )}
@@ -358,32 +367,25 @@ export function GlobalCommandPalette() {
                     onMouseEnter={() => setActiveIdx(idx)}
                     onClick={entry.action}
                     className={cn(
-                      'flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors',
+                      'flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors',
                       isActive
-                        ? 'bg-brand-soft/75 text-ink'
+                        ? 'bg-brand-soft/70 text-ink'
                         : 'text-ink-secondary hover:bg-surface-subtle'
                     )}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <Icon className={cn('h-4 w-4 shrink-0', isActive ? 'text-brand' : 'text-ink-muted')} />
                       <div className="min-w-0">
-                        <div className="truncate text-[13px] font-semibold text-ink">{entry.title}</div>
-                        <div className="truncate text-[11.5px] text-ink-muted">{entry.subtitle}</div>
+                        <div className="truncate text-[13px] font-medium text-ink">{entry.title}</div>
+                        <div className="truncate text-[12px] text-ink-muted">{entry.subtitle}</div>
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {entry.badge && (
-                        <StatusText tone={entry.badge === 'Sống' ? 'success' : 'warning'}>
-                          {entry.badge}
-                        </StatusText>
+                    <ArrowRight
+                      className={cn(
+                        'h-3.5 w-3.5 shrink-0 transition-opacity',
+                        isActive ? 'text-brand opacity-100' : 'opacity-0'
                       )}
-                      <ArrowRight
-                        className={cn(
-                          'h-3.5 w-3.5 shrink-0 transition-opacity',
-                          isActive ? 'text-brand opacity-100' : 'opacity-0'
-                        )}
-                      />
-                    </div>
+                    />
                   </button>
                 </React.Fragment>
               )
@@ -391,27 +393,24 @@ export function GlobalCommandPalette() {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2 text-[11.5px] text-ink-muted">
+        <div className="flex items-center justify-between border-t border-line bg-surface-subtle/60 px-4 py-2 text-[11.5px] text-ink-muted">
           <div className="flex items-center gap-3">
             <span>
-              <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">↑↓</kbd> chọn
+              <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">↑↓</kbd> chọn
             </span>
             <span>
-              <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">Enter</kbd> mở
-            </span>
-            <span>
-              <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">Esc</kbd> đóng
+              <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">Enter</kbd> mở
             </span>
           </div>
           <span>
             Phím tắt:{' '}
-            <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">Ctrl+K</kbd>{' '}
-            hoặc{' '}
-            <kbd className="rounded border border-line bg-surface-subtle px-1 py-0.5 font-mono text-[10.5px]">/</kbd>
+            <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">/</kbd> hoặc{' '}
+            <kbd className="rounded border border-line bg-surface px-1 py-0.5 font-mono text-[10.5px]">Ctrl + K</kbd>
           </span>
         </div>
       </div>
-    </Dialog>
+    </div>,
+    document.body
   )
 }
 
@@ -447,7 +446,7 @@ export function DesktopManagerModal() {
       setSecondsLeft(res.expires_in_sec || 300)
       setCopied(false)
     } catch (e: unknown) {
-      pushToast('error', e instanceof Error ? e.message : 'Không lấy được mã ghép nối')
+      pushToast('error', e instanceof Error ? e.message : 'Không lấy được mã kết nối')
     }
   }, [createPairCodeMutation, pushToast])
 
@@ -458,13 +457,14 @@ export function DesktopManagerModal() {
     }
   }, [desktopModalOpen])
 
+  const hasCountdown = secondsLeft > 0
   useEffect(() => {
-    if (!desktopModalOpen || !pairCode || secondsLeft <= 0) return
+    if (!desktopModalOpen || !pairCode || !hasCountdown) return
     const timer = window.setInterval(() => {
       setSecondsLeft((s) => (s > 0 ? s - 1 : 0))
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [desktopModalOpen, pairCode, secondsLeft])
+  }, [desktopModalOpen, pairCode, hasCountdown])
 
   const handleToggleAddDevice = () => {
     if (showAddDevice) {
@@ -482,9 +482,9 @@ export function DesktopManagerModal() {
     try {
       await navigator.clipboard.writeText(pairCode)
       setCopied(true)
-      pushToast('success', 'Đã sao chép mã ghép nối')
+      pushToast('success', 'Đã sao chép mã kết nối')
     } catch {
-      pushToast('warning', 'Không thể sao chép tự động, vui lòng bôi đen mã để copy.')
+      pushToast('warning', 'Không thể sao chép tự động, vui lòng bôi đen mã để sao chép.')
     }
   }
 
@@ -516,74 +516,76 @@ export function DesktopManagerModal() {
 
   const hasDevices = desktopDevices.length > 0
   const codeValid = Boolean(pairCode) && secondsLeft > 0
-  const downloadUrl = downloadInfoQuery.data?.download_url || '/downloads/ShopeeVideo.exe'
+  const safeDeepLink = /^shopeevideo:\/\/pair\b/i.test(deepLink) ? deepLink : ''
+  const rawDownloadUrl = downloadInfoQuery.data?.download_url || '/downloads/ShopeeVideo.exe'
+  const downloadUrl =
+    /^\/downloads\/[^\s"'<>]+$/.test(rawDownloadUrl)
+      ? rawDownloadUrl
+      : (safeExternalHttpUrl(rawDownloadUrl) ?? '/downloads/ShopeeVideo.exe')
   const downloadVersion = downloadInfoQuery.data?.version || ''
   const downloadFilename = downloadInfoQuery.data?.filename || 'ShopeeVideo.exe'
   const downloadLabel = `Tải ${downloadFilename}${downloadVersion ? ` (v${downloadVersion})` : ''}`
 
   const renderPairCodeBox = () => (
-    <div className="rounded-xl border border-brand-border bg-brand-soft/80 p-3.5" data-testid="desktop-pair-code-box">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2 text-[12px] font-medium text-brand">
-            <span>Mã ghép nối 8 ký tự</span>
-            {pairCode && (
-              <span
-                data-testid="desktop-pair-code-countdown"
-                className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ink tabular-nums"
-              >
-                {secondsLeft > 0 ? `Còn ${fmtCountdown(secondsLeft)}` : 'Đã hết hạn'}
-              </span>
-            )}
-          </div>
-          <div
-            data-testid="desktop-pair-code-value"
-            className="mt-1 font-mono text-[21px] font-bold tracking-[0.2em] text-ink tabular-nums"
-          >
-            {createPairCodeMutation.isPending ? 'Đang tạo...' : codeValid ? pairCode : '— — — —'}
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {codeValid ? (
-            <>
-              {deepLink && (
-                <a
-                  href={deepLink}
-                  data-testid="desktop-pair-deep-link"
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-brand px-3 text-[12.5px] font-medium text-white shadow-[0_1px_2px_rgba(224,67,34,0.22)] transition-colors hover:bg-brand-hover"
-                >
-                  <Link2 className="h-3.5 w-3.5" />
-                  Mở ứng dụng
-                </a>
-              )}
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="desktop-pair-code-copy"
-                onClick={() => void handleCopy()}
-              >
-                {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? 'Đã chép' : 'Sao chép'}
-              </Button>
-            </>
-          ) : (
-            <Button
-              size="sm"
-              variant="primary"
-              data-testid="desktop-generate-pair-code"
-              loading={createPairCodeMutation.isPending}
-              onClick={() => void handleGenerateCode()}
+    <div
+      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand-border bg-brand-soft px-4 py-3"
+      data-testid="desktop-pair-code-box"
+    >
+      <div>
+        <div className="flex items-center gap-2 text-[12px] font-medium text-brand">
+          <span>Mã kết nối (hiệu lực 5 phút)</span>
+          {pairCode && (
+            <span
+              data-testid="desktop-pair-code-countdown"
+              className="rounded bg-surface px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ink tabular-nums"
             >
-              {pairCode ? 'Lấy mã mới' : 'Tạo mã ghép nối'}
-            </Button>
+              {secondsLeft > 0 ? `Còn ${fmtCountdown(secondsLeft)}` : 'Đã hết hạn'}
+            </span>
           )}
+        </div>
+        <div
+          data-testid="desktop-pair-code-value"
+          className="mt-0.5 font-mono text-[20px] font-bold tracking-wider text-ink tabular-nums"
+        >
+          {createPairCodeMutation.isPending ? 'Đang tạo...' : codeValid ? pairCode : '— — — —'}
         </div>
       </div>
 
-      <p className="mt-2.5 text-[12px] text-ink-secondary">
-        Mở <strong>ShopeeVideo.exe</strong> trên máy tính, chọn kết nối hoặc dán mã này để liên kết trong 5 phút.
-      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {codeValid ? (
+          <>
+            {safeDeepLink && (
+              <a
+                href={safeDeepLink}
+                data-testid="desktop-pair-deep-link"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-brand px-3 text-[12.5px] font-medium text-white shadow-[0_1px_2px_rgba(224,67,34,0.22)] transition-colors hover:bg-brand-hover"
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                Mở app
+              </a>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="desktop-pair-code-copy"
+              onClick={() => void handleCopy()}
+            >
+              {copied ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? 'Đã sao chép' : 'Sao chép mã'}
+            </Button>
+          </>
+        ) : (
+          <Button
+            size="sm"
+            variant="primary"
+            data-testid="desktop-generate-pair-code"
+            loading={createPairCodeMutation.isPending}
+            onClick={() => void handleGenerateCode()}
+          >
+            {pairCode ? 'Lấy mã mới' : 'Tạo mã'}
+          </Button>
+        )}
+      </div>
     </div>
   )
 
@@ -594,162 +596,119 @@ export function DesktopManagerModal() {
         onOpenChange={(open) => {
           if (!open) closeDesktopModal()
         }}
-        title="Kết nối máy tính (ShopeeVideo.exe)"
-        description="Dùng ứng dụng ShopeeVideo trên Windows để tải MP4, Mix video, xem trước tệp video trên máy và đăng lên Shopee."
-        size="md"
+        title="App máy tính (ShopeeVideo.exe)"
+        description="Cài ShopeeVideo.exe trên máy tính để tải video, Mix video và đăng bài bằng mạng máy tính."
+        size="lg"
         footer={
-          <div className="flex w-full items-center justify-between gap-3">
-            {hasDevices ? (
-              <a
-                href={downloadUrl}
-                download
-                data-testid="desktop-download-link"
-                className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-ink-secondary transition-colors hover:text-brand"
-              >
-                <Download className="h-3.5 w-3.5 text-brand" />
-                {downloadLabel}
-              </a>
-            ) : (
-              <span />
-            )}
-            <div className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                data-testid="desktop-refresh-btn"
-                loading={refreshing}
-                onClick={() => void handleRefresh()}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Làm mới
-              </Button>
-              <Button variant="secondary" size="sm" onClick={closeDesktopModal}>
-                Đóng
-              </Button>
-            </div>
-          </div>
+          <>
+            <a
+              href={downloadUrl}
+              download
+              data-testid="desktop-download-link"
+              className="mr-auto inline-flex items-center gap-1.5 text-[12.5px] font-medium text-ink-secondary transition-colors hover:text-brand"
+            >
+              <Download className="h-3.5 w-3.5 text-brand" />
+              {downloadLabel}
+            </a>
+            <Button
+              variant="secondary"
+              data-testid="desktop-refresh-btn"
+              loading={refreshing}
+              onClick={() => void handleRefresh()}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Làm mới
+            </Button>
+            <Button variant="primary" onClick={closeDesktopModal}>
+              Đóng
+            </Button>
+          </>
         }
       >
-        <div data-testid="desktop-modal">
-          {hasDevices ? (
-            <div className="flex flex-col gap-4">
-              {!desktopOnline && (
-                <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[12.5px] text-amber-800">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                  <span>
-                    Hãy mở lại <strong>ShopeeVideo.exe</strong> trên máy tính để tiếp tục tải và ghép video.
-                  </span>
-                </div>
-              )}
+        <div data-testid="desktop-modal" className="flex flex-col gap-5">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-subtle/60 px-4 py-3.5">
+            <div>
+              <div className="text-[12.5px] text-ink-muted">Trạng thái</div>
+              <div className="mt-1">
+                <StatusText tone={desktopOnline ? 'success' : 'warning'}>
+                  {desktopOnline
+                    ? 'Đã kết nối'
+                    : 'Mất kết nối — Hãy mở ShopeeVideo.exe trên máy tính'}
+                </StatusText>
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="desktop-toggle-add-device"
+              loading={createPairCodeMutation.isPending}
+              onClick={handleToggleAddDevice}
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {showAddDevice ? 'Ẩn mã kết nối' : 'Kết nối máy mới'}
+            </Button>
+          </div>
 
-              <div>
-                <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <h3 className="text-[13px] font-semibold text-ink">
-                    Máy tính đã ghép ({desktopDevices.length}/{maxDesktopDevices})
-                  </h3>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    data-testid="desktop-toggle-add-device"
-                    onClick={handleToggleAddDevice}
+          {(showAddDevice || !hasDevices) && renderPairCodeBox()}
+
+          <div>
+            <h3 className="mb-2.5 text-[13px] font-semibold text-ink">
+              Máy tính đã kết nối ({desktopDevices.length}/{maxDesktopDevices})
+            </h3>
+            {hasDevices ? (
+              <div className="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line">
+                {desktopDevices.map((d) => (
+                  <div
+                    key={d.machine_id}
+                    data-testid={`desktop-device-row-${d.machine_id}`}
+                    className="flex flex-wrap items-center justify-between gap-3 bg-surface px-4 py-3"
                   >
-                    <Plus className="h-3.5 w-3.5" />
-                    {showAddDevice ? 'Ẩn mã ghép nối' : 'Kết nối máy khác'}
-                  </Button>
-                </div>
-
-                <div className="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line">
-                  {desktopDevices.map((d) => (
-                    <div
-                      key={d.machine_id}
-                      data-testid={`desktop-device-row-${d.machine_id}`}
-                      title={`Mã thiết bị: ${d.machine_id}`}
-                      className="flex flex-wrap items-center justify-between gap-3 bg-surface px-3.5 py-3"
-                    >
-                      <div className="flex min-w-0 items-center gap-3">
-                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-subtle text-ink-secondary">
-                          <Laptop className="h-4 w-4" />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="truncate text-[13.5px] font-semibold text-ink">
-                            {d.hostname || d.machine_id}
-                          </div>
-                          <div className="truncate text-[12px] text-ink-muted">
-                            {d.os_label || 'Windows'}
-                            {d.app_version ? ` · v${d.app_version}` : ''}
-                            {d.last_seen_at || d.connected_at
-                              ? ` · ${fmtRelativeTime(d.last_seen_at || d.connected_at)}`
-                              : ''}
-                          </div>
-                        </div>
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-line bg-surface-subtle text-ink-secondary">
+                        <Laptop className="h-4 w-4" />
                       </div>
-
-                      <div className="flex items-center gap-3">
-                        <StatusText
-                          tone={d.online ? 'success' : 'neutral'}
-                        >
-                          <span data-testid={`desktop-device-status-${d.machine_id}`}>
-                            {d.online ? 'Online' : 'Offline'}
-                          </span>
-                        </StatusText>
-                        <button
-                          type="button"
-                          data-testid={`desktop-device-revoke-${d.machine_id}`}
-                          onClick={() => setRevokeTarget(d)}
-                          title="Ngắt kết nối và gỡ máy tính khỏi tài khoản"
-                          className="inline-flex h-7 items-center gap-1 rounded-md border border-transparent px-2 text-[12px] font-medium text-ink-muted transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Gỡ
-                        </button>
+                      <div className="min-w-0">
+                        <div className="truncate text-[13.5px] font-semibold text-ink">
+                          {d.hostname || d.machine_id}
+                        </div>
+                        <div className="truncate text-[12px] text-ink-muted">
+                          {d.os_label || 'Windows'}
+                          {d.app_version ? ` · v${d.app_version}` : ''} · ID {d.machine_id}
+                        </div>
                       </div>
                     </div>
-                  ))}
-                </div>
-              </div>
 
-              {showAddDevice && renderPairCodeBox()}
-            </div>
-          ) : (
-            <div className="flex flex-col gap-4">
-              {/* Bước 1 */}
-              <div className="flex items-start gap-3 rounded-xl border border-line bg-surface p-4">
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-surface-subtle text-[12px] font-bold text-ink">
-                  1
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13.5px] font-semibold text-ink">
-                    Tải và mở ứng dụng trên máy tính
+                    <div className="flex items-center gap-4 text-right">
+                      <StatusText tone={d.online ? 'success' : 'neutral'}>
+                        <span data-testid={`desktop-device-status-${d.machine_id}`}>
+                          {d.online ? 'Đã kết nối' : 'Mất kết nối'}
+                        </span>
+                      </StatusText>
+                      {(d.last_seen_at || d.connected_at) && (
+                        <span className="font-mono text-[11.5px] text-ink-muted">
+                          {fmtRelativeTime(d.last_seen_at || d.connected_at)}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        data-testid={`desktop-device-revoke-${d.machine_id}`}
+                        onClick={() => setRevokeTarget(d)}
+                        title="Gỡ máy tính khỏi tài khoản"
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-transparent px-2 text-[12px] font-medium text-ink-muted transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Gỡ
+                      </button>
+                    </div>
                   </div>
-                  <p className="mt-0.5 text-[12.5px] text-ink-muted">
-                    Chạy trực tiếp trên Windows, không cần cài đặt.
-                  </p>
-                  <a
-                    href={downloadUrl}
-                    download
-                    data-testid="desktop-download-link"
-                    className="mt-3 inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-surface px-3 text-[12.5px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-surface-subtle"
-                  >
-                    <Download className="h-3.5 w-3.5 text-brand" />
-                    {downloadLabel}
-                  </a>
-                </div>
+                ))}
               </div>
-
-              {/* Bước 2 */}
-              <div className="flex items-start gap-3 rounded-xl border border-line bg-surface p-4">
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-brand-soft text-[12px] font-bold text-brand">
-                  2
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13.5px] font-semibold text-ink">
-                    Lấy mã ghép nối 8 ký tự và nhập vào ứng dụng
-                  </div>
-                  <div className="mt-3">{renderPairCodeBox()}</div>
-                </div>
+            ) : (
+              <div className="rounded-xl border border-dashed border-line bg-surface-subtle/40 px-4 py-4 text-[12.5px] text-ink-muted">
+                Chưa có máy tính nào kết nối. Tải <strong>ShopeeVideo.exe</strong> bên dưới, mở lên rồi bấm "Mở app" hoặc nhập mã trên.
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </Dialog>
 
@@ -758,8 +717,8 @@ export function DesktopManagerModal() {
         onOpenChange={(open) => {
           if (!open) setRevokeTarget(null)
         }}
-        title="Ngắt kết nối và gỡ máy tính?"
-        description={`Máy tính "${revokeTarget?.hostname || revokeTarget?.machine_id || ''}" sẽ bị thu hồi quyền kết nối ngay lập tức và cần ghép nối lại để tiếp tục sử dụng.`}
+        title="Gỡ máy tính này?"
+        description={`Máy "${revokeTarget?.hostname || revokeTarget?.machine_id || ''}" sẽ bị ngắt kết nối. Bạn cần kết nối lại nếu muốn dùng tiếp.`}
         confirmLabel="Gỡ máy tính"
         danger
         loading={revokeDeviceMutation.isPending}
@@ -770,12 +729,56 @@ export function DesktopManagerModal() {
 }
 
 export function QuotaPlanModal() {
-  const { quotaModalOpen, closeQuotaModal, quota } = useAuth()
+  const { quotaModalOpen, closeQuotaModal, quota, user, navigate } = useAuth()
   const q = normalizeQuota(quota)
   const limit = q.dailyApiUnitsLimit > 0 ? q.dailyApiUnitsLimit : 30
-  const totalPct = Math.min(100, Math.round((q.totalApiUnitsUsed / limit) * 100))
-  const tiktokPct = Math.min(100, Math.round((q.tiktokRequestsUsed / limit) * 100))
   const shopeePct = Math.min(100, Math.round((q.shopeeRequestsUsed / limit) * 100))
+  const tiktokPct = Math.min(100, Math.round((q.tiktokRequestsUsed / limit) * 100))
+  const isAdmin = user?.role === 'admin'
+
+  const barTone = (pct: number) =>
+    pct >= 90 ? 'bg-red-500' : pct >= 70 ? 'bg-amber-500' : 'bg-brand'
+
+  const accountsPct = Math.min(
+    100,
+    Math.round((q.shopeeAccountsUsed / Math.max(1, q.maxShopeeAccounts)) * 100)
+  )
+  const channelsPct = Math.min(
+    100,
+    Math.round((q.tiktokChannelsUsed / Math.max(1, q.maxTiktokChannels)) * 100)
+  )
+  const devicesPct = Math.min(
+    100,
+    Math.round((q.desktopDevicesUsed / Math.max(1, q.maxDesktopDevices)) * 100)
+  )
+
+  const planBadgeLabel = /^gói\s+/i.test(q.displayName.trim())
+    ? q.displayName.trim()
+    : `Gói ${q.displayName.trim()}`
+
+  const statusMeta = useMemo(() => {
+    if (q.planExpired) {
+      return { dotClass: 'bg-amber-500', text: 'Đã hết hạn' }
+    }
+    if (!q.planExpiresAt) {
+      return { dotClass: 'bg-emerald-500', text: 'Đang hoạt động · Vĩnh viễn' }
+    }
+    const expMs = new Date(q.planExpiresAt).getTime()
+    if (Number.isNaN(expMs)) {
+      return { dotClass: 'bg-emerald-500', text: 'Đang hoạt động · Vĩnh viễn' }
+    }
+    const diffMs = expMs - Date.now()
+    if (diffMs <= 0) {
+      return { dotClass: 'bg-amber-500', text: 'Đã hết hạn' }
+    }
+    const daysLeft = Math.max(1, Math.ceil(diffMs / 86_400_000))
+    return {
+      dotClass: 'bg-emerald-500',
+      text: `Đang hoạt động · còn ${fmtInt(daysLeft)} ngày`,
+    }
+  }, [q.planExpired, q.planExpiresAt])
+
+  const rawPlanCode = quota?.plan_code || q.planCode
 
   return (
     <Dialog
@@ -783,132 +786,185 @@ export function QuotaPlanModal() {
       onOpenChange={(open) => {
         if (!open) closeQuotaModal()
       }}
-      title="Quota & Gói dịch vụ"
-      description="Theo dõi hạn mức lượt gọi TikTok + Shopee hằng ngày và trần đăng bài của từng tài khoản Shopee."
+      title="Gói dịch vụ"
+      description="Thông tin gói đang dùng và mức sử dụng hôm nay."
       size="md"
       footer={
-        <Button variant="secondary" onClick={closeQuotaModal}>
+        <Button variant="primary" onClick={closeQuotaModal}>
           Đóng
         </Button>
       }
     >
-      <div data-testid="quota-modal" className="flex flex-col gap-4">
+      <div data-testid="quota-modal" className="flex flex-col gap-5">
         {q.planExpired && (
           <div
             data-testid="quota-plan-expired-banner"
-            className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-3 text-[12.5px] text-amber-900"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-[12.5px] text-amber-900"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
             <span>
-              Gói VIP đã hết hạn. Tài khoản hiện áp dụng hạn mức gói Dùng thử (1 acc · 2 bài/ngày/acc · 30 lượt
-              request/ngày); dữ liệu cũ vẫn được giữ nguyên.
+              {rawPlanCode !== 'free'
+                ? 'Gói VIP đã hết hạn, tài khoản đang áp dụng giới hạn gói mặc định. Dữ liệu cũ vẫn được giữ nguyên.'
+                : 'Gói dịch vụ đã hết hạn. Dữ liệu cũ vẫn được giữ nguyên; vui lòng liên hệ hỗ trợ để gia hạn.'}
             </span>
           </div>
         )}
 
-        <div className="flex items-center justify-between rounded-xl border border-line bg-surface-subtle/60 px-4 py-3">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="h-5 w-5 text-brand" />
-            <div>
-              <div className="text-[14px] font-semibold text-ink" data-testid="quota-plan-name">
-                Gói hiện tại: {q.displayName}
-              </div>
-              <div className="text-[12px] text-ink-muted">
-                Hạn sử dụng: {fmtDateOnly(q.planExpiresAt)}
-              </div>
-            </div>
-          </div>
-          <StatusText tone={q.planExpired ? 'warning' : 'success'}>
-            {q.planExpired ? 'Hết hạn VIP' : 'Đang hoạt động'}
-          </StatusText>
-        </div>
-
-        {/* Combined + 2 separate TikTok & Shopee progress bars */}
-        <div className="rounded-xl border border-line bg-surface p-4">
-          <div className="flex items-center justify-between text-[12.5px]">
-            <span className="font-medium text-ink">Tổng lượt gọi TikTok + Shopee hôm nay</span>
+        {/* Thanh trạng thái gói hiện tại */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface-subtle/60 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <span
-              data-testid="quota-total-value"
-              className="font-mono font-semibold text-ink tabular-nums"
+              data-testid="quota-plan-name"
+              className="inline-flex items-center rounded-md border border-brand-border bg-brand-soft px-2.5 py-1 text-[13px] font-semibold text-brand"
             >
-              {fmtInt(q.totalApiUnitsUsed)} / {fmtInt(limit)}
+              {planBadgeLabel}
+            </span>
+            <span
+              data-testid="quota-plan-status"
+              className="inline-flex items-center gap-1.5 text-[13px] text-ink-secondary"
+            >
+              <span className={cn('h-2 w-2 rounded-full', statusMeta.dotClass)} />
+              <span>{statusMeta.text}</span>
             </span>
           </div>
-          <div
-            data-testid="quota-total-bar"
-            className="mt-2 h-2 w-full overflow-hidden rounded-full bg-surface-muted"
-          >
-            <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${totalPct}%` }} />
+
+          {isAdmin && (
+            <button
+              type="button"
+              data-testid="quota-manage-plans-btn"
+              onClick={() => {
+                closeQuotaModal()
+                navigate('admin', { tab: 'plans' })
+              }}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12.5px] font-medium text-brand transition-colors hover:bg-brand-soft"
+            >
+              <span>Quản lý gói</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* Nhóm 1: Hoạt động trong ngày */}
+        <div className="flex flex-col gap-2">
+          <div className="text-[11.5px] font-semibold tracking-wide text-ink-muted uppercase">
+            SỬ DỤNG HÔM NAY{' '}
+            <span className="font-normal normal-case text-ink-muted">(Đặt lại lúc 00:00)</span>
           </div>
 
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="rounded-lg bg-surface-subtle px-3 py-2.5">
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="text-ink-muted">Lượt gọi TikTok hôm nay</span>
-                <span
-                  data-testid="quota-tiktok-value"
-                  className="font-mono font-semibold text-ink tabular-nums"
-                >
-                  {fmtInt(q.tiktokRequestsUsed)}
+          <div className="overflow-hidden rounded-xl border border-line bg-surface">
+            <div className="flex flex-col gap-2 px-4 py-3.5">
+              <div className="flex items-baseline justify-between gap-2 text-[13px]">
+                <span className="font-medium text-ink">Lượt gọi Shopee hôm nay</span>
+                <span className="font-mono text-[13px] font-semibold text-ink tabular-nums">
+                  <span data-testid="quota-total-value">
+                    <span data-testid="quota-shopee-value">{fmtInt(q.shopeeRequestsUsed)}</span> / {fmtInt(limit)}
+                  </span>{' '}
+                  <span className="font-sans text-[12.5px] font-normal text-ink-muted">lượt</span>
                 </span>
               </div>
               <div
-                data-testid="quota-tiktok-bar"
-                className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200"
+                data-testid="quota-total-bar"
+                className="h-2 w-full overflow-hidden rounded-full bg-surface-hover"
               >
                 <div
-                  className="h-full rounded-full bg-slate-800 transition-all"
-                  style={{ width: `${tiktokPct}%` }}
-                />
-              </div>
-            </div>
-
-            <div className="rounded-lg bg-surface-subtle px-3 py-2.5">
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="text-ink-muted">Lượt gọi Shopee hôm nay</span>
-                <span
-                  data-testid="quota-shopee-value"
-                  className="font-mono font-semibold text-ink tabular-nums"
-                >
-                  {fmtInt(q.shopeeRequestsUsed)}
-                </span>
-              </div>
-              <div
-                data-testid="quota-shopee-bar"
-                className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200"
-              >
-                <div
-                  className="h-full rounded-full bg-brand transition-all"
+                  className={`h-full rounded-full transition-all ${barTone(shopeePct)}`}
                   style={{ width: `${shopeePct}%` }}
                 />
               </div>
+              <span data-testid="quota-tiktok-bar" className="sr-only">
+                <span style={{ width: `${tiktokPct}%` }} />
+              </span>
+              <span data-testid="quota-shopee-bar" className="sr-only">
+                <span style={{ width: `${shopeePct}%` }} />
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 divide-x divide-line border-t border-line bg-surface-subtle/35">
+              <div className="px-4 py-3">
+                <div className="text-[12px] text-ink-muted">Số bài đăng tối đa</div>
+                <div className="mt-0.5 text-[13px] font-semibold text-ink">
+                  <span className="font-mono tabular-nums" data-testid="quota-limit-publish">
+                    {fmtInt(q.dailyPublishPerAccount)}
+                  </span>{' '}
+                  <span className="font-normal text-ink-secondary">bài / TK / ngày</span>
+                </div>
+              </div>
+
+              <div className="px-4 py-3">
+                <div className="text-[12px] text-ink-muted">Lượt quét TikTok hôm nay</div>
+                <div className="mt-0.5 text-[13px] font-semibold text-ink">
+                  <span className="font-mono tabular-nums" data-testid="quota-tiktok-value">
+                    {fmtInt(q.tiktokRequestsUsed)}
+                  </span>{' '}
+                  <span className="font-normal text-ink-secondary">lượt</span>
+                </div>
+              </div>
             </div>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5 text-[12.5px] sm:grid-cols-4">
-          <div className="rounded-lg border border-line px-3 py-2">
-            <div className="text-[11.5px] text-ink-muted">Acc Shopee</div>
-            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-accounts">
-              {fmtInt(q.shopeeAccountsUsed)} / {fmtInt(q.maxShopeeAccounts)}
-            </div>
+        {/* Nhóm 2: Giới hạn sử dụng */}
+        <div className="flex flex-col gap-2.5">
+          <div className="text-[11.5px] font-semibold tracking-wide text-ink-muted uppercase">
+            GIỚI HẠN SỬ DỤNG
           </div>
-          <div className="rounded-lg border border-line px-3 py-2">
-            <div className="text-[11.5px] text-ink-muted">Bài/ngày/acc</div>
-            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-publish">
-              {fmtInt(q.dailyPublishPerAccount)}
+
+          <div className="flex flex-col gap-2.5">
+            <div className="grid grid-cols-[148px_1fr_auto] items-center gap-3 text-[13px]">
+              <div className="flex items-center gap-2 text-ink-secondary">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-muted" />
+                <span>Tài khoản Shopee</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
+                <div
+                  className={`h-full rounded-full transition-all ${barTone(accountsPct)}`}
+                  style={{ width: `${accountsPct}%` }}
+                />
+              </div>
+              <div className="min-w-[118px] text-right font-mono text-[12.5px] font-semibold text-ink tabular-nums">
+                <span data-testid="quota-limit-accounts">
+                  {fmtInt(q.shopeeAccountsUsed)} / {fmtInt(q.maxShopeeAccounts)}
+                </span>{' '}
+                <span className="font-sans font-normal text-ink-muted">tài khoản</span>
+              </div>
             </div>
-          </div>
-          <div className="rounded-lg border border-line px-3 py-2">
-            <div className="text-[11.5px] text-ink-muted">Kênh TikTok</div>
-            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-channels">
-              {fmtInt(q.tiktokChannelsUsed)} / {fmtInt(q.maxTiktokChannels)}
+
+            <div className="grid grid-cols-[148px_1fr_auto] items-center gap-3 text-[13px]">
+              <div className="flex items-center gap-2 text-ink-secondary">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-muted" />
+                <span>Kênh TikTok</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
+                <div
+                  className={`h-full rounded-full transition-all ${barTone(channelsPct)}`}
+                  style={{ width: `${channelsPct}%` }}
+                />
+              </div>
+              <div className="min-w-[118px] text-right font-mono text-[12.5px] font-semibold text-ink tabular-nums">
+                <span data-testid="quota-limit-channels">
+                  {fmtInt(q.tiktokChannelsUsed)} / {fmtInt(q.maxTiktokChannels)}
+                </span>{' '}
+                <span className="font-sans font-normal text-ink-muted">kênh</span>
+              </div>
             </div>
-          </div>
-          <div className="rounded-lg border border-line px-3 py-2">
-            <div className="text-[11.5px] text-ink-muted">PC kết nối</div>
-            <div className="font-mono font-semibold text-ink tabular-nums" data-testid="quota-limit-devices">
-              {fmtInt(q.desktopDevicesUsed)} / {fmtInt(q.maxDesktopDevices)}
+
+            <div className="grid grid-cols-[148px_1fr_auto] items-center gap-3 text-[13px]">
+              <div className="flex items-center gap-2 text-ink-secondary">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ink-muted" />
+                <span>Máy tính kết nối</span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
+                <div
+                  className={`h-full rounded-full transition-all ${barTone(devicesPct)}`}
+                  style={{ width: `${devicesPct}%` }}
+                />
+              </div>
+              <div className="min-w-[118px] text-right font-mono text-[12.5px] font-semibold text-ink tabular-nums">
+                <span data-testid="quota-limit-devices">
+                  {fmtInt(q.desktopDevicesUsed)} / {fmtInt(q.maxDesktopDevices)}
+                </span>{' '}
+                <span className="font-sans font-normal text-ink-muted">máy</span>
+              </div>
             </div>
           </div>
         </div>
@@ -941,7 +997,7 @@ export function ChangePasswordModal() {
       return
     }
     if (newPassword !== confirmPassword) {
-      setErrorMsg('Xác nhận mật khẩu mới không khớp.')
+      setErrorMsg('Mật khẩu nhập lại không khớp.')
       return
     }
     try {
@@ -967,7 +1023,7 @@ export function ChangePasswordModal() {
         if (!open) handleClose()
       }}
       title="Đổi mật khẩu"
-      description="Đổi mật khẩu sẽ tự động đăng xuất toàn bộ các phiên đăng nhập trên thiết bị khác."
+      description="Sau khi đổi mật khẩu, các thiết bị khác sẽ tự động đăng xuất."
       size="sm"
     >
       <form
@@ -992,30 +1048,33 @@ export function ChangePasswordModal() {
             required
             autoComplete="current-password"
             data-testid="change-password-current"
+            placeholder="Nhập mật khẩu hiện tại"
             value={currentPassword}
             onChange={(e) => setCurrentPassword(e.target.value)}
           />
         </FormField>
 
-        <FormField label="Mật khẩu mới" required hint="Tối thiểu 8 ký tự và khác mật khẩu cũ">
+        <FormField label="Mật khẩu mới" required hint="Ít nhất 8 ký tự">
           <Input
             type="password"
             required
             minLength={8}
             autoComplete="new-password"
             data-testid="change-password-new"
+            placeholder="Nhập mật khẩu mới"
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
           />
         </FormField>
 
-        <FormField label="Xác nhận mật khẩu mới" required>
+        <FormField label="Nhập lại mật khẩu mới" required>
           <Input
             type="password"
             required
             minLength={8}
             autoComplete="new-password"
             data-testid="change-password-confirm"
+            placeholder="Nhập lại mật khẩu mới"
             value={confirmPassword}
             onChange={(e) => setConfirmPassword(e.target.value)}
           />
@@ -1032,7 +1091,7 @@ export function ChangePasswordModal() {
             data-testid="change-password-submit"
           >
             <KeyRound className="h-3.5 w-3.5" />
-            <span>Cập nhật mật khẩu</span>
+            <span>Đổi mật khẩu</span>
           </Button>
         </div>
       </form>

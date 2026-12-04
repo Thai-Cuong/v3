@@ -26,7 +26,7 @@ class LibraryVideoItem(BaseModel):
     description: str = ""
     duration_sec: int = 0
     cover_url: str = ""
-    play_url: str = ""
+    has_playable_url: bool = False
     views: int = 0
     likes: int = 0
     comments: int = 0
@@ -58,8 +58,7 @@ class RefreshVideoUrlRequest(BaseModel):
 
 class RefreshVideoUrlResponse(BaseModel):
     video_id: str
-    play_url: str
-    play_api_url: str = ""
+    has_playable_url: bool = False
     http_status: int = 302
     followed_redirects: bool = False
     cover_url: str = ""

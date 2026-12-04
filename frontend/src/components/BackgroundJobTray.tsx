@@ -4,89 +4,125 @@ import {
   AlertCircle,
   ArrowRight,
   CheckCircle2,
+  Clock,
   Loader2,
   Trash2,
 } from 'lucide-react'
-import { useEventsSummary } from '@/api/queries/system'
+import { useTasksList } from '@/api/queries/system'
 import { useAuth, type BackgroundJobItem } from '@/shared/authContext'
 import { cn, fmtRelativeTime } from '@/shared/format'
 
+type TrayTab = 'queued' | 'running' | 'done'
+
 export function BackgroundJobTray() {
-  const { user, backgroundJobs, clearFinishedJobs, navigate } = useAuth()
+  const { user, backgroundJobs, syncServerTasks, clearFinishedJobs, navigate } = useAuth()
   const [open, setOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState<TrayTab>('running')
   const containerRef = useRef<HTMLDivElement>(null)
+  const prevOpenRef = useRef(false)
 
-  const summaryQuery = useEventsSummary(Boolean(user))
-  const activeSummary = summaryQuery.data?.active_tasks
+  // Single Source of Truth: hydrate all 3 tabs (queued / running / done / error) from GET /api/v3/tasks
+  const tasksQuery = useTasksList(Boolean(user))
+  useEffect(() => {
+    const serverItems = tasksQuery.data?.items
+    if (!Array.isArray(serverItems)) return
+    const normalized: BackgroundJobItem[] = serverItems.map((t) => ({
+      id: t.id,
+      kind: t.kind,
+      label: t.label,
+      detail: t.detail,
+      status: t.status,
+      progress: typeof t.progress === 'number' ? Math.max(0, Math.min(100, Math.round(t.progress))) : 0,
+      updatedAt: t.updated_at || new Date().toISOString(),
+      updatedMs:
+        typeof t.updated_ms === 'number' && t.updated_ms > 0
+          ? t.updated_ms
+          : Date.parse(t.updated_at || '') || Date.now(),
+    }))
+    syncServerTasks(normalized, tasksQuery.dataUpdatedAt || Date.now())
+  }, [tasksQuery.data, tasksQuery.dataUpdatedAt, syncServerTasks])
 
-  // Combine live WebSocket jobs with real server-side active counts from /api/v3/events/summary
-  const mergedJobs = useMemo<BackgroundJobItem[]>(() => {
-    const list = [...backgroundJobs]
-    if (activeSummary) {
-      const hasLiveDownload = list.some(
-        (j) => (j.kind === 'download' || j.kind === 'pipeline') && j.status === 'running'
-      )
-      const hasLiveMix = list.some(
-        (j) => (j.kind === 'mix' || j.kind === 'pipeline') && j.status === 'running'
-      )
-      const hasLivePublish = list.some((j) => j.kind === 'publish' && j.status === 'running')
+  const queuedJobs = useMemo(
+    () => backgroundJobs.filter((j) => j.status === 'queued'),
+    [backgroundJobs]
+  )
+  const runningJobs = useMemo(
+    () => backgroundJobs.filter((j) => j.status === 'running'),
+    [backgroundJobs]
+  )
+  const finishedJobs = useMemo(
+    () => backgroundJobs.filter((j) => j.status === 'done' || j.status === 'error'),
+    [backgroundJobs]
+  )
 
-      if (activeSummary.downloads_active > 0 && !hasLiveDownload) {
-        list.unshift({
-          id: 'summary_downloads',
-          kind: 'download',
-          label: `Đang tải ${activeSummary.downloads_active} video MP4`,
-          detail: 'Đang tải về máy tính qua ứng dụng ShopeeVideo',
-          status: 'running',
-          progress: 50,
-          updatedAt: new Date().toISOString(),
-        })
-      }
-      if (activeSummary.mix_active > 0 && !hasLiveMix) {
-        list.unshift({
-          id: 'summary_mix',
-          kind: 'mix',
-          label: `Đang Mix ${activeSummary.mix_active} video`,
-          detail: 'Đang xử lý video trên máy tính',
-          status: 'running',
-          progress: 60,
-          updatedAt: new Date().toISOString(),
-        })
-      }
-      if (activeSummary.publish_running > 0 && !hasLivePublish) {
-        list.unshift({
-          id: 'summary_publish',
-          kind: 'publish',
-          label: `Đang đăng ${activeSummary.publish_running} bài Shopee`,
-          detail: 'Đang tải lên và xuất bản video',
-          status: 'running',
-          progress: 70,
-          updatedAt: new Date().toISOString(),
-        })
+  const queuedCount = queuedJobs.length
+  const runningCount = runningJobs.length
+  const finishedCount = finishedJobs.length
+  const errorCount = useMemo(
+    () => finishedJobs.filter((j) => j.status === 'error').length,
+    [finishedJobs]
+  )
+
+  // Smart auto-tab selection whenever the popover opens (never overrides manual clicks while open)
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      if (runningCount > 0) {
+        setActiveTab('running')
+      } else if (queuedCount > 0) {
+        setActiveTab('queued')
+      } else if (finishedCount > 0) {
+        setActiveTab('done')
+      } else {
+        setActiveTab('running')
       }
     }
-    return list
-  }, [backgroundJobs, activeSummary])
-
-  const runningJobs = useMemo(
-    () => mergedJobs.filter((j) => j.status === 'running'),
-    [mergedJobs]
-  )
-  const runningCount = runningJobs.length
-  const errorCount = useMemo(
-    () => mergedJobs.filter((j) => j.status === 'error').length,
-    [mergedJobs]
-  )
+    prevOpenRef.current = open
+  }, [open, runningCount, queuedCount, finishedCount])
 
   const headerLabel = useMemo(() => {
-    if (runningCount === 0) {
-      return mergedJobs.length > 0 ? `Tác vụ (${mergedJobs.length})` : 'Tiến trình'
-    }
-    if (runningCount === 1) {
+    if (runningCount === 1 && queuedCount === 0) {
       return `Đang chạy · ${runningJobs[0].progress}%`
     }
-    return `Đang chạy (${runningCount})`
-  }, [runningCount, runningJobs, mergedJobs.length])
+    if (runningCount > 0 && queuedCount > 0) {
+      return `Đang chạy (${runningCount}) · ${queuedCount} chờ`
+    }
+    if (runningCount > 1) {
+      return `Đang chạy (${runningCount})`
+    }
+    if (queuedCount > 0) {
+      return `Chờ xử lý (${queuedCount})`
+    }
+    if (errorCount > 0) {
+      return `Tiến trình · ${errorCount} lỗi`
+    }
+    return 'Tiến trình'
+  }, [runningCount, queuedCount, errorCount, runningJobs])
+
+  const summaryStatusText = useMemo(() => {
+    if (runningCount > 0 || queuedCount > 0) {
+      const parts: string[] = []
+      if (runningCount > 0) parts.push(`${runningCount} đang xử lý`)
+      if (queuedCount > 0) parts.push(`${queuedCount} chờ`)
+      return parts.join(' · ')
+    }
+    if (errorCount > 0) {
+      return `${errorCount} tác vụ lỗi`
+    }
+    if (finishedCount > 0) {
+      return `${finishedCount} đã xong`
+    }
+    return 'Nhàn rỗi'
+  }, [runningCount, queuedCount, errorCount, finishedCount])
+
+  const visibleJobs =
+    activeTab === 'queued' ? queuedJobs : activeTab === 'running' ? runningJobs : finishedJobs
+
+  const emptyMessage =
+    activeTab === 'queued'
+      ? 'Không có tác vụ nào đang xếp hàng chờ xử lý.'
+      : activeTab === 'running'
+        ? 'Hiện không có tác vụ nào đang chạy.'
+        : 'Chưa có tác vụ nào hoàn thành.'
 
   useEffect(() => {
     if (!open) return
@@ -106,6 +142,12 @@ export function BackgroundJobTray() {
     }
   }, [open])
 
+  const tabs: { key: TrayTab; label: string; count: number; hasError?: boolean }[] = [
+    { key: 'queued', label: 'Chờ xử lý', count: queuedCount },
+    { key: 'running', label: 'Đang xử lý', count: runningCount },
+    { key: 'done', label: 'Hoàn thành', count: finishedCount, hasError: errorCount > 0 },
+  ]
+
   return (
     <div ref={containerRef} className="relative" data-testid="background-job-tray">
       <button
@@ -113,65 +155,117 @@ export function BackgroundJobTray() {
         data-testid="background-job-tray-trigger"
         onClick={() => setOpen((v) => !v)}
         className={cn(
-          'inline-flex h-8 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-2.5 text-[12.5px] font-medium transition-colors sm:min-w-[118px]',
+          'inline-flex h-8 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg border px-2.5 text-[12.5px] font-medium transition-colors sm:min-w-[126px]',
           runningCount > 0
             ? 'border-brand/40 bg-brand-soft/60 text-brand'
-            : errorCount > 0
-              ? 'border-red-200 bg-red-50 text-red-700'
-              : 'border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink'
+            : queuedCount > 0
+              ? 'border-amber-200 bg-amber-50 text-amber-800'
+              : errorCount > 0
+                ? 'border-red-200 bg-red-50 text-red-700'
+                : 'border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink'
         )}
       >
         {runningCount > 0 ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />
+        ) : queuedCount > 0 ? (
+          <Clock className="h-3.5 w-3.5 text-amber-600" />
+        ) : errorCount > 0 ? (
+          <AlertCircle className="h-3.5 w-3.5 text-red-600" />
         ) : (
           <Activity className="h-3.5 w-3.5 text-ink-muted" />
         )}
         <span className="hidden font-mono tabular-nums sm:inline">{headerLabel}</span>
-        {runningCount > 0 && (
-          <span
-            data-testid="background-job-tray-badge"
-            className="rounded-full bg-brand px-1.5 py-0.2 font-mono text-[10.5px] font-bold text-white"
-          >
-            {runningCount}
-          </span>
-        )}
       </button>
 
       {open && (
         <div
           data-testid="background-job-tray-popover"
-          className="absolute right-0 top-10 z-50 w-[390px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-line bg-surface shadow-xl"
+          className="absolute right-0 top-10 z-50 w-[420px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-line bg-surface shadow-xl"
         >
-          <div className="flex items-center justify-between border-b border-line px-4 py-2.5">
-            <div>
-              <div className="text-[13px] font-semibold text-ink">Tiến trình chạy nền</div>
-              <div className="text-[11.5px] text-ink-muted">
-                Cập nhật thời gian thực từ máy chủ &amp; ứng dụng máy tính
-              </div>
-            </div>
-            {backgroundJobs.some((j) => j.status !== 'running') && (
-              <button
-                type="button"
-                data-testid="background-job-tray-clear"
-                onClick={clearFinishedJobs}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-ink-muted hover:bg-surface-subtle hover:text-ink"
-              >
-                <Trash2 className="h-3 w-3" />
-                Dọn xong
-              </button>
-            )}
+          {/* Row 1: Title + concise live summary */}
+          <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+            <div className="text-[13px] font-semibold text-ink">Tiến trình</div>
+            <span
+              data-testid="background-job-tray-summary"
+              className={cn(
+                'text-[11.5px] font-medium tabular-nums',
+                runningCount > 0
+                  ? 'text-brand'
+                  : queuedCount > 0
+                    ? 'text-amber-700'
+                    : errorCount > 0
+                      ? 'text-red-600'
+                      : 'text-ink-muted'
+              )}
+            >
+              {summaryStatusText}
+            </span>
           </div>
 
-          <div className="max-h-[360px] divide-y divide-line-subtle overflow-y-auto">
-            {mergedJobs.length === 0 ? (
+          {/* Row 2: 3 equal-width tabs (Option B) */}
+          <div
+            role="tablist"
+            aria-label="Phân loại tiến trình"
+            className="grid grid-cols-3 gap-1 border-b border-line bg-surface-subtle/50 p-1.5"
+          >
+            {tabs.map((tab) => {
+              const selected = activeTab === tab.key
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  data-testid={`tray-tab-${tab.key}`}
+                  onClick={() => setActiveTab(tab.key)}
+                  className={cn(
+                    'flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[12px] transition-colors',
+                    selected
+                      ? 'border border-line/80 bg-surface font-semibold text-ink shadow-xs'
+                      : 'border border-transparent font-medium text-ink-secondary hover:bg-surface/60 hover:text-ink'
+                  )}
+                >
+                  <span className="truncate">{tab.label}</span>
+                  <span
+                    className={cn(
+                      'inline-flex min-w-[18px] items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10.5px] leading-none tabular-nums',
+                      tab.key === 'running' && tab.count > 0
+                        ? 'bg-brand-soft text-brand'
+                        : tab.key === 'queued' && tab.count > 0
+                          ? 'bg-amber-100 text-amber-800'
+                          : tab.hasError
+                            ? 'bg-red-100 text-red-700'
+                            : 'bg-surface-muted text-ink-muted'
+                    )}
+                  >
+                    {tab.count}
+                  </span>
+                  {tab.hasError && (
+                    <span
+                      aria-label={`${errorCount} lỗi`}
+                      title={`${errorCount} tác vụ gặp lỗi`}
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500"
+                    />
+                  )}
+                </button>
+              )
+            })}
+          </div>
+
+          {/* Row 3: Scrollable list for active tab */}
+          <div className="max-h-[340px] divide-y divide-line-subtle overflow-y-auto">
+            {visibleJobs.length === 0 ? (
               <div className="px-4 py-8 text-center text-[12.5px] text-ink-muted">
-                Chưa có tác vụ chạy nền nào trong phiên làm việc này.
+                {emptyMessage}
               </div>
             ) : (
-              mergedJobs.map((job) => (
+              visibleJobs.map((job) => (
                 <div key={job.id} className="space-y-1.5 px-4 py-3" data-testid={`tray-job-${job.id}`}>
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
+                      {job.status === 'queued' && (
+                        <Clock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      )}
                       {job.status === 'running' && (
                         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-brand" />
                       )}
@@ -183,14 +277,32 @@ export function BackgroundJobTray() {
                       )}
                       <span className="truncate text-[13px] font-semibold text-ink">{job.label}</span>
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] text-ink-faint tabular-nums">
+                    <span
+                      className={cn(
+                        'shrink-0 font-mono text-[11px] tabular-nums',
+                        job.status === 'queued'
+                          ? 'text-amber-700'
+                          : job.status === 'error'
+                            ? 'text-red-600'
+                            : 'text-ink-faint'
+                      )}
+                    >
                       {job.status === 'running'
                         ? `${job.progress}%`
-                        : fmtRelativeTime(job.updatedAt)}
+                        : job.status === 'queued'
+                          ? 'Đang chờ'
+                          : fmtRelativeTime(job.updatedAt)}
                     </span>
                   </div>
 
-                  <div className="text-[12px] text-ink-secondary">{job.detail}</div>
+                  <div
+                    className={cn(
+                      'text-[12px] leading-snug',
+                      job.status === 'error' ? 'text-red-700' : 'text-ink-secondary'
+                    )}
+                  >
+                    {job.detail}
+                  </div>
 
                   {job.status === 'running' && (
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
@@ -205,10 +317,19 @@ export function BackgroundJobTray() {
             )}
           </div>
 
+          {/* Row 4: Footer — left: Clear finished (Hoàn thành only), right: View Logs */}
           <div className="flex items-center justify-between border-t border-line bg-surface-subtle/40 px-4 py-2">
-            <span className="text-[11.5px] text-ink-muted">
-              Hẹn giờ đăng: {activeSummary?.publish_scheduled ?? 0}
-            </span>
+            <button
+              type="button"
+              data-testid="background-job-tray-clear"
+              disabled={finishedCount === 0}
+              onClick={clearFinishedJobs}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-muted"
+            >
+              <Trash2 className="h-3 w-3" />
+              Xóa đã xong
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -217,7 +338,7 @@ export function BackgroundJobTray() {
               }}
               className="inline-flex items-center gap-1 text-[12px] font-semibold text-brand hover:underline"
             >
-              Xem Nhật ký <ArrowRight className="h-3 w-3" />
+              Xem nhật ký <ArrowRight className="h-3 w-3" />
             </button>
           </div>
         </div>

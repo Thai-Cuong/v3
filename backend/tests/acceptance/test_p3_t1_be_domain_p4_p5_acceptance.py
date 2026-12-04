@@ -926,11 +926,20 @@ async def test_r1_tc_4_1_crawl_4_cookies_302_location_fallback_cookie_and_quota_
     assert ref_body["http_status"] == 302
     assert ref_body["followed_redirects"] is False
     assert ref_body["refreshed_via"] == "video_page"
-    assert ref_body["play_url"] == f"https://v19-web-newkey.tiktokcdn.com/nowm/{VID_64_A}.mp4?tk=ok"
+    # Wave 8 Pillar 1: play_url / play_api_url are kept strictly server-side (never returned to browser)
+    assert "play_url" not in ref_body
+    assert "play_api_url" not in ref_body
+    assert ref_body["has_playable_url"] is True
 
-    # Verify `usage_daily.tiktok_requests_used == 6` and 6 ledger entries
+    # Verify `usage_daily.tiktok_requests_used == 6`, 6 ledger entries, and DB play_url updated server-side
     db_session.expire_all()
     async with with_tenant_tx(db_session, user.id):
+        db_vid = (
+            await db_session.execute(
+                select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == VID_64_A)
+            )
+        ).scalar_one()
+        assert db_vid.play_url == f"https://v19-web-newkey.tiktokcdn.com/nowm/{VID_64_A}.mp4?tk=ok"
         ud = (
             await db_session.execute(
                 select(UsageDaily).where(UsageDaily.user_id == user.id, UsageDaily.usage_date == vn_today())
@@ -1096,13 +1105,13 @@ async def test_r1_tc_5_1_and_5_2_h2_search_body_envelope_cdn_crop_redis_cache_an
     assert tbl_data["total"] == 25
     assert len(tbl_data["items"]) == 20
 
-    # SSRF guard on `image_url`: IMDS / loopback URLs MUST be blocked with HTTP 400!
+    # Wave 8 Pillar 1: arbitrary standalone `image_url` (including IMDS SSRF probe) is rejected at schema layer (422)!
     ssrf_img_res = await client.post(
         "/api/v3/matching/search",
         headers=headers,
         json={"mode": "image", "image_url": "http://169.254.169.254/latest/meta-data/"},
     )
-    assert ssrf_img_res.status_code == 400
+    assert ssrf_img_res.status_code == 422
 
     # 1. Hybrid search using `product_id` + normalized `crop_box` (WITHOUT `image_b64` -> fetches `tp.images_json[0]`,
     # crops 400x300 -> 200x150 JPEG, uploads to `sv.shopee.vn/api/v2/biz/file/image` -> `CDN_FILE_ID`, calls `bbox` +
@@ -1171,11 +1180,25 @@ async def test_r1_tc_5_1_and_5_2_h2_search_body_envelope_cdn_crop_redis_cache_an
         assert ud_after_s2.shopee_requests_used == quota_after_miss
     await db_session.commit()
 
-    # 3. Commission refresh with 25 items -> 2 batches (20 + 5) via Group 1 SIGNED_MOBILE (2 Qiling signs per AUD-010!)
+    # 3. Commission refresh with 25 owned items -> 2 batches (20 + 5) via Group 1 SIGNED_MOBILE (2 Qiling signs per AUD-010!)
     comm_items = [
         {"item_id": str(SP_ITEM_64_BASE + 100 + idx), "shop_id": str(SP_SHOP_64_BASE + 200 + idx)}
         for idx in range(25)
     ]
+    async with with_tenant_tx(db_session, user.id):
+        for ci in comm_items:
+            db_session.add(
+                ShopeeProduct(
+                    user_id=user.id,
+                    external_id=f"{ci['shop_id']}:{ci['item_id']}",
+                    shop_id=ci["shop_id"],
+                    item_id=ci["item_id"],
+                    title="Seeded Comm Item",
+                    price_vnd=120000,
+                )
+            )
+        await db_session.flush()
+    await db_session.commit()
     comm_res = await client.post(
         "/api/v3/matching/refresh-commissions",
         headers=headers,

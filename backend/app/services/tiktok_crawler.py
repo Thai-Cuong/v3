@@ -50,6 +50,14 @@ TIKTOK_OEC_IMAGE_SUFFIX = "~tplv-aphluv4xwc-resize-jpeg:800:800.jpeg"
 MAX_PRODUCT_IMAGES = 9
 
 
+VALID_TIKTOK_HANDLE_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+
+
+def is_valid_tiktok_handle(handle: str) -> bool:
+    """Return True if `handle` contains only ASCII letters, digits, dots, underscores, or hyphens."""
+    return bool(handle and VALID_TIKTOK_HANDLE_RE.fullmatch(handle))
+
+
 def normalize_tiktok_handle(raw: str) -> str:
     """Normalize `@handle` or full `https://www.tiktok.com/@handle/...` URL into clean handle."""
     s = raw.strip()
@@ -432,6 +440,9 @@ class CrawlChannelSummary:
     new_videos: int = 0
     updated_videos: int = 0
     products_found: int = 0
+    crawl_status: str = "COMPLETED"
+    crawl_error: str = ""
+    crawled_video_ids: list[str] = field(default_factory=list)
     set_cookies: list[str] = field(default_factory=list)
     cookies: dict[str, str] = field(default_factory=dict)
 
@@ -472,15 +483,16 @@ class TiktokCrawlerService:
             units=1,
         )
         try:
+            # Wave 8 Pillar 1: Hard-lock TikTok egress to PC Tunnel (zero VPS IP fallback)
             resp = await self._egress.request(
                 user_id=user.id,
-                egress_mode=egress_mode,
+                egress_mode="pc_tunnel",
                 method=method,
                 url=url,
                 headers=headers,
                 body_bytes=None,
                 tls_profile="standard",
-                proxy_url=proxy_url,
+                proxy_url=None,
                 target_machine_id=target_machine_id,
                 follow_redirects=follow_redirects,
                 timeout_sec=timeout_sec,
@@ -1190,6 +1202,23 @@ class TiktokCrawlerService:
                     await session.execute(link_stmt)
 
             # Update channel metadata
+            has_valid_user_info = bool(
+                user_info
+                and (
+                    _str_id(user_info.get("id"))
+                    or str(user_info.get("uniqueId") or "").strip()
+                    or str(user_info.get("nickname") or "").strip()
+                )
+            )
+            if not has_valid_user_info and not sec_uid and not first_video_id:
+                final_crawl_status = "FAILED"
+                final_crawl_error = (
+                    f"Không tìm thấy kênh TikTok @{channel.handle} hoặc kênh chưa có video công khai."
+                )
+            else:
+                final_crawl_status = "COMPLETED"
+                final_crawl_error = ""
+
             db_ch = await session.get(TiktokChannel, channel.id)
             if db_ch is not None:
                 if sec_uid:
@@ -1217,8 +1246,8 @@ class TiktokCrawlerService:
                     db_ch.heart_count = _safe_int(user_info.get("heartCount"), db_ch.heart_count)
                 if user_info.get("videoCount") is not None:
                     db_ch.profile_video_count = _safe_int(user_info.get("videoCount"), db_ch.profile_video_count)
-                db_ch.crawl_status = "COMPLETED"
-                db_ch.crawl_error = ""
+                db_ch.crawl_status = final_crawl_status
+                db_ch.crawl_error = final_crawl_error
                 db_ch.last_crawl_count = len(filtered_items)
                 db_ch.last_new_videos = new_videos
                 db_ch.last_updated_videos = updated_videos
@@ -1237,6 +1266,9 @@ class TiktokCrawlerService:
             new_videos=new_videos,
             updated_videos=updated_videos,
             products_found=len(product_ids_seen),
+            crawl_status=final_crawl_status,
+            crawl_error=final_crawl_error,
+            crawled_video_ids=[_str_id(it["video_id"]) for it in filtered_items if _str_id(it.get("video_id"))],
             set_cookies=collected_set_cookies,
             cookies=merged_cookies,
         )

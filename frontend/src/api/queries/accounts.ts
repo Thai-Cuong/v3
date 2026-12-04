@@ -52,6 +52,17 @@ export interface BulkDeleteAccountVideosResponse {
   failed_count: number
 }
 
+export interface AccountCheckIpResponse {
+  ok: boolean
+  egress_mode: 'pc_tunnel' | 'proxy'
+  ip: string
+  country: string
+  isp: string
+  latency_ms?: number | null
+  desktop_offline: boolean
+  error: string
+}
+
 export interface AccountVideosQueryOptions {
   pageContext?: string
   limit?: number
@@ -439,5 +450,33 @@ export function useAccountCookie() {
   return useMutation<AccountCookieResponse, Error, string>({
     mutationFn: (accountId) =>
       apiRequest<AccountCookieResponse>(`/accounts/${encodeURIComponent(accountId)}/cookie`),
+  })
+}
+
+export function useCheckAccountIp() {
+  const qc = useQueryClient()
+  return useMutation<AccountCheckIpResponse, Error, string>({
+    mutationFn: (accountId) =>
+      apiRequest<AccountCheckIpResponse>(`/accounts/${encodeURIComponent(accountId)}/check-ip`, {
+        method: 'POST',
+      }),
+    onSuccess: (data, accountId) => {
+      if (data.ok && data.ip) {
+        qc.setQueryData<AccountDetailResponse>(ACCOUNTS_QUERY_KEYS.detail(accountId), (prev) => {
+          if (!prev) return prev
+          return {
+            ...prev,
+            account: {
+              ...prev.account,
+              proxy_ip: data.ip,
+              proxy_isp: data.isp || prev.account.proxy_isp,
+              proxy_country: data.country || prev.account.proxy_country,
+              proxy_latency_ms: data.latency_ms ?? prev.account.proxy_latency_ms,
+            },
+          }
+        })
+        void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.list })
+      }
+    },
   })
 }

@@ -13,9 +13,10 @@ from typing import Any
 from sqlalchemy import delete, or_, select
 
 from app.core.database import with_tenant_tx
-from app.core.errors import AppError
+from app.core.errors import AppError, ErrorCode
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokVideo
+from app.services.activity_log import log_activity
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.tunnel_proxy_client import get_action_timeouts
 
@@ -38,7 +39,7 @@ class TunnelOfflineError(AppError):
     def __init__(self, message: str, *, machine_id: str | None = None) -> None:
         super().__init__(
             status_code=503,
-            code="DESKTOP_OFFLINE",
+            code=ErrorCode.DESKTOP_OFFLINE,
             message=message,
             details={"machine_id": machine_id} if machine_id else {},
         )
@@ -100,12 +101,6 @@ class TunnelHub:
         if hostname:
             self._known_hostnames[key] = hostname
 
-        existing = self._connections.pop(key, None)
-        if existing is not None:
-            self._fail_pending(existing, TunnelOfflineError("Kết nối máy tính đã được thay thế bởi phiên mới.", machine_id=machine_id))
-            with suppress(Exception):
-                await existing.websocket.close(code=4009, reason="Replaced by newer connection")
-
         conn = DesktopConnection(
             user_id=uid,
             machine_id=machine_id,
@@ -114,7 +109,16 @@ class TunnelHub:
             preview_token=preview_token,
             preview_addr=preview_addr,
         )
+        # Register new connection BEFORE closing old socket so old socket's finally-block sees is_online=True
+        existing = self._connections.get(key)
         self._connections[key] = conn
+        if existing is not None:
+            self._fail_pending(
+                existing,
+                TunnelOfflineError("Kết nối máy tính đã được thay thế bởi phiên mới.", machine_id=machine_id),
+            )
+            with suppress(Exception):
+                await existing.websocket.close(code=4009, reason="Replaced by newer session")
         return conn
 
     def unregister(
@@ -221,7 +225,7 @@ class TunnelHub:
         ]
         if not candidates:
             raise TunnelOfflineError(
-                "Không có máy tính ShopeeVideo.exe nào đang trực tuyến.",
+                "App máy tính chưa kết nối. Hãy mở ShopeeVideo.exe.",
             )
         # Prefer the earliest-connected stable primary machine
         candidates.sort(key=lambda c: c.connected_at)
@@ -270,7 +274,6 @@ class TunnelHub:
         try:
             response = await asyncio.wait_for(fut, timeout=effective_timeout)
         except TimeoutError as exc:
-            conn.pending.pop(rpc_id, None)
             raise TunnelRpcError(
                 f"Lệnh '{action}' gửi tới máy tính {conn.hostname} quá thời gian ({effective_timeout:.0f}s).",
                 status_code=504,
@@ -278,6 +281,8 @@ class TunnelHub:
                 action=action,
                 machine_id=conn.machine_id,
             ) from exc
+        finally:
+            conn.pending.pop(rpc_id, None)
 
         if not response.get("ok"):
             err_text = str(response.get("error") or f"Lệnh '{action}' thất bại trên máy tính.")
@@ -424,6 +429,19 @@ class TunnelHub:
             "demoted_videos": demoted_videos,
         }
         await rt_hub.emit(uid, "library.synced", summary)
+        if missing_ids or demoted_videos > 0:
+            await log_activity(
+                uid_uuid,
+                area="system",
+                level="WARNING",
+                action_status="SYNCED",
+                message=(
+                    f"Đồng bộ máy tính {machine_id}: phát hiện thiếu {len(missing_ids)} tệp video, "
+                    f"đã hạ trạng thái {demoted_videos} video về chưa tải."
+                ),
+                session_factory=session_factory,
+                realtime=rt_hub,
+            )
         return summary
 
     async def disconnect_machine(self, user_id: str | uuid.UUID, machine_id: str) -> bool:

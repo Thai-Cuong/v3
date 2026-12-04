@@ -8,7 +8,7 @@ import type { ShopeeAccountRow } from '@/api/queries/accounts'
 import { AppShell } from '@/components/AppShell'
 import AccountsPage from '@/pages/AccountsPage'
 import AccountDetailDrawer from '@/pages/accounts/AccountDetailDrawer'
-import { formatAccountApiError } from '@/pages/accounts/AccountFormModal'
+import { formatAccountApiError, parseBulkAccountLine } from '@/pages/accounts/AccountFormModal'
 import { AuthProvider } from '@/shared/authContext'
 import {
   buildLocalMediaUrl,
@@ -68,7 +68,6 @@ function makeAccount(overrides: Partial<ShopeeAccountRow> = {}): ShopeeAccountRo
     shop_id: '55501',
     affiliate_id: 'aff_01',
     avatar_url: '',
-    group_name: 'Gia dụng',
     notes: '',
     enabled: true,
     egress_mode: 'pc_tunnel',
@@ -263,10 +262,10 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
       </QueryClientProvider>
     )
 
-    // Topbar shows Online (1 PC) and localPreview session is synced automatically
+    // Topbar shows App PC: Đã kết nối and localPreview session is synced automatically
     const topbarBtn = await screen.findByTestId('topbar-desktop-button')
     await waitFor(() => {
-      expect(topbarBtn).toHaveTextContent('Online (1 PC)')
+      expect(topbarBtn).toHaveTextContent('App PC: Đã kết nối')
     })
     expect(getLocalPreviewSession()).toEqual({
       previewAddr: 'http://127.0.0.1:17890',
@@ -279,8 +278,8 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
     // Open DesktopManagerModal -> reuses cached /desktop/devices (0 duplicate GET)
     fireEvent.click(topbarBtn)
     const modal = await screen.findByTestId('desktop-modal')
-    expect(within(modal).getByTestId('desktop-device-status-pc-online-1')).toHaveTextContent('Online')
-    expect(within(modal).getByTestId('desktop-device-status-pc-offline-2')).toHaveTextContent('Offline')
+    expect(within(modal).getByTestId('desktop-device-status-pc-online-1')).toHaveTextContent('Đã kết nối')
+    expect(within(modal).getByTestId('desktop-device-status-pc-offline-2')).toHaveTextContent('Mất kết nối')
     expect(devicesGetCount).toBe(1)
 
     // Toggle add device -> generates 8-char pair code with deep link & countdown
@@ -334,7 +333,7 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
     ).toContain('888888')
     expect(
       formatAccountApiError(new ApiError(409, 'SHOPEE_UID_MISMATCH', 'Mismatch'))
-    ).toContain('không khớp UID Shopee')
+    ).toContain('không khớp với tài khoản')
     expect(
       formatAccountApiError(
         new ApiError(409, 'SHOPEE_UID_COOLDOWN', 'Cooldown', {
@@ -421,9 +420,14 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
       </QueryClientProvider>
     )
 
-    // Verify Giỏ hàng and Khóa giỏ badges
-    expect(await screen.findByTestId('account-cart-badge-acc-cart')).toHaveTextContent('Giỏ hàng')
-    expect(screen.getByTestId('account-cart-badge-acc-lock')).toHaveTextContent('Khóa giỏ')
+    // Verify Quyền rows (✓ Đăng video / ✓ Giỏ hàng vs ✕ Giỏ hàng, 0 Khóa giỏ badge)
+    const cartBadge = await screen.findByTestId('account-cart-badge-acc-cart')
+    const lockBadge = screen.getByTestId('account-cart-badge-acc-lock')
+    expect(cartBadge).toHaveTextContent('✓ Đăng video')
+    expect(cartBadge).toHaveTextContent('✓ Giỏ hàng')
+    expect(lockBadge).toHaveTextContent('✓ Đăng video')
+    expect(lockBadge).toHaveTextContent('✕ Giỏ hàng')
+    expect(lockBadge).not.toHaveTextContent(/Khóa giỏ/i)
 
     // Open Add Account modal -> parse cookie -> submit 409 SHOPEE_UID_ALREADY_BOUND
     fireEvent.click(screen.getByTestId('accounts-add-btn'))
@@ -438,11 +442,12 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
     fireEvent.click(screen.getByTestId('account-form-submit'))
     await waitFor(() => {
       expect(screen.getByTestId('account-form-error')).toHaveTextContent('o***@svs.local')
+      expect(screen.queryByTestId('parse-cookie-uid-warning')).not.toBeInTheDocument()
     })
 
     // Close & open Bulk Import modal
     fireEvent.keyDown(window, { key: 'Escape' })
-    fireEvent.click(screen.getByTestId('bulk-import'))
+    fireEvent.click(screen.getByTestId('accounts-bulk-import-btn'))
     const bulkArea = await screen.findByTestId('account-bulk-textarea')
     fireEvent.change(bulkArea, { target: { value: 'Shop Bulk | SPC_U=555666; SPC_ST=.abc' } })
     fireEvent.click(screen.getByTestId('account-form-submit'))
@@ -453,14 +458,14 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
     // Select all rows -> bulk-check -> re-select -> bulk-delete
     const selectAll = screen.getByLabelText('Chọn tất cả')
     fireEvent.click(selectAll)
-    fireEvent.click(await screen.findByTestId('bulk-check'))
+    fireEvent.click(await screen.findByRole('button', { name: /^Đồng bộ$/i }))
     await waitFor(() => {
       expect(bulkCheckCalled).toBe(1)
     })
 
     fireEvent.click(selectAll)
-    fireEvent.click(await screen.findByTestId('bulk-delete'))
-    const confirmDelete = await screen.findByRole('button', { name: 'Xác nhận xóa' })
+    fireEvent.click(await screen.findByRole('button', { name: /Xóa đã chọn/i }))
+    const confirmDelete = await screen.findByRole('button', { name: /Xóa tài khoản|Xác nhận xóa/i })
     fireEvent.click(confirmDelete)
     await waitFor(() => {
       expect(bulkDeleteCalled).toBe(1)
@@ -622,7 +627,11 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
       </QueryClientProvider>
     )
 
-    // Tab 1: Overview -> copy-cookie, full-precheck, mcn-reply
+    // Tab 1 (default): Performance
+    expect(await screen.findByTestId('perf-orders')).toHaveTextContent('88')
+
+    // Tab Cookie & Proxy (overview) -> copy-cookie, full-precheck
+    fireEvent.click(screen.getByTestId('drawer-tab-overview'))
     expect(await screen.findByTestId('drawer-panel-overview')).toBeInTheDocument()
     fireEvent.click(screen.getByTestId('copy-cookie'))
     await waitFor(() => {
@@ -633,7 +642,9 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
     fireEvent.click(screen.getByTestId('full-precheck'))
     await waitFor(() => expect(precheckCalls).toBe(1))
 
-    // Only the valid numeric MCN invite is rendered; non-numeric invite is filtered out
+    // Tab Thuế & MCN -> only valid numeric MCN invite is rendered; non-numeric invite is filtered out
+    fireEvent.click(screen.getByTestId('drawer-tab-finance'))
+    expect(await screen.findByTestId('drawer-mcn-section')).toBeInTheDocument()
     expect(screen.getAllByTestId('mcn-invite-item')).toHaveLength(1)
     fireEvent.click(screen.getByTestId('mcn-reply-accept'))
     await waitFor(() => {
@@ -644,10 +655,6 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
         is_accept: true,
       })
     })
-
-    // Tab 2: Performance
-    fireEvent.click(screen.getByTestId('drawer-tab-performance'))
-    expect(await screen.findByTestId('perf-orders')).toHaveTextContent('88')
 
     // Tab 3: Notifications -> passive load (0 refresh=true), then explicit refresh=true & mark-read with JSON body {}
     fireEvent.click(screen.getByTestId('drawer-tab-notifications'))
@@ -667,13 +674,95 @@ describe('P2_T4 Unit Suite — Desktop Modal, LocalPreview Sync, Command Palette
     fireEvent.click(screen.getByTestId('drawer-tab-videos'))
     expect(await screen.findByTestId('drawer-video-row-post_123')).toHaveTextContent('Review nồi chiên không dầu')
 
-    // Tab 5: Device (STRICT READ-ONLY — 0 buttons to create/switch profile!)
-    fireEvent.click(screen.getByTestId('drawer-tab-device'))
-    const devicePanel = await screen.findByTestId('device-tab-readonly')
-    expect(devicePanel).toHaveTextContent('dev_s22_100001')
-    expect(devicePanel).toHaveTextContent('SM-S908E')
-    expect(devicePanel).toHaveTextContent('a1b2c3d4e5f60708')
-    expect(devicePanel).toHaveTextContent('76 bytes')
-    expect(within(devicePanel).queryAllByRole('button')).toHaveLength(0)
+    // Device tab is strictly hidden from regular users
+    expect(screen.queryByTestId('drawer-tab-device')).toBeNull()
+    expect(screen.queryByTestId('device-tab-readonly')).toBeNull()
+  })
+
+  it('parseBulkAccountLine supports Proxy|Name|Cookie, reversed orders, No proxy, and Cookie-only lines', () => {
+    const r1 = parseBulkAccountLine('103.82.10.14:8080:user1:pass1 | Shop 01 | SPC_U=111222; SPC_ST=.tok1', 1)
+    expect(r1).toMatchObject({
+      proxy: '103.82.10.14:8080:user1:pass1',
+      name: 'Shop 01',
+      cookie: 'SPC_U=111222; SPC_ST=.tok1',
+      spcU: '111222',
+      valid: true,
+    })
+
+    const r2 = parseBulkAccountLine('No proxy | Shop 02 | SPC_U=333444; SPC_ST=.tok2', 2)
+    expect(r2).toMatchObject({
+      proxy: '',
+      name: 'Shop 02',
+      spcU: '333444',
+      valid: true,
+    })
+
+    const r3 = parseBulkAccountLine('Shop 03 | SPC_U=555666; SPC_ST=.tok3 | http://u:p@1.2.3.4:8080', 3)
+    expect(r3).toMatchObject({
+      proxy: 'http://u:p@1.2.3.4:8080',
+      name: 'Shop 03',
+      spcU: '555666',
+      valid: true,
+    })
+
+    const r4 = parseBulkAccountLine('SPC_U=777888; SPC_ST=.tok4', 4)
+    expect(r4).toMatchObject({
+      proxy: '',
+      name: '',
+      spcU: '777888',
+      valid: true,
+    })
+  })
+
+  it('AccountDetailDrawer Cookie & Proxy tab shows clear ip:port:user:pass, checks IP when proxy or PC online, and skips IP check when No proxy & PC offline', async () => {
+    const noProxyAcc = makeAccount({
+      id: 'acc-noproxy',
+      egress_mode: 'pc_tunnel',
+      proxy_url: '',
+      proxy_ip: '',
+      can_post_video: true,
+      can_attach_cart: false,
+    })
+    let checkIpCalls = 0
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method || 'GET').toUpperCase()
+      if (url === '/api/v3/accounts/acc-noproxy/detail' && method === 'GET') {
+        return jsonResp({
+          account: noProxyAcc,
+          device: {},
+          finance: {},
+          permissions: {},
+          perf_30d: {},
+          notifications_count: 0,
+        })
+      }
+      if (url === '/api/v3/accounts/acc-noproxy/check-ip' && method === 'POST') {
+        checkIpCalls += 1
+        return jsonResp({ ok: true, ip: '1.2.3.4', isp: 'VNPT', country: 'VN', egress_mode: 'pc_tunnel', desktop_offline: false })
+      }
+      if (url.startsWith('/api/v3/accounts/acc-noproxy/performance')) {
+        return jsonResp({ account_id: 'acc-noproxy', range: '30d', orders: 0, clicks: 0, gmv: 0, est_commission: 0, net_commission: 0 })
+      }
+      return jsonResp({ items: [], total: 0 })
+    }) as typeof fetch
+
+    const qc = createQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <AuthProvider initialUser={TEST_USER} initialQuota={TEST_QUOTA} skipBootstrap>
+          <AccountDetailDrawer accountId="acc-noproxy" open onOpenChange={() => {}} />
+        </AuthProvider>
+      </QueryClientProvider>
+    )
+
+    fireEvent.click(await screen.findByTestId('drawer-tab-overview'))
+    const panel = await screen.findByTestId('drawer-panel-overview')
+    expect(within(panel).getByText('No proxy')).toBeInTheDocument()
+    expect(within(panel).getByText('Chưa kết nối App máy tính')).toBeInTheDocument()
+    expect(within(panel).getByText('✓ Đăng video')).toBeInTheDocument()
+    expect(within(panel).getByText('✕ Giỏ hàng')).toBeInTheDocument()
+    expect(checkIpCalls).toBe(0)
   })
 })

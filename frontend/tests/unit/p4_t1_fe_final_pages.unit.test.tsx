@@ -287,10 +287,11 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
       expect(screen.getByText('Máy sấy tóc siêu êm #shopeevideo')).toBeInTheDocument()
     })
 
-    // Dry-run execution
-    fireEvent.click(screen.getByRole('button', { name: /^Chạy thử$/i }))
+    // Dry-run execution via RowActionMenu
+    fireEvent.click(screen.getAllByLabelText('Thao tác khác')[0]!)
+    fireEvent.click(await screen.findByRole('button', { name: /Chạy thử/i }))
     await waitFor(() => {
-      expect(screen.getAllByText(/Chạy thử hợp lệ/i).length).toBeGreaterThan(0)
+      expect(screen.getAllByText(/Chạy thử OK/i).length).toBeGreaterThan(0)
     })
 
     // Create Job modal -> sends Idempotency-Key
@@ -302,7 +303,7 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     })
 
     // OUTCOME_UNKNOWN review
-    fireEvent.click(screen.getByRole('button', { name: 'Đối soát kết quả' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Xác nhận kết quả' })[0]!)
     const reviewDialog = await screen.findByRole('dialog')
     fireEvent.change(within(reviewDialog).getByPlaceholderText(/Nhập mã bài đăng/i), {
       target: { value: 'post_999' },
@@ -313,7 +314,7 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     })
 
     // Switch to Sheets tab and preview Google Sheet
-    fireEvent.click(screen.getByRole('tab', { name: /Nhập Excel\/Sheets/i }))
+    fireEvent.click(screen.getByRole('tab', { name: /Nhập Excel \/ Sheets/i }))
     const urlInput = await screen.findByPlaceholderText(/docs\.google\.com\/spreadsheets/i)
     fireEvent.change(urlInput, {
       target: { value: 'https://docs.google.com/spreadsheets/d/abc123/edit' },
@@ -370,7 +371,7 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Tổng quan' })).toBeInTheDocument()
-      expect(screen.getByText(/1 tài khoản Shopee hết hạn Cookie/i)).toBeInTheDocument()
+      expect(screen.getAllByText(/1 tài khoản hết hạn Cookie/i).length).toBeGreaterThan(0)
       expect(screen.getByText(/đã hết hạn/i)).toBeInTheDocument()
     })
     expect(dashCalls).toBe(1)
@@ -431,12 +432,12 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
 
     fireEvent.click(screen.getByText('Tài khoản chưa mở quyền gắn giỏ hàng'))
     await waitFor(() => {
-      expect(screen.getByText(/Chi tiết kỹ thuật \(JSON\)/i)).toBeInTheDocument()
+      expect(screen.getByText(/Chi tiết kỹ thuật/i)).toBeInTheDocument()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: /Dọn nhật ký cũ/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Xóa nhật ký cũ/i }))
     const dialog = await screen.findByRole('dialog')
-    fireEvent.click(within(dialog).getByRole('button', { name: /Xác nhận dọn/i }))
+    fireEvent.click(within(dialog).getByRole('button', { name: /Xác nhận xóa/i }))
     await waitFor(() => {
       expect(pruneCalled).toBe(true)
     })
@@ -545,8 +546,13 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
       })
     })
 
+    // Trạng thái máy tính & Bộ nhớ MUST NOT appear on Quét kênh TikTok; switch to Hệ thống & Bộ nhớ
+    expect(screen.queryByText('Trạng thái máy tính & Bộ nhớ')).toBeNull()
+    fireEvent.click(screen.getByRole('tab', { name: /Hệ thống & Bộ nhớ/i }))
+    expect(screen.getByText('Trạng thái máy tính & Bộ nhớ')).toBeInTheDocument()
+
     // Test Webhook SSRF error display
-    fireEvent.click(screen.getByRole('button', { name: /Gửi thử Webhook/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Thử Webhook/i }))
     await waitFor(() => {
       expect(screen.getByText(/SSRF Guard/i)).toBeInTheDocument()
     })
@@ -720,18 +726,19 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     renderPage(<PublishingPage />)
 
     // Deep-link ?q= populates search bar
-    const searchInput = await screen.findByPlaceholderText(/Tìm tài khoản, caption/i)
+    const searchInput = await screen.findByPlaceholderText(/Tìm tài khoản, mô tả/i)
     expect((searchInput as HTMLInputElement).value).toBe('DeepLinkTarget')
     await screen.findByText('DeepLinkTarget video caption')
 
-    // Execute dry-run -> open detail sheet -> cached transition stays visible even after overview refetch
-    fireEvent.click(screen.getByRole('button', { name: /^Chạy thử$/i }))
+    // Execute dry-run via RowActionMenu -> open detail sheet by clicking row -> cached transition stays visible
+    fireEvent.click(screen.getByLabelText('Thao tác khác'))
+    fireEvent.click(await screen.findByRole('button', { name: /Chạy thử/i }))
     await waitFor(() => {
-      expect(screen.getAllByText(/Chạy thử hợp lệ/i).length).toBeGreaterThan(0)
+      expect(screen.getAllByText(/Chạy thử OK/i).length).toBeGreaterThan(0)
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Xem chi tiết bài đăng' }))
+    fireEvent.click(screen.getByText('DeepLinkTarget video caption'))
     await waitFor(() => {
-      expect(screen.getByText(/Lịch sử chuyển trạng thái \(1\)/i)).toBeInTheDocument()
+      expect(screen.getByText(/Lịch sử trạng thái \(1\)/i)).toBeInTheDocument()
       expect(screen.getByText('Dry run passed')).toBeInTheDocument()
     })
     fireEvent.keyDown(window, { key: 'Escape' })
@@ -741,7 +748,7 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     const createDialog = await screen.findByRole('dialog')
     expect(within(createDialog).getByText('Quạt mini cầm tay')).toBeInTheDocument()
     expect(within(createDialog).getByText('998877665544')).toBeInTheDocument()
-    fireEvent.change(within(createDialog).getByLabelText('Chính sách không có giỏ hàng'), {
+    fireEvent.change(within(createDialog).getByLabelText('Khi không có giỏ'), {
       target: { value: 'post_without_cart' },
     })
     fireEvent.click(within(createDialog).getByRole('button', { name: /Lưu bài đăng/i }))
@@ -750,7 +757,7 @@ describe('P4_T1 Wave 4 Frontend Unit Tests', () => {
     })
 
     // Sheet import emits only 1 overview refetch (no duplicate GET)
-    fireEvent.click(screen.getByRole('tab', { name: /Nhập Excel\/Sheets/i }))
+    fireEvent.click(screen.getByRole('tab', { name: /Nhập Excel \/ Sheets/i }))
     const urlInput = await screen.findByPlaceholderText(/docs\.google\.com\/spreadsheets/i)
     fireEvent.change(urlInput, {
       target: { value: 'https://docs.google.com/spreadsheets/d/xyz/edit' },

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -447,7 +448,17 @@ func (m *Manager) runLoop(errCh chan<- error) {
 
 	m.mu.Lock()
 	m.hwnd = hwnd
+	alreadyClosed := m.closed
 	m.mu.Unlock()
+
+	if alreadyClosed {
+		close(m.readyCh)
+		activeMu.Lock()
+		delete(activeInst, hwnd)
+		activeMu.Unlock()
+		_, _, _ = procDestroyWindow.Call(hwnd)
+		return
+	}
 
 	m.addOrUpdateTrayIcon(nimAdd, false)
 	close(m.readyCh)
@@ -550,7 +561,7 @@ func (m *Manager) addOrUpdateTrayIcon(action uint32, showAuthBalloon bool) {
 		nid.uFlags |= nifInfo
 		nid.dwInfoFlags = niifWarning
 		copyUTF16Fixed(nid.szInfoTitle[:], "Shopee Video Studio")
-		copyUTF16Fixed(nid.szInfo[:], "Phiên kết nối thiết bị đã bị thu hồi (401). Vui lòng bấm 'Ghép nối lại'.")
+		copyUTF16Fixed(nid.szInfo[:], "Máy tính đã bị ngắt kết nối. Bấm 'Kết nối lại' để tiếp tục.")
 	}
 
 	r, _, _ := procShellNotifyIconW.Call(uintptr(action), uintptr(unsafe.Pointer(&nid)))
@@ -818,10 +829,10 @@ func (m *Manager) showContextMenu() {
 
 	appendMenuItem(hMenu, mfOwnerDraw|mfDisabled, menuIDStatus, "")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
-	appendMenuItem(hMenu, mfString, menuIDOpenWeb, "Mở Website")
-	appendMenuItem(hMenu, menuItemFlagsForRepair(st), menuIDRepair, "Ghép nối lại")
-	appendMenuItem(hMenu, mfString, menuIDOpenDataDir, "Mở thư mục dữ liệu")
-	appendMenuItem(hMenu, mfString, menuIDChangeDataDir, "Đổi thư mục dữ liệu...")
+	appendMenuItem(hMenu, mfString, menuIDOpenWeb, "Mở Shopee Video Studio")
+	appendMenuItem(hMenu, menuItemFlagsForRepair(st), menuIDRepair, "Kết nối lại")
+	appendMenuItem(hMenu, mfString, menuIDOpenDataDir, "Mở thư mục lưu video")
+	appendMenuItem(hMenu, mfString, menuIDChangeDataDir, "Đổi thư mục lưu...")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 
 	autoFlags := uint32(mfString)
@@ -864,8 +875,9 @@ func (m *Manager) showContextMenu() {
 	case menuIDOpenDataDir:
 		if cb.GetDataDir != nil {
 			if dir := strings.TrimSpace(cb.GetDataDir()); dir != "" {
-				_ = os.MkdirAll(dir, 0o700)
-				openShellTarget("explorer.exe", dir)
+				cleanDir := filepath.Clean(dir)
+				_ = os.MkdirAll(cleanDir, 0o700)
+				openShellTarget("explorer.exe", fmt.Sprintf(`"%s"`, cleanDir))
 			}
 		}
 	case menuIDChangeDataDir:
@@ -902,13 +914,13 @@ func (m *Manager) launchFolderPicker(onChange func(string) error) {
 			m.mu.Unlock()
 		}()
 
-		selected, ok := browseForFolder("Chọn thư mục dữ liệu cho Shopee Video Studio")
+		selected, ok := browseForFolder("Chọn thư mục lưu video cho Shopee Video Studio")
 		if !ok || strings.TrimSpace(selected) == "" {
 			return
 		}
 		if err := onChange(selected); err != nil {
-			log.Printf("[ShopeeVideo] Không thể đổi thư mục dữ liệu sang %q: %v", selected, err)
-			m.ShowBalloon("Shopee Video Studio", fmt.Sprintf("Không thể đổi thư mục dữ liệu: %v", err), true)
+			log.Printf("[ShopeeVideo] Không thể đổi thư mục lưu sang %q: %v", selected, err)
+			m.ShowBalloon("Shopee Video Studio", fmt.Sprintf("Không thể đổi thư mục lưu: %v", err), true)
 		}
 	}()
 }
@@ -1033,13 +1045,18 @@ func openShellTarget(target, args string) {
 	if err != nil {
 		return
 	}
+	var argsUTF16 *uint16
 	var argsPtr uintptr
 	if args != "" {
 		if p, err := syscall.UTF16PtrFromString(args); err == nil {
+			argsUTF16 = p
 			argsPtr = uintptr(unsafe.Pointer(p))
 		}
 	}
 	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verbPtr)), uintptr(unsafe.Pointer(targetPtr)), argsPtr, 0, swShowNormal)
+	runtime.KeepAlive(verbPtr)
+	runtime.KeepAlive(targetPtr)
+	runtime.KeepAlive(argsUTF16)
 }
 
 // IsAutostartEnabled checks HKCU\Software\Microsoft\Windows\CurrentVersion\Run for ShopeeVideoStudio.

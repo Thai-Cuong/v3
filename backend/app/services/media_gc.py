@@ -21,6 +21,7 @@ from app.core.database import get_session_factory, with_tenant_tx
 from app.models.publishing import PublishJob
 from app.models.studio import MediaAsset, RenderJob
 from app.models.tiktok import TiktokVideo
+from app.services.activity_log import log_activity
 from app.services.egress_client import TunnelHubProtocol
 from app.services.realtime_hub import RealtimeHub
 from app.services.tunnel_hub import TunnelOfflineError
@@ -238,6 +239,15 @@ async def prune_superseded_renders(
         if session.in_transaction():
             await session.commit()
 
+    if errors:
+        await log_activity(
+            user_id,
+            area="mix",
+            level="WARNING",
+            action_status="CLEANUP_FAILED",
+            message=f"Dọn bản Mix cũ trên máy tính gặp {len(errors)} lỗi ({errors[0][:180]}).",
+            video_id=clean_video_id,
+        )
     return {
         "video_id": clean_video_id,
         "keep_asset_id": clean_keep_id,

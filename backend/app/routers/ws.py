@@ -23,6 +23,7 @@ from app.core.security import sha256_hex
 from app.models.auth import User
 from app.models.desktop import DesktopDevice
 from app.routers.system import push_concurrency_to_desktops
+from app.schemas.desktop import sanitize_loopback_preview_addr
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.tunnel_hub import TunnelHub, get_tunnel_hub
 
@@ -177,8 +178,9 @@ async def ws_desktop_endpoint(websocket: WebSocket) -> None:
         )
         return
 
-    preview_token = (websocket.headers.get("x-preview-token") or "").strip()
-    preview_addr = (websocket.headers.get("x-preview-addr") or "").strip()
+    preview_token = (websocket.headers.get("x-preview-token") or "").strip()[:256]
+    preview_addr = sanitize_loopback_preview_addr(websocket.headers.get("x-preview-addr") or "")
+    app_version = (websocket.headers.get("x-app-version") or "").strip()[:64]
 
     token_hash = sha256_hex(device_token)
     factory = get_session_factory()
@@ -211,6 +213,8 @@ async def ws_desktop_endpoint(websocket: WebSocket) -> None:
     }
     if preview_addr:
         update_values["preview_addr"] = preview_addr
+    if app_version:
+        update_values["app_version"] = app_version
 
     async with factory() as session, with_tenant_tx(session, user_id):
         await session.execute(
@@ -231,15 +235,18 @@ async def ws_desktop_endpoint(websocket: WebSocket) -> None:
         preview_addr=preview_addr,
     )
 
+    status_payload: dict[str, object] = {
+        "machine_id": machine_id,
+        "hostname": hostname,
+        "online": True,
+        "preview_addr": preview_addr,
+    }
+    if app_version:
+        status_payload["app_version"] = app_version
     await realtime_hub.emit(
         user_id,
         "desktop.status",
-        {
-            "machine_id": machine_id,
-            "hostname": hostname,
-            "online": True,
-            "preview_addr": preview_addr,
-        },
+        status_payload,
     )
 
     sync_task = asyncio.create_task(

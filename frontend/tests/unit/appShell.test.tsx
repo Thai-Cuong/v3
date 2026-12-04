@@ -12,8 +12,8 @@ const EXPECTED_9_LABELS = [
   'Kênh TikTok',
   'Thư viện video',
   'Ghép sản phẩm',
-  'Video Mix Studio',
-  'Đăng & Lịch',
+  'Mix video',
+  'Lịch đăng',
   'Nhật ký',
   'Cài đặt',
 ]
@@ -82,15 +82,15 @@ describe('AppShell & Sidebar', () => {
 
     fireEvent.click(adminBtn)
     expect(window.location.pathname).toBe('/admin')
-    expect(await screen.findByRole('heading', { name: 'Quản trị' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: /Quản trị/i })).toBeInTheDocument()
   })
 
-  it('shows Quota & Gói dịch vụ, Đổi mật khẩu, and Đăng xuất in the user menu', () => {
+  it('shows Gói & Lượt dùng, Đổi mật khẩu, and Đăng xuất in the user menu', () => {
     renderShell('user')
     fireEvent.click(screen.getByRole('button', { name: /Người Dùng Thường/i }))
 
     const menu = screen.getByRole('menu')
-    expect(within(menu).getByRole('menuitem', { name: /Quota & Gói dịch vụ/i })).toBeInTheDocument()
+    expect(within(menu).getByRole('menuitem', { name: /Gói dịch vụ/i })).toBeInTheDocument()
     expect(within(menu).getByRole('menuitem', { name: /Đổi mật khẩu/i })).toBeInTheDocument()
     expect(within(menu).getByRole('menuitem', { name: /Đăng xuất/i })).toBeInTheDocument()
   })

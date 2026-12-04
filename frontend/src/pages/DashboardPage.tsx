@@ -5,399 +5,296 @@ import {
   CalendarClock,
   Clapperboard,
   Film,
-  Gauge,
-  Laptop,
+  Play,
   RefreshCw,
-  ScrollText,
   Search,
   Share2,
   Sparkles,
-  Users,
 } from 'lucide-react'
 import { ApiError } from '@/api/client'
+import { useAccounts } from '@/api/queries/accounts'
 import { useScheduleAllCampaigns } from '@/api/queries/publishing'
 import { useDashboard } from '@/api/queries/system'
 import { useAuth } from '@/shared/authContext'
-import { cn, fmtDateOnly, fmtInt, fmtShortDateTime } from '@/shared/format'
-import { normalizeQuota, type NavRoute, type SemanticTone } from '@/shared/types'
+import { cn, fmtInt, fmtRelativeTime, fmtShortDateTime, fmtVnd } from '@/shared/format'
+import { normalizeQuota, type NavRoute } from '@/shared/types'
 import {
   Button,
-  EmptyState,
+  DesktopNoticeBanner,
   KpiStrip,
+  MediaThumb,
   PageHeader,
   SectionPanel,
   StatusText,
 } from '@/components/ui'
 
-function routeForStepKey(key: string): NavRoute {
-  switch (key) {
-    case 'accounts':
-      return 'accounts'
-    case 'channels':
-      return 'channels'
-    case 'library':
-    case 'videos':
-      return 'library'
-    case 'matching':
-      return 'matching'
-    case 'studio':
-    case 'mix':
-      return 'studio'
-    case 'publishing':
-    case 'publish':
-    default:
-      return 'publishing'
-  }
-}
-
-function iconForStepKey(key: string): React.ReactNode {
-  switch (key) {
-    case 'accounts':
-      return <Users className="h-4 w-4" />
-    case 'channels':
-      return <Share2 className="h-4 w-4" />
-    case 'library':
-    case 'videos':
-      return <Film className="h-4 w-4" />
-    case 'matching':
-      return <Search className="h-4 w-4" />
-    case 'studio':
-    case 'mix':
-      return <Clapperboard className="h-4 w-4" />
-    default:
-      return <CalendarClock className="h-4 w-4" />
-  }
-}
-
-function levelTone(level: string): SemanticTone {
-  switch (String(level || '').toUpperCase()) {
-    case 'SUCCESS':
-      return 'success'
-    case 'WARNING':
-      return 'warning'
-    case 'ERROR':
-      return 'danger'
-    default:
-      return 'info'
-  }
-}
-
 export default function DashboardPage() {
-  const { navigate, pushToast, quota: authQuota, openQuotaModal } = useAuth()
+  const { navigate, pushToast, openVideoPreview, openQuotaModal, quota: authQuota, privacyMode } = useAuth()
   const dashboardQuery = useDashboard()
+  const accountsQuery = useAccounts(!privacyMode)
   const scheduleAllMut = useScheduleAllCampaigns()
+
   const data = dashboardQuery.data
+  const loading = dashboardQuery.isPending
 
   const quota = useMemo(() => {
     const raw = data?.daily_quota ?? authQuota
     return raw ? normalizeQuota(raw as unknown as Parameters<typeof normalizeQuota>[0]) : null
   }, [data?.daily_quota, authQuota])
 
-  const pipelineSteps = useMemo(() => {
-    const rawSteps = data?.pipeline_steps ?? []
-    if (rawSteps.length > 0) {
-      return rawSteps.map((s) => ({
-        step: String(s.step).padStart(2, '0'),
-        key: s.key,
-        label: s.label,
-        value: `${fmtInt(s.ready)}/${fmtInt(s.total)}`,
-        completed: Boolean(s.completed),
-        route: routeForStepKey(s.key),
-        icon: iconForStepKey(s.key),
-      }))
+  const accountCommissionMap = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const acc of accountsQuery.data?.items ?? []) {
+      map.set(acc.id, acc.net_commission_30d || 0)
     }
-    return [
-      {
-        step: '01',
-        key: 'channels',
-        label: 'Kênh TikTok',
-        value: `${fmtInt(data?.channels_total ?? 0)} kênh`,
-        completed: (data?.channels_total ?? 0) > 0,
-        route: 'channels' as NavRoute,
-        icon: <Share2 className="h-4 w-4" />,
-      },
-      {
-        step: '02',
-        key: 'library',
-        label: 'Thư viện video',
-        value: `${fmtInt(data?.videos_downloaded ?? 0)}/${fmtInt(data?.videos_total ?? 0)}`,
-        completed: (data?.videos_downloaded ?? 0) > 0,
-        route: 'library' as NavRoute,
-        icon: <Film className="h-4 w-4" />,
-      },
-      {
-        step: '03',
-        key: 'matching',
-        label: 'Ghép sản phẩm',
-        value: `${fmtInt(data?.matches_confirmed ?? 0)}/${fmtInt(data?.products_total ?? 0)}`,
-        completed: (data?.matches_confirmed ?? 0) > 0,
-        route: 'matching' as NavRoute,
-        icon: <Search className="h-4 w-4" />,
-      },
-      {
-        step: '04',
-        key: 'studio',
-        label: 'Video Mix Studio',
-        value: `${fmtInt(data?.mixed_videos ?? 0)} video`,
-        completed: (data?.mixed_videos ?? 0) > 0,
-        route: 'studio' as NavRoute,
-        icon: <Clapperboard className="h-4 w-4" />,
-      },
-      {
-        step: '05',
-        key: 'publishing',
-        label: 'Đăng & Lịch',
-        value: `${fmtInt(data?.scheduled_pending ?? 0)} chờ đăng`,
-        completed: (data?.published_today ?? 0) > 0 || (data?.live_published ?? 0) > 0,
-        route: 'publishing' as NavRoute,
-        icon: <CalendarClock className="h-4 w-4" />,
-      },
-    ]
-  }, [data])
+    return map
+  }, [accountsQuery.data?.items])
 
-  const accountsDigest = data?.accounts_digest ?? []
-  const channelsDigest = data?.channels_digest ?? []
-  const progressCards = data?.video_progress_cards ?? []
-  const recentEvents = data?.recent_events ?? []
+  const totalCommission30d = useMemo(() => {
+    return (accountsQuery.data?.items ?? []).reduce(
+      (sum, acc) => sum + (acc.net_commission_30d || 0),
+      0
+    )
+  }, [accountsQuery.data?.items])
 
-  const alerts = useMemo(() => {
-    const list: {
-      title: string
-      detail: string
-      actionLabel: string
-      onClick: () => void
-      tone: 'danger' | 'warning'
-    }[] = []
-    if (!data) return list
-    if (data.accounts_expired > 0) {
-      list.push({
-        title: `${data.accounts_expired} tài khoản Shopee hết hạn Cookie`,
-        detail: 'Cập nhật lại Cookie để không bị gián đoạn lịch đăng.',
-        actionLabel: 'Xử lý tài khoản',
-        onClick: () => navigate('accounts'),
-        tone: 'danger',
-      })
-    }
-    if (data.failed_jobs > 0) {
-      list.push({
-        title: `${data.failed_jobs} bài đăng bị lỗi`,
-        detail: 'Kiểm tra nguyên nhân và hẹn lại giờ đăng trong Đăng & Lịch.',
-        actionLabel: 'Xem bài lỗi',
-        onClick: () => navigate('publishing'),
-        tone: 'danger',
-      })
-    }
-    if (data.matches_pending > 0) {
-      list.push({
-        title: `${data.matches_pending} sản phẩm TikTok đang chờ ghép Shopee`,
-        detail: 'Hoàn tất ghép sản phẩm để tự động gắn giỏ hàng khi lên lịch.',
-        actionLabel: 'Mở Ghép SP',
-        onClick: () => navigate('matching'),
-        tone: 'warning',
-      })
-    }
-    return list
-  }, [data, navigate])
+  const totalDailyPublishLimit = useMemo(() => {
+    const digestSum = (data?.accounts_digest ?? []).reduce(
+      (sum, acc) => sum + (acc.daily_quota || 0),
+      0
+    )
+    if (digestSum > 0) return digestSum
+    const perAcc = quota?.dailyPublishPerAccount ?? 2
+    const accCount = Math.max(1, data?.accounts_total ?? quota?.maxShopeeAccounts ?? 1)
+    return perAcc * accCount
+  }, [data?.accounts_digest, data?.accounts_total, quota])
 
-  const handleScheduleAll = async () => {
+  const handleGenerateAll = async () => {
     try {
       const res = await scheduleAllMut.mutateAsync({})
       pushToast(
         'success',
-        `Đã rải lịch ${res.total_created} bài đăng từ ${res.campaigns_processed} lịch tự động.`
+        `Đã lên lịch thêm ${fmtInt(res.total_created)} bài đăng từ ${fmtInt(res.campaigns_processed)} lịch tự động đang bật.`
       )
+      await dashboardQuery.refetch()
     } catch (err) {
       pushToast('error', err instanceof ApiError ? err.message : String(err))
     }
   }
 
-  const tiktokUsed = quota?.tiktokRequestsUsed ?? 0
-  const shopeeUsed = quota?.shopeeRequestsUsed ?? 0
-  const totalUnitsUsed = quota?.totalApiUnitsUsed ?? tiktokUsed + shopeeUsed
-  const totalUnitsLimit = quota?.dailyApiUnitsLimit ?? 0
-  const usagePct =
-    totalUnitsLimit > 0 ? Math.min(100, Math.round((totalUnitsUsed / totalUnitsLimit) * 100)) : 0
+  const pipelineSteps: {
+    step: string
+    label: string
+    value: string
+    sub: string
+    route: NavRoute
+    icon: React.ReactNode
+  }[] = data
+    ? [
+        {
+          step: '01',
+          label: 'Kênh TikTok',
+          value: `${fmtInt(data.channels_total)} kênh`,
+          sub: `${fmtInt(data.videos_total)} video đã quét`,
+          route: 'channels',
+          icon: <Share2 className="h-4 w-4" />,
+        },
+        {
+          step: '02',
+          label: 'Thư viện video',
+          value: `${fmtInt(data.videos_downloaded)}/${fmtInt(data.videos_total)}`,
+          sub: 'Đã tải về máy',
+          route: 'library',
+          icon: <Film className="h-4 w-4" />,
+        },
+        {
+          step: '03',
+          label: 'Ghép sản phẩm',
+          value: `${fmtInt(data.matches_confirmed)}/${fmtInt(data.products_total)}`,
+          sub: data.matches_pending > 0 ? `${fmtInt(data.matches_pending)} SP chờ duyệt` : 'Đã ghép đủ',
+          route: 'matching',
+          icon: <Search className="h-4 w-4" />,
+        },
+        {
+          step: '04',
+          label: 'Mix video',
+          value: `${fmtInt(data.mixed_videos)} video`,
+          sub: `${fmtInt(data.presets_count)} mẫu Mix`,
+          route: 'studio',
+          icon: <Clapperboard className="h-4 w-4" />,
+        },
+        {
+          step: '05',
+          label: 'Lịch đăng',
+          value: `${fmtInt(data.scheduled_pending)} chờ đăng`,
+          sub: `${fmtInt(data.campaigns_active)} lịch tự động đang bật`,
+          route: 'publishing',
+          icon: <CalendarClock className="h-4 w-4" />,
+        },
+      ]
+    : []
+
+  const alerts: {
+    title: string
+    detail: string
+    actionLabel: string
+    onClick: () => void
+    tone: 'danger' | 'warning'
+  }[] = []
+
+  if (data) {
+    if (authQuota?.plan_expired || data.daily_quota?.plan_expired) {
+      alerts.push({
+        title: 'Gói dịch vụ đã hết hạn',
+        detail: 'Mở Gói dịch vụ để xem chi tiết hoặc liên hệ hỗ trợ gia hạn.',
+        actionLabel: 'Xem gói',
+        onClick: openQuotaModal,
+        tone: 'warning',
+      })
+    }
+    if (data.accounts_expired > 0) {
+      alerts.push({
+        title: `${fmtInt(data.accounts_expired)} tài khoản hết hạn Cookie`,
+        detail: 'Cập nhật lại Cookie để không bị gián đoạn lịch đăng.',
+        actionLabel: 'Cập nhật',
+        onClick: () => navigate('accounts', { status: 'EXPIRED' }),
+        tone: 'danger',
+      })
+    }
+    if (data.failed_jobs > 0) {
+      alerts.push({
+        title: `${fmtInt(data.failed_jobs)} bài đăng bị lỗi`,
+        detail: 'Xem nguyên nhân và thử đăng lại trong mục Lịch đăng.',
+        actionLabel: 'Xem lỗi',
+        onClick: () => navigate('publishing', { status: 'FAILED' }),
+        tone: 'danger',
+      })
+    }
+    if (data.matches_pending > 0) {
+      alerts.push({
+        title: `${fmtInt(data.matches_pending)} sản phẩm chờ ghép`,
+        detail: 'Ghép sản phẩm Shopee để tự động gắn giỏ hàng khi đăng.',
+        actionLabel: 'Ghép ngay',
+        onClick: () => navigate('matching', { status: 'REVIEW' }),
+        tone: 'warning',
+      })
+    }
+  }
+
+  const recentJobs = data?.video_progress_cards ?? []
+  const accountsDigest = data?.accounts_digest ?? []
+  const latestEvent = data?.recent_events?.[0]
 
   return (
     <div className="flex flex-col gap-5 pb-10">
       <PageHeader
         title="Tổng quan"
-        subtitle="Theo dõi KPI vận hành, tiến độ 5 bước từ thu thập kênh đến đăng bài Shopee Video."
+        subtitle="Tình hình tài khoản, video và lịch đăng hôm nay."
         actions={
           <>
             <Button
               variant="secondary"
               loading={dashboardQuery.isFetching}
-              onClick={() => void dashboardQuery.refetch()}
+              onClick={() => void Promise.all([dashboardQuery.refetch(), !privacyMode ? accountsQuery.refetch() : Promise.resolve()])}
             >
               <RefreshCw className="h-3.5 w-3.5" /> Làm mới
             </Button>
             <Button
               variant="primary"
               loading={scheduleAllMut.isPending}
-              onClick={() => void handleScheduleAll()}
+              onClick={() => void handleGenerateAll()}
             >
-              <Sparkles className="h-3.5 w-3.5" /> Rải lịch tất cả
+              <Sparkles className="h-3.5 w-3.5" /> Chạy lịch tự động
             </Button>
           </>
         }
       />
 
-      {/* KPI Strip */}
+      <DesktopNoticeBanner contextText="Vẫn xem được số liệu và lịch đăng, nhưng cần mở App máy tính để tải và Mix video." />
+
       <KpiStrip
-        cols={5}
+        cols={privacyMode ? 3 : 4}
         items={[
           {
             label: 'Tài khoản Shopee',
-            value: data ? `${data.accounts_live}/${data.accounts_total}` : '—',
+            value: data ? `${fmtInt(data.accounts_live)}/${fmtInt(data.accounts_total)}` : '—',
             sub: data?.accounts_expired
-              ? `${data.accounts_expired} hết hạn Cookie`
-              : 'Phiên đăng nhập ổn định',
+              ? `${fmtInt(data.accounts_expired)} tài khoản hết hạn Cookie`
+              : 'Tất cả đang hoạt động',
             tone: data?.accounts_expired ? 'warning' : 'success',
             onClick: () => navigate('accounts'),
           },
           {
-            label: 'Kênh TikTok',
-            value: data ? fmtInt(data.channels_total) : '—',
-            sub: data ? `${fmtInt(data.videos_total)} video (${fmtInt(data.videos_downloaded)} đã tải)` : '',
+            label: 'Đã đăng hôm nay',
+            value: data ? `${fmtInt(data.published_today)}/${fmtInt(totalDailyPublishLimit)}` : '—',
+            sub: data ? `${fmtInt(data.scheduled_pending)} bài chờ đăng` : '',
             tone: 'neutral',
-            onClick: () => navigate('channels'),
+            onClick: () => navigate('publishing'),
           },
-          {
-            label: 'Ghép sản phẩm',
-            value: data ? `${fmtInt(data.matches_confirmed)}/${fmtInt(data.products_total)}` : '—',
-            sub: data ? `${fmtInt(data.matches_pending)} sản phẩm chờ duyệt` : '',
-            tone: data?.matches_pending ? 'warning' : 'info',
-            onClick: () => navigate('matching'),
-          },
+          ...(!privacyMode
+            ? [
+                {
+                  label: 'Hoa hồng 30 ngày',
+                  value: data ? fmtVnd(totalCommission30d) : '—',
+                  sub: data ? `Từ ${fmtInt(data.accounts_total)} tài khoản` : '',
+                  tone: 'success' as const,
+                  onClick: () => navigate('accounts'),
+                },
+              ]
+            : []),
           {
             label: 'Video đã Mix',
             value: data ? fmtInt(data.mixed_videos) : '—',
-            sub: data ? `${fmtInt(data.presets_count)} preset · ${data.desktop_online_count} PC online` : '',
+            sub: data ? `${fmtInt(data.matches_confirmed)} sản phẩm đã ghép` : '',
             tone: 'info',
             onClick: () => navigate('studio'),
-          },
-          {
-            label: 'Đã đăng hôm nay',
-            value: data ? fmtInt(data.published_today) : '—',
-            sub: data
-              ? `${fmtInt(data.scheduled_pending)} hẹn giờ · ${fmtInt(data.failed_jobs)} lỗi`
-              : '',
-            tone: data?.failed_jobs ? 'danger' : 'success',
-            onClick: () => navigate('publishing'),
           },
         ]}
       />
 
-      {/* 5-step Pipeline Progress Bar */}
-      <SectionPanel
-        title="Quy trình vận hành 5 bước"
-        subtitle="Nhấp vào bất kỳ bước nào để chuyển nhanh tới màn hình xử lý tương ứng."
-      >
+      {/* Pipeline Funnel Strip */}
+      <SectionPanel title="Tiến độ xử lý">
         <div className="grid grid-cols-1 divide-y divide-line-subtle sm:grid-cols-2 lg:grid-cols-5 lg:divide-x lg:divide-y-0">
-          {pipelineSteps.map((s) => (
-            <button
-              key={s.key}
-              type="button"
-              onClick={() => navigate(s.route)}
-              className="group flex flex-col justify-between gap-3 px-4 py-4 text-left transition-colors hover:bg-surface-subtle/75"
-            >
-              <div className="flex items-center justify-between text-ink-muted">
-                <span className="font-mono text-[11.5px] font-semibold text-ink-faint">
-                  {s.step}
-                </span>
-                <span className="text-ink-muted transition-colors group-hover:text-brand">
-                  {s.icon}
-                </span>
-              </div>
-              <div>
-                <div className="text-[12.5px] font-medium text-ink-secondary">{s.label}</div>
-                <div className="mt-1 font-mono text-[19px] font-bold text-ink tabular-nums">
-                  {s.value}
+          {loading && pipelineSteps.length === 0
+            ? Array.from({ length: 5 }).map((_, i) => (
+                <div key={i} className="flex flex-col justify-between gap-3 px-4 py-4">
+                  <div className="flex items-center justify-between">
+                    <div className="h-3.5 w-6 rounded svs-skeleton" />
+                    <div className="h-4 w-4 rounded svs-skeleton" />
+                  </div>
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-28 rounded svs-skeleton" />
+                    <div className="h-6 w-20 rounded svs-skeleton" />
+                    <div className="h-3 w-32 rounded svs-skeleton" />
+                  </div>
                 </div>
-                <div className="mt-1 flex items-center justify-between gap-1 text-[12px]">
-                  <StatusText tone={s.completed ? 'success' : 'neutral'}>
-                    {s.completed ? 'Đã sẵn sàng' : 'Cần bổ sung'}
-                  </StatusText>
-                  <ArrowRight className="h-3.5 w-3.5 shrink-0 text-brand opacity-0 transition-opacity group-hover:opacity-100" />
-                </div>
-              </div>
-            </button>
-          ))}
+              ))
+            : pipelineSteps.map((s) => (
+                <button
+                  key={s.step}
+                  type="button"
+                  onClick={() => navigate(s.route)}
+                  className="group flex flex-col justify-between gap-3 px-4 py-4 text-left transition-colors hover:bg-surface-subtle/75"
+                >
+                  <div className="flex items-center justify-between text-ink-muted">
+                    <span className="font-mono text-[11.5px] font-semibold text-ink-faint">{s.step}</span>
+                    <span className="text-ink-muted transition-colors group-hover:text-brand">{s.icon}</span>
+                  </div>
+                  <div>
+                    <div className="text-[12.5px] font-medium text-ink-secondary">{s.label}</div>
+                    <div className="mt-1 font-mono text-[19px] font-bold text-ink tabular-nums">{s.value}</div>
+                    <div className="mt-1 flex items-center justify-between gap-1 text-[12px] text-ink-muted">
+                      <span className="truncate">{s.sub}</span>
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-brand opacity-0 transition-opacity group-hover:opacity-100" />
+                    </div>
+                  </div>
+                </button>
+              ))}
         </div>
       </SectionPanel>
 
-      {/* Quota Summary Card (matching QuotaPlanModal 1:1) */}
-      {quota && (
-        <SectionPanel
-          title="Hạn mức API & Gói dịch vụ"
-          subtitle={`Gói hiện tại: ${quota.displayName} (${quota.planCode.toUpperCase()}) · Hết hạn: ${fmtDateOnly(quota.planExpiresAt)}`}
-          actions={
-            <Button size="sm" variant="secondary" onClick={openQuotaModal}>
-              <Gauge className="h-3.5 w-3.5" /> Xem chi tiết gói
-            </Button>
-          }
-        >
-          <div className="flex flex-col gap-3 p-5">
-            {quota.planExpired && (
-              <div
-                role="alert"
-                className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-[13px] text-amber-900"
-              >
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                <span>
-                  Gói <strong>{quota.planCode.toUpperCase()}</strong> đã hết hạn. Hệ thống đang áp dụng giới hạn gói <strong>Dùng thử (FREE)</strong>.
-                </span>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="rounded-xl border border-line bg-surface-subtle/40 px-4 py-3">
-                <div className="text-[12px] text-ink-muted">Tổng đơn vị API hôm nay</div>
-                <div className="mt-1 font-mono text-[18px] font-bold text-ink">
-                  {fmtInt(totalUnitsUsed)} / {fmtInt(totalUnitsLimit)}
-                </div>
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-line">
-                  <div
-                    className={cn(
-                      'h-full rounded-full transition-all',
-                      usagePct >= 90 ? 'bg-red-500' : usagePct >= 70 ? 'bg-amber-500' : 'bg-brand'
-                    )}
-                    style={{ width: `${usagePct}%` }}
-                  />
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-line bg-surface-subtle/40 px-4 py-3">
-                <div className="text-[12px] text-ink-muted">Lượt gọi TikTok</div>
-                <div className="mt-1 font-mono text-[18px] font-bold text-ink">
-                  {fmtInt(tiktokUsed)}
-                </div>
-                <div className="mt-1 text-[11.5px] text-ink-muted">
-                  Tối đa {fmtInt(quota.maxTiktokChannels)} kênh TikTok
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-line bg-surface-subtle/40 px-4 py-3">
-                <div className="text-[12px] text-ink-muted">Lượt gọi Shopee</div>
-                <div className="mt-1 font-mono text-[18px] font-bold text-ink">
-                  {fmtInt(shopeeUsed)}
-                </div>
-                <div className="mt-1 text-[11.5px] text-ink-muted">
-                  Tối đa {fmtInt(quota.dailyPublishPerAccount)} bài/ngày/tài khoản
-                </div>
-              </div>
-            </div>
-          </div>
-        </SectionPanel>
-      )}
-
       {/* Actionable Alerts */}
       {alerts.length > 0 && (
-        <SectionPanel
-          title="Cần xử lý ưu tiên"
-          subtitle="Các điểm nghẽn có thể ảnh hưởng trực tiếp tới lịch đăng hôm nay."
-        >
+        <SectionPanel title="Cần xử lý">
           <div className="divide-y divide-line-subtle">
             {alerts.map((al, i) => (
               <div key={i} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
@@ -422,11 +319,91 @@ export default function DashboardPage() {
         </SectionPanel>
       )}
 
-      {/* Accounts & Channels Digest */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+      {/* Two-column operational detail */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.35fr_1fr]">
+        {/* Publishing Queue Feed */}
         <SectionPanel
-          title="Tài khoản Shopee"
-          subtitle="Tiến độ đăng bài và trạng thái phiên hôm nay."
+          title="Bài đăng gần đây"
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => navigate('publishing')}>
+              Xem tất cả <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          }
+        >
+          {recentJobs.length === 0 ? (
+            <div className="px-5 py-10 text-center text-[13px] text-ink-muted">
+              Chưa có bài đăng nào gần đây. Tạo lịch đăng mới trong mục Lịch đăng.
+            </div>
+          ) : (
+            <div className="divide-y divide-line-subtle">
+              {recentJobs.map((job) => (
+                <div key={job.job_id} className="flex items-center gap-3.5 px-5 py-3 hover:bg-surface-subtle/60">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openVideoPreview({
+                        videoId: job.video_id,
+                        caption: job.caption || `Video #${job.video_id}`,
+                        handle: job.channel_handle || 'tiktok',
+                        thumbnailUrl: job.thumbnail_url,
+                        durationSeconds: 20,
+                      })
+                    }
+                    className="group relative h-14 w-10 shrink-0 overflow-hidden rounded-md border border-line"
+                  >
+                    <MediaThumb src={job.thumbnail_url} alt={job.video_id} className="h-full w-full" />
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity group-hover:opacity-100">
+                      <Play className="h-3.5 w-3.5 text-white" />
+                    </span>
+                  </button>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[13px] font-semibold text-ink">
+                      {job.caption || `Video #${job.video_id}`}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] text-ink-muted">
+                      <span className="font-medium text-ink-secondary">{job.account_name || 'Tài khoản Shopee'}</span>
+                      {job.channel_handle && (
+                        <>
+                          <span>·</span>
+                          <span>@{job.channel_handle}</span>
+                        </>
+                      )}
+                      {(job.scheduled_at || job.executed_at) && (
+                        <>
+                          <span>·</span>
+                          <span className="font-mono tabular-nums">
+                            {fmtShortDateTime(job.scheduled_at || job.executed_at)}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="shrink-0 text-right">
+                    {job.status === 'PUBLISHED' ? (
+                      <StatusText tone="success">Đã đăng</StatusText>
+                    ) : job.status === 'FAILED' ? (
+                      <StatusText tone="danger">Lỗi</StatusText>
+                    ) : job.status === 'OUTCOME_UNKNOWN' ? (
+                      <StatusText tone="warning">Chưa rõ kết quả</StatusText>
+                    ) : job.status === 'DRYRUN_OK' ? (
+                      <StatusText tone="info">Chạy thử OK</StatusText>
+                    ) : job.status === 'RUNNING' ? (
+                      <StatusText tone="info">Đang đăng</StatusText>
+                    ) : (
+                      <StatusText tone="warning">Chờ đăng</StatusText>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionPanel>
+
+        {/* Accounts Quota & Health Digest */}
+        <SectionPanel
+          title="Tiến độ đăng hôm nay"
           actions={
             <Button size="sm" variant="ghost" onClick={() => navigate('accounts')}>
               Xem tất cả <ArrowRight className="h-3.5 w-3.5" />
@@ -434,146 +411,81 @@ export default function DashboardPage() {
           }
         >
           {accountsDigest.length === 0 ? (
-            <EmptyState
-              icon={<Users className="h-5 w-5" />}
-              title="Chưa có tài khoản Shopee"
-              detail="Thêm tài khoản Shopee để bắt đầu đăng video tự động."
-            />
+            <div className="px-5 py-10 text-center text-[13px] text-ink-muted">
+              Chưa có tài khoản Shopee nào. Thêm tài khoản để theo dõi tiến độ đăng hôm nay.
+            </div>
           ) : (
             <div className="divide-y divide-line-subtle">
-              {accountsDigest.map((acc) => (
-                <div key={acc.id} className="flex items-center justify-between gap-3 px-5 py-3">
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-semibold text-ink">{acc.name}</div>
-                    <div className="font-mono text-[11.5px] text-ink-muted">
-                      SPC_U: {acc.spc_u} · {acc.username || acc.nickname || '—'}
+              {accountsDigest.map((acc) => {
+                const pct = Math.min(100, Math.round((acc.published_today / Math.max(1, acc.daily_quota)) * 100))
+                const comm30 = accountCommissionMap.get(acc.id) ?? 0
+                return (
+                  <div
+                    key={acc.id}
+                    onClick={() => navigate('accounts')}
+                    className="flex cursor-pointer flex-col gap-2 px-5 py-3.5 transition-colors hover:bg-surface-subtle/60"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-[13.5px] font-semibold text-ink">
+                          {acc.name || acc.nickname || acc.username || 'Tài khoản Shopee'}
+                        </div>
+                        <div className="text-[12px] text-ink-muted">
+                          @{acc.username || 'shopee'}
+                          {!privacyMode && (
+                            <>
+                              {' '}· Hoa hồng 30 ngày:{' '}
+                              <span className="font-mono font-medium text-ink-secondary tabular-nums">
+                                {fmtVnd(comm30)}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <StatusText tone={acc.cookie_status === 'LIVE' ? 'success' : 'danger'}>
+                        {acc.cookie_status === 'LIVE' ? 'Hoạt động' : 'Hết hạn'}
+                      </StatusText>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-hover">
+                        <div
+                          className={cn(
+                            'h-full rounded-full',
+                            acc.cookie_status !== 'LIVE' ? 'bg-slate-300' : 'bg-brand'
+                          )}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                      <span className="font-mono text-[11.5px] text-ink-muted tabular-nums">
+                        {fmtInt(acc.published_today)}/{fmtInt(acc.daily_quota)} bài
+                      </span>
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-3 text-right">
-                    <div className="font-mono text-[12px] text-ink-secondary">
-                      {acc.published_today}/{acc.daily_quota} bài · {acc.scheduled_pending} chờ
-                    </div>
-                    <StatusText tone={acc.cookie_status === 'LIVE' ? 'success' : 'warning'}>
-                      {acc.cookie_status}
-                    </StatusText>
-                  </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
-        </SectionPanel>
 
-        <SectionPanel
-          title="Kênh TikTok nguồn"
-          subtitle="Tổng hợp số video thu thập, đã tải về PC và sản phẩm gắn giỏ."
-          actions={
-            <Button size="sm" variant="ghost" onClick={() => navigate('channels')}>
-              Xem tất cả <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          }
-        >
-          {channelsDigest.length === 0 ? (
-            <EmptyState
-              icon={<Share2 className="h-5 w-5" />}
-              title="Chưa có kênh TikTok"
-              detail="Thêm kênh TikTok nguồn để thu thập video và sản phẩm."
-            />
-          ) : (
-            <div className="divide-y divide-line-subtle">
-              {channelsDigest.map((ch) => (
-                <div key={ch.id} className="flex items-center justify-between gap-3 px-5 py-3">
-                  <div className="min-w-0">
-                    <div className="truncate text-[13px] font-semibold text-ink">
-                      @{ch.handle}
-                    </div>
-                    <div className="truncate text-[12px] text-ink-muted">
-                      {ch.display_name || 'Kênh TikTok'}
-                    </div>
-                  </div>
-                  <div className="shrink-0 font-mono text-[12px] text-ink-secondary">
-                    {fmtInt(ch.video_count)} video · {fmtInt(ch.downloaded_count)} MP4 ·{' '}
-                    {fmtInt(ch.product_count)} SP
-                  </div>
-                </div>
-              ))}
+          <div className="border-t border-line bg-surface-subtle/40 px-5 py-3">
+            <div className="flex items-center justify-between text-[12px] text-ink-muted">
+              <span>Hoạt động gần nhất</span>
+              <button
+                type="button"
+                onClick={() => navigate('logs')}
+                className="font-medium text-brand hover:underline"
+              >
+                Xem nhật ký
+              </button>
             </div>
-          )}
-        </SectionPanel>
-      </div>
-
-      {/* Video Progress Cards & Recent Events */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1.2fr_1fr]">
-        <SectionPanel
-          title="Tiến độ bài đăng gần đây"
-          subtitle="Các bài đăng vừa xử lý hoặc sắp đến giờ hẹn."
-          actions={
-            <Button size="sm" variant="ghost" onClick={() => navigate('publishing')}>
-              Mở Đăng &amp; Lịch <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          }
-        >
-          {progressCards.length === 0 ? (
-            <EmptyState
-              icon={<Laptop className="h-5 w-5" />}
-              title="Chưa có bài đăng nào gần đây"
-              detail="Tạo bài đăng mới hoặc chạy lịch tự động để xem tiến độ tại đây."
-            />
-          ) : (
-            <div className="divide-y divide-line-subtle">
-              {progressCards.map((card) => (
-                <div key={card.job_id} className="flex items-center justify-between gap-3 px-5 py-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium text-ink">
-                      {card.caption || `Video #${card.video_id}`}
-                    </div>
-                    <div className="mt-0.5 text-[12px] text-ink-muted">
-                      {card.account_name} · {card.stage_label || card.status} ·{' '}
-                      {fmtShortDateTime(card.scheduled_at || card.executed_at)}
-                    </div>
-                  </div>
-                  <StatusText tone={card.tone}>{card.status}</StatusText>
-                </div>
-              ))}
-            </div>
-          )}
-        </SectionPanel>
-
-        <SectionPanel
-          title="Nhật ký hoạt động mới nhất"
-          subtitle="Các sự kiện vận hành mới nhất trong hệ thống."
-          actions={
-            <Button size="sm" variant="ghost" onClick={() => navigate('logs')}>
-              Xem nhật ký <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          }
-        >
-          {recentEvents.length === 0 ? (
-            <EmptyState
-              icon={<ScrollText className="h-5 w-5" />}
-              title="Chưa có sự kiện nào"
-              detail="Nhật ký vận hành sẽ tự động hiển thị tại đây khi hệ thống hoạt động."
-            />
-          ) : (
-            <div className="divide-y divide-line-subtle">
-              {recentEvents.map((ev) => (
-                <div key={ev.id} className="flex items-start justify-between gap-3 px-5 py-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusText tone={levelTone(ev.level)}>{ev.level}</StatusText>
-                      <span className="text-[12px] font-medium text-ink-secondary">{ev.area}</span>
-                      {ev.account_name && (
-                        <span className="text-[11.5px] text-ink-muted">· {ev.account_name}</span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 text-[12.5px] text-ink">{ev.message}</div>
-                  </div>
-                  <span className="shrink-0 font-mono text-[11.5px] text-ink-muted">
-                    {fmtShortDateTime(ev.created_at)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
+            {latestEvent && (
+              <div className="mt-1.5 flex items-center justify-between gap-2 text-[12.5px]">
+                <span className="truncate text-ink-secondary">{latestEvent.message}</span>
+                <span className="shrink-0 font-mono text-[11px] text-ink-faint">
+                  {fmtRelativeTime(latestEvent.created_at)}
+                </span>
+              </div>
+            )}
+          </div>
         </SectionPanel>
       </div>
     </div>

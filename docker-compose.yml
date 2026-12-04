@@ -91,9 +91,15 @@ services:
       - APP_ENV=production
       - APP_VERSION=${APP_VERSION:-3.0.0}
       - DATABASE_URL
-      - REDIS_QUEUE_URL=redis://redis-queue:6379/0
-      - REDIS_CACHE_URL=redis://redis-cache:6379/0
+      - REDIS_QUEUE_URL=${REDIS_QUEUE_URL:-redis://redis-queue:6379/0}
+      - REDIS_CACHE_URL=${REDIS_CACHE_URL:-redis://redis-cache:6379/0}
       - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-svs:}
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-20}
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8}
+      - ANTI_REPLAY_STRICT=${ANTI_REPLAY_STRICT:-}
+      - ANTI_REPLAY_WINDOW_SECONDS=${ANTI_REPLAY_WINDOW_SECONDS:-90}
+      - ANTI_REPLAY_TTL_SECONDS=${ANTI_REPLAY_TTL_SECONDS:-180}
       - SIGNER_POOL_HOST=signer-pool
       - SIGNER_POOL_PORT=9091
       - SIGNER_HOST=signer-pool
@@ -150,8 +156,8 @@ services:
       - APP_ENV=production
       - APP_VERSION=${APP_VERSION:-3.0.0}
       - DATABASE_URL
-      - REDIS_QUEUE_URL=redis://redis-queue:6379/0
-      - REDIS_CACHE_URL=redis://redis-cache:6379/0
+      - REDIS_QUEUE_URL=${REDIS_QUEUE_URL:-redis://redis-queue:6379/0}
+      - REDIS_CACHE_URL=${REDIS_CACHE_URL:-redis://redis-cache:6379/0}
       - REDIS_KEY_PREFIX=${REDIS_KEY_PREFIX:-svs:}
       - SIGNER_POOL_HOST=signer-pool
       - SIGNER_POOL_PORT=9091
@@ -200,7 +206,12 @@ services:
       context: ./signer-pool
       dockerfile: Dockerfile
     container_name: svs-v3-signer-pool
+    init: true
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     cpus: "2.0"
     mem_limit: 4g
     cpu_shares: 512
@@ -289,10 +300,14 @@ services:
       - 256mb
       - --maxmemory-policy
       - noeviction
+      - --requirepass
+      - "${REDIS_QUEUE_PASSWORD:-}"
+    environment:
+      - REDIS_QUEUE_PASSWORD=${REDIS_QUEUE_PASSWORD:-}
     volumes:
       - svs_v3_redis_queue:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_QUEUE_PASSWORD\" ]; then REDISCLI_AUTH=\"$$REDIS_QUEUE_PASSWORD\" redis-cli ping; else redis-cli ping; fi"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -316,8 +331,12 @@ services:
       - 512mb
       - --maxmemory-policy
       - allkeys-lru
+      - --requirepass
+      - "${REDIS_CACHE_PASSWORD:-}"
+    environment:
+      - REDIS_CACHE_PASSWORD=${REDIS_CACHE_PASSWORD:-}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_CACHE_PASSWORD\" ]; then REDISCLI_AUTH=\"$$REDIS_CACHE_PASSWORD\" redis-cli ping; else redis-cli ping; fi"]
       interval: 10s
       timeout: 3s
       retries: 5

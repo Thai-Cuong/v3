@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetApiClientState } from '@/api/client'
@@ -51,7 +51,10 @@ const OPENAPI_QUOTA_ACTIVE: QuotaSnapshot = {
   tiktok_requests_used: 24,
   shopee_requests_used: 56,
   shopee_signs_used: 12,
-  total_api_units_used: 80,
+  total_api_units_used: 56,
+  max_new_channels_per_day: 10,
+  tiktok_crawl_cooldown_sec: 180,
+  tiktok_crawls_per_hour: 20,
   publish_total_used: 3,
   shopee_accounts_used: 1,
   tiktok_channels_used: 4,
@@ -140,54 +143,65 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
     })
     globalThis.fetch = fetchMock as typeof fetch
 
-    const qc = createQueryClient()
-    render(
-      <QueryClientProvider client={qc}>
-        <AuthProvider skipBootstrap>
-          <AppShell />
-        </AuthProvider>
-      </QueryClientProvider>
-    )
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const qc = createQueryClient()
+      render(
+        <QueryClientProvider client={qc}>
+          <AuthProvider skipBootstrap>
+            <AppShell />
+          </AuthProvider>
+        </QueryClientProvider>
+      )
 
-    // 1. Register
-    fireEvent.click(screen.getByTestId('auth-mode-register'))
-    fireEvent.change(screen.getByTestId('register-name'), { target: { value: 'Trần Bán Hàng' } })
-    fireEvent.change(screen.getByTestId('register-email'), { target: { value: 'seller@svs.local' } })
-    fireEvent.change(screen.getByTestId('register-password'), { target: { value: 'MatKhau123!' } })
-    fireEvent.click(screen.getByTestId('register-submit'))
+      // 1. Register
+      fireEvent.click(screen.getByTestId('auth-mode-register'))
+      fireEvent.change(screen.getByTestId('register-name'), { target: { value: 'Trần Bán Hàng' } })
+      fireEvent.change(screen.getByTestId('register-email'), { target: { value: 'seller@svs.local' } })
+      fireEvent.change(screen.getByTestId('register-password'), { target: { value: 'MatKhau123!' } })
+      fireEvent.click(screen.getByTestId('register-submit'))
 
-    // Switches automatically to verify mode with email prefilled
-    const verifyEmailInput = await screen.findByTestId('verify-email')
-    expect((verifyEmailInput as HTMLInputElement).value).toBe('seller@svs.local')
+      // Switches automatically to verify mode with email prefilled & 60s countdown active
+      const verifyEmailInput = await screen.findByTestId('verify-email')
+      expect((verifyEmailInput as HTMLInputElement).value).toBe('seller@svs.local')
+      expect(screen.getByTestId('verify-resend-countdown')).toHaveTextContent('60s')
+      expect(screen.queryByTestId('verify-resend')).not.toBeInTheDocument()
 
-    // 2. Wrong OTP shows error banner
-    fireEvent.change(screen.getByTestId('verify-code'), { target: { value: '000000' } })
-    fireEvent.click(screen.getByTestId('verify-submit'))
-    expect(await screen.findByTestId('auth-error-banner')).toHaveTextContent(/Mã OTP không đúng/i)
+      // 2. Wrong OTP shows error banner
+      fireEvent.change(screen.getByTestId('verify-code'), { target: { value: '000000' } })
+      fireEvent.click(screen.getByTestId('verify-submit'))
+      expect(await screen.findByTestId('auth-error-banner')).toHaveTextContent(/Mã OTP không đúng/i)
 
-    // 3. Resend OTP
-    fireEvent.click(screen.getByTestId('verify-resend'))
-    expect(await screen.findByTestId('auth-success-banner')).toHaveTextContent(/Đã gửi lại mã OTP mới/i)
+      // 3. After 60s countdown expires, resend button appears
+      act(() => {
+        vi.advanceTimersByTime(60_000)
+      })
+      fireEvent.click(screen.getByTestId('verify-resend'))
+      expect(await screen.findByTestId('auth-success-banner')).toHaveTextContent(/Đã gửi lại mã OTP mới/i)
+      expect(screen.getByTestId('verify-resend-countdown')).toHaveTextContent('60s')
 
-    // 4. Correct OTP switches to login mode
-    fireEvent.change(screen.getByTestId('verify-code'), { target: { value: '654321' } })
-    fireEvent.click(screen.getByTestId('verify-submit'))
-    await screen.findByTestId('login-form')
+      // 4. Correct OTP switches to login mode
+      fireEvent.change(screen.getByTestId('verify-code'), { target: { value: '654321' } })
+      fireEvent.click(screen.getByTestId('verify-submit'))
+      await screen.findByTestId('login-form')
 
-    // 5. Login -> enters AppShell immediately without firing redundant GET /auth/me
-    fireEvent.change(screen.getByTestId('login-email'), { target: { value: 'seller@svs.local' } })
-    fireEvent.change(screen.getByTestId('login-password'), { target: { value: 'MatKhau123!' } })
-    fireEvent.click(screen.getByTestId('login-submit'))
+      // 5. Login -> enters AppShell immediately without firing redundant GET /auth/me
+      fireEvent.change(screen.getByTestId('login-email'), { target: { value: 'seller@svs.local' } })
+      fireEvent.change(screen.getByTestId('login-password'), { target: { value: 'MatKhau123!' } })
+      fireEvent.click(screen.getByTestId('login-submit'))
 
-    await waitFor(() => {
-      expect(screen.getByLabelText('Điều hướng chính')).toBeInTheDocument()
-    })
-    expect(meCalls).toBe(0)
+      await waitFor(() => {
+        expect(screen.getByLabelText('Điều hướng chính')).toBeInTheDocument()
+      })
+      expect(meCalls).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('handles EMAIL_NOT_VERIFIED quick switch, Forgot/Reset Password, and Change Password', async () => {
     const calledUrls: string[] = []
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       calledUrls.push(url)
       if (url === '/api/v3/auth/login') {
@@ -204,7 +218,20 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
         )
       }
       if (url === '/api/v3/auth/forgot-password') {
-        return jsonResp({ ok: true, message: 'Mã đặt lại đã được gửi' })
+        const body = JSON.parse(String(init?.body || '{}')) as { email?: string }
+        if (body.email === 'missing@svs.local') {
+          return jsonResp(
+            {
+              error: {
+                code: 'NOT_FOUND',
+                message: 'Email này chưa được đăng ký trong hệ thống.',
+                request_id: 'req_forgot_404',
+              },
+            },
+            404
+          )
+        }
+        return jsonResp({ ok: true, message: 'Đã gửi mã xác nhận đến email của bạn.' })
       }
       if (url === '/api/v3/auth/reset-password') {
         return jsonResp({ ok: true, message: 'Đặt lại mật khẩu thành công' })
@@ -233,16 +260,51 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
     fireEvent.click(gotoVerifyBtn)
     expect(screen.getByTestId('verify-form')).toBeInTheDocument()
 
-    // Forgot + Reset Password flow
-    fireEvent.click(screen.getByTestId('auth-mode-forgot'))
-    fireEvent.change(screen.getByTestId('forgot-email'), { target: { value: 'seller@svs.local' } })
-    fireEvent.click(screen.getByTestId('forgot-submit'))
-    await screen.findByTestId('reset-form')
+    // Return to login, then open Forgot + Reset Password flow with 404 check & 60s countdown
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      fireEvent.click(screen.getByTestId('auth-back-login'))
+      fireEvent.click(screen.getByTestId('auth-mode-forgot'))
+      expect(screen.queryByTestId('forgot-have-code')).not.toBeInTheDocument()
 
-    fireEvent.change(screen.getByTestId('reset-code'), { target: { value: '112233' } })
-    fireEvent.change(screen.getByTestId('reset-new-password'), { target: { value: 'NewPass999!' } })
-    fireEvent.click(screen.getByTestId('reset-submit'))
-    await screen.findByTestId('login-form')
+      // Code, new password, and submit stay locked before sending code
+      expect(screen.getByTestId('reset-code')).toBeDisabled()
+      expect(screen.getByTestId('reset-new-password')).toBeDisabled()
+      expect(screen.getByTestId('reset-submit')).toBeDisabled()
+
+      // Non-existent email stays locked and shows clear error
+      fireEvent.change(screen.getByTestId('forgot-email'), { target: { value: 'missing@svs.local' } })
+      fireEvent.click(screen.getByTestId('forgot-submit'))
+      expect(await screen.findByTestId('auth-error-banner')).toHaveTextContent('chưa được đăng ký')
+      expect(screen.getByTestId('forgot-form')).toBeInTheDocument()
+      expect(screen.queryByTestId('reset-form')).not.toBeInTheDocument()
+      expect(screen.getByTestId('reset-code')).toBeDisabled()
+
+      // Valid email unlocks code/password fields, locks email input & starts 60s inline resend countdown
+      fireEvent.change(screen.getByTestId('forgot-email'), { target: { value: 'seller@svs.local' } })
+      fireEvent.click(screen.getByTestId('forgot-submit'))
+      await screen.findByTestId('reset-form')
+      expect(screen.getByTestId('forgot-email')).toBeDisabled()
+      expect(screen.getByTestId('reset-code')).toBeEnabled()
+      expect(screen.getByTestId('reset-new-password')).toBeEnabled()
+      expect(screen.getByTestId('reset-submit')).toBeEnabled()
+      expect(screen.getByTestId('forgot-resend-countdown')).toHaveTextContent('60s')
+      expect(screen.queryByTestId('forgot-resend')).not.toBeInTheDocument()
+
+      // After 60s, resend button appears and triggers resend directly at step 2
+      act(() => {
+        vi.advanceTimersByTime(60_000)
+      })
+      fireEvent.click(screen.getByTestId('forgot-resend'))
+      expect(await screen.findByTestId('forgot-resend-countdown')).toHaveTextContent('60s')
+
+      fireEvent.change(screen.getByTestId('reset-code'), { target: { value: '112233' } })
+      fireEvent.change(screen.getByTestId('reset-new-password'), { target: { value: 'NewPass999!' } })
+      fireEvent.click(screen.getByTestId('reset-submit'))
+      await screen.findByTestId('login-form')
+    } finally {
+      vi.useRealTimers()
+    }
 
     unmount()
 
@@ -296,7 +358,8 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
       </QueryClientProvider>
     )
 
-    fireEvent.click(screen.getByTestId('topbar-quota-button'))
+    fireEvent.click(screen.getByRole('button', { name: /Trần Bán Hàng/i }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /Gói dịch vụ/i }))
     const modal = await screen.findByTestId('quota-modal')
 
     expect(within(modal).getByTestId('quota-plan-expired-banner')).toHaveTextContent(/Gói VIP đã hết hạn/i)
@@ -305,7 +368,7 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
     expect(within(modal).getByTestId('quota-total-bar')).toBeInTheDocument()
     expect(within(modal).getByTestId('quota-tiktok-value')).toHaveTextContent('11')
     expect(within(modal).getByTestId('quota-shopee-value')).toHaveTextContent('14')
-    expect(within(modal).getByTestId('quota-total-value')).toHaveTextContent('25 / 30')
+    expect(within(modal).getByTestId('quota-total-value')).toHaveTextContent('14 / 30')
     expect(within(modal).getByTestId('quota-limit-publish')).toHaveTextContent('2')
   })
 
@@ -340,6 +403,132 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
       const body = init?.body ? JSON.parse(String(init.body)) : undefined
       calls.push({ method, url, body })
 
+      if (url === `/api/v3/admin/users/${OPENAPI_USER.id}/workspace` && method === 'GET') {
+        return jsonResp({
+          user: {
+            id: OPENAPI_USER.id,
+            email: OPENAPI_USER.email,
+            name: OPENAPI_USER.name,
+            role: 'user',
+            email_verified: true,
+            plan_code: 'vip1',
+            plan_display_name: 'VIP 1',
+            plan_expires_at: null,
+            is_suspended: false,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          summary: {
+            orders_30d: 12,
+            clicks_30d: 450,
+            gmv_30d: 8500000,
+            est_commission_30d: 420000,
+            net_commission_30d: 390000,
+            shopee_accounts_count: 1,
+            tiktok_channels_count: 1,
+            total_videos_count: 25,
+          },
+          shopee_accounts: [
+            {
+              id: 'acc-ws-1',
+              name: 'Shop VIP Gia Dụng',
+              username: 'shopvip_gd',
+              nickname: 'Shop VIP',
+              spc_u: '8003605475',
+              shop_id: '112233',
+              affiliate_id: '998877',
+              cookie_status: 'LIVE',
+              can_post_video: true,
+              can_attach_cart: true,
+              can_live: true,
+              affiliate_frozen_reason: '',
+              payment_status: 'APPROVED',
+              tax_status: 'APPROVED',
+              egress_mode: 'pc_tunnel',
+              device_model: 'SM-S908E',
+              daily_quota: 5,
+              published_today: 2,
+              orders_30d: 12,
+              clicks_30d: 450,
+              gmv_30d: 8500000,
+              est_commission_30d: 420000,
+              net_commission_30d: 390000,
+              channel_video_count: 8,
+              channel_total_views: 18500,
+              channel_total_likes: 640,
+              unread_notifications: 0,
+              last_synced_at: '2026-12-02T01:00:00Z',
+              recent_videos: [
+                {
+                  post_id: 'post_101',
+                  video_id: 'vid_101',
+                  caption: 'Review nồi chiên không dầu',
+                  cover_url: '',
+                  video_url: '',
+                  products_count: 1,
+                  views: 3200,
+                  likes: 120,
+                  comments: 8,
+                  shares: 3,
+                  posted_at: '2026-12-02T00:30:00Z',
+                },
+              ],
+            },
+          ],
+          tiktok_channels: [
+            {
+              id: 'ch-ws-1',
+              handle: 'reviewgiadung',
+              display_name: 'Review Gia Dụng',
+              follower_count: 52000,
+              video_count_saved: 25,
+              downloaded_video_count: 10,
+              mixed_video_count: 6,
+              crawl_status: 'COMPLETED',
+              crawl_error: '',
+              last_crawled_at: '2026-12-02T01:00:00Z',
+            },
+          ],
+          desktop_devices: [],
+        })
+      }
+      if (url.startsWith('/api/v3/admin/shopee-accounts') && method === 'GET') {
+        return jsonResp({
+          items: [
+            {
+              id: 'acc-ws-1',
+              owner_user_id: OPENAPI_USER.id,
+              owner_email: OPENAPI_USER.email,
+              owner_name: OPENAPI_USER.name,
+              owner_plan_code: 'vip1',
+              name: 'Shop VIP Gia Dụng',
+              username: 'shopvip_gd',
+              nickname: 'Shop VIP',
+              spc_u: '8003605475',
+              shop_id: '112233',
+              affiliate_id: '998877',
+              cookie_status: 'LIVE',
+              can_post_video: true,
+              can_attach_cart: true,
+              can_live: true,
+              egress_mode: 'pc_tunnel',
+              device_model: 'SM-S908E',
+              channel_video_count: 8,
+              channel_total_views: 18500,
+              channel_total_likes: 640,
+              orders_30d: 12,
+              clicks_30d: 450,
+              gmv_30d: 8500000,
+              est_commission_30d: 420000,
+              net_commission_30d: 390000,
+              last_synced_at: '2026-12-02T01:00:00Z',
+              updated_at: '2026-12-02T01:00:00Z',
+            },
+          ],
+          total: 1,
+          limit: 50,
+          offset: 0,
+        })
+      }
       if (url.startsWith('/api/v3/admin/users') && method === 'GET') {
         return jsonResp({
           items: [
@@ -476,7 +665,7 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
       </QueryClientProvider>
     )
 
-    // Tab 1: Users -> edit plan & save
+    // Tab 1: Users -> edit plan & save + open Customer Workspace Drawer
     const editBtn = await screen.findByTestId(`admin-user-edit-${OPENAPI_USER.id}`)
     fireEvent.click(editBtn)
     fireEvent.change(screen.getByTestId('admin-user-plan-select'), { target: { value: 'vip2' } })
@@ -489,11 +678,22 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
       ).toBe(true)
     })
 
-    // Tab 2: Usage
+    fireEvent.click(screen.getByTestId(`admin-user-view-${OPENAPI_USER.id}`))
+    const wsDrawer = await screen.findByTestId('admin-user-workspace-drawer')
+    expect(await within(wsDrawer).findByText('Shop VIP Gia Dụng')).toBeInTheDocument()
+    expect(within(wsDrawer).getByText('Review nồi chiên không dầu')).toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'Escape' })
+
+    // Tab 2: Global Shopee Accounts
+    fireEvent.click(screen.getByTestId('admin-tab-shopee-accounts'))
+    expect(await screen.findByText('Shop VIP Gia Dụng')).toBeInTheDocument()
+
+    // Tab 2: Usage (clean Vietnamese columns, zero raw technical strings)
     fireEvent.click(screen.getByTestId('admin-tab-usage'))
     await waitFor(() => {
-      expect(screen.getByText(/shopee:check_live/i)).toBeInTheDocument()
+      expect(screen.getByText(OPENAPI_USER.email)).toBeInTheDocument()
     })
+    expect(screen.queryByText(/shopee:check_live/i)).toBeNull()
 
     // Tab 3: Plans -> edit vip1 & save
     fireEvent.click(screen.getByTestId('admin-tab-plans'))

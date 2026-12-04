@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   apiRequest,
@@ -28,17 +28,77 @@ import type {
 } from '@/shared/types'
 
 export const PRIVACY_MODE_STORAGE_KEY = 'svs_privacy_mode'
+const MAX_FINISHED_JOBS = 50
 
-export type BackgroundJobStatus = 'running' | 'done' | 'error'
+export type BackgroundJobStatus = 'queued' | 'running' | 'done' | 'error'
+export type BackgroundJobKind =
+  | 'pipeline'
+  | 'download'
+  | 'mix'
+  | 'publish'
+  | 'crawl'
+  | 'matching'
+  | 'account'
+  | 'system'
 
 export interface BackgroundJobItem {
   id: string
-  kind: 'pipeline' | 'download' | 'mix' | 'publish' | 'crawl' | 'matching'
+  kind: BackgroundJobKind
   label: string
   detail: string
   status: BackgroundJobStatus
   progress: number
   updatedAt: string
+  updatedMs?: number
+}
+
+const VALID_JOB_KINDS: ReadonlySet<string> = new Set<BackgroundJobKind>([
+  'pipeline',
+  'download',
+  'mix',
+  'publish',
+  'crawl',
+  'matching',
+  'account',
+  'system',
+])
+
+function resolveItemMs(item: { updatedMs?: number; updatedAt?: string }): number {
+  if (typeof item.updatedMs === 'number' && Number.isFinite(item.updatedMs) && item.updatedMs > 0) {
+    return item.updatedMs
+  }
+  if (item.updatedAt) {
+    const parsed = Date.parse(item.updatedAt)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return Date.now()
+}
+
+function capAndOrderJobs(items: BackgroundJobItem[]): BackgroundJobItem[] {
+  const active = items.filter((item) => item.status === 'queued' || item.status === 'running')
+  const finished = items
+    .filter((item) => item.status === 'done' || item.status === 'error')
+    .sort((a, b) => resolveItemMs(b) - resolveItemMs(a))
+    .slice(0, MAX_FINISHED_JOBS)
+  return [...active, ...finished]
+}
+
+function mergeBackgroundJob(prev: BackgroundJobItem[], job: BackgroundJobItem): BackgroundJobItem[] {
+  const incomingMs = resolveItemMs(job)
+  const existing = prev.find((item) => item.id === job.id)
+  if (existing && resolveItemMs(existing) > incomingMs) {
+    return prev
+  }
+  const normalized: BackgroundJobItem = { ...job, updatedMs: incomingMs }
+  const withoutOld = prev.filter((item) => item.id !== job.id)
+  return capAndOrderJobs([normalized, ...withoutOld])
+}
+
+function extractEventMessage(p: Record<string, unknown>): string {
+  if (typeof p.message === 'string' && p.message.trim()) return p.message.trim()
+  if (typeof p.detail === 'string' && p.detail.trim()) return p.detail.trim()
+  if (typeof p.error === 'string' && p.error.trim()) return p.error.trim()
+  return ''
 }
 
 export interface AutoPrepareState {
@@ -67,18 +127,62 @@ function normalizeJobFromEvent(ev: RealtimeEvent): {
     typeof p.updated_at === 'string' && p.updated_at
       ? p.updated_at
       : ev.timestamp || new Date().toISOString()
+  const updatedMs =
+    typeof p.updated_ms === 'number' && Number.isFinite(p.updated_ms) && p.updated_ms > 0
+      ? p.updated_ms
+      : Date.parse(nowIso) || Date.now()
+  const eventMsg = extractEventMessage(p)
+
+  if (ev.type === 'task.updated') {
+    const id = String(p.id ?? p.task_id ?? '').trim()
+    if (!id) return { job: null }
+    const rawKind = String(p.kind ?? 'system').toLowerCase()
+    const kind: BackgroundJobKind = VALID_JOB_KINDS.has(rawKind)
+      ? (rawKind as BackgroundJobKind)
+      : 'system'
+    const rawSt = String(p.status ?? 'running').toLowerCase()
+    const status: BackgroundJobStatus =
+      rawSt === 'queued' || rawSt === 'running' || rawSt === 'done' || rawSt === 'error'
+        ? rawSt
+        : 'running'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : status === 'done' || status === 'error'
+          ? 100
+          : status === 'queued'
+            ? 0
+            : 35
+    return {
+      job: {
+        id,
+        kind,
+        label: typeof p.label === 'string' && p.label.trim() ? p.label.trim() : 'Tác vụ nền',
+        detail: eventMsg,
+        status,
+        progress,
+        updatedAt: nowIso,
+        updatedMs,
+      },
+    }
+  }
 
   if (ev.type === 'pipeline.progress') {
     const videoId = String(p.video_id ?? '').trim()
     const rawStage = String(p.stage ?? p.status ?? 'queued').toLowerCase()
+    const rawStep = String(p.step ?? '').toUpperCase()
     const stage: AutoPrepareState['stage'] =
-      rawStage === 'downloading' ||
-      rawStage === 'mixing' ||
-      rawStage === 'done' ||
-      rawStage === 'error' ||
-      rawStage === 'skipped_offline'
-        ? rawStage
-        : 'queued'
+      rawStage === 'downloading'
+        ? 'downloading'
+        : rawStage === 'mixing'
+          ? 'mixing'
+          : rawStage === 'done' || rawStage === 'completed' || rawStep === 'DONE'
+            ? 'done'
+            : rawStage === 'error' || rawStage === 'failed' || rawStep === 'ERROR' || rawStep === 'FAILED'
+              ? 'error'
+              : rawStage === 'skipped_offline'
+                ? 'skipped_offline'
+                : 'queued'
     const progress =
       typeof p.progress === 'number'
         ? Math.max(0, Math.min(100, Math.round(p.progress)))
@@ -88,28 +192,34 @@ function normalizeJobFromEvent(ev: RealtimeEvent): {
             ? 65
             : stage === 'downloading'
               ? 30
-              : 10
+              : 0
     const defaultMsg =
       stage === 'downloading'
         ? 'Đang tải video MP4...'
         : stage === 'mixing'
           ? 'Đang Mix video...'
           : stage === 'done'
-            ? 'Đã chuẩn bị xong (Đã Mix)'
+            ? 'Đã Mix xong'
             : stage === 'skipped_offline'
-              ? 'Mở ứng dụng máy tính để tự tải & Mix video'
+              ? 'Mở App máy tính để tự tải & Mix'
               : stage === 'error'
-                ? 'Tự chuẩn bị video thất bại'
-                : 'Đang chờ tự chuẩn bị...'
-    const message = typeof p.message === 'string' && p.message.trim() ? p.message.trim() : defaultMsg
+                ? 'Tải & Mix lỗi'
+                : 'Đang chờ tới lượt tải & Mix...'
+    const message = eventMsg || defaultMsg
     const status: BackgroundJobStatus =
-      stage === 'done' ? 'done' : stage === 'error' ? 'error' : stage === 'skipped_offline' ? 'done' : 'running'
+      stage === 'done' || stage === 'skipped_offline'
+        ? 'done'
+        : stage === 'error'
+          ? 'error'
+          : stage === 'queued'
+            ? 'queued'
+            : 'running'
 
     return {
       job: {
         id: `pipeline_${videoId || nowIso}`,
         kind: 'pipeline',
-        label: videoId ? `Tự chuẩn bị video #${videoId.slice(-6)}` : 'Tự chuẩn bị video',
+        label: videoId ? `Tự tải & Mix #${videoId.slice(-6)}` : 'Tự tải & Mix',
         detail: message,
         status,
         progress,
@@ -129,26 +239,31 @@ function normalizeJobFromEvent(ev: RealtimeEvent): {
         ? 'done'
         : st === 'FAILED' || st === 'ERROR'
           ? 'error'
-          : 'running'
+          : st === 'QUEUED' || st === 'PENDING'
+            ? 'queued'
+            : 'running'
     const progress =
       typeof p.progress === 'number'
         ? Math.max(0, Math.min(100, Math.round(p.progress)))
         : status === 'done'
           ? 100
-          : 40
+          : status === 'queued'
+            ? 0
+            : 40
     return {
       job: {
         id: `download_${videoId || nowIso}`,
         kind: 'download',
         label: videoId ? `Tải MP4 #${videoId.slice(-6)}` : 'Tải video MP4',
         detail:
-          typeof p.message === 'string' && p.message
-            ? p.message
-            : status === 'done'
-              ? 'Đã tải xong video MP4'
-              : status === 'error'
-                ? 'Tải video MP4 thất bại'
-                : 'Đang tải video MP4 về máy tính...',
+          eventMsg ||
+          (status === 'done'
+            ? 'Đã tải xong video MP4'
+            : status === 'error'
+              ? 'Tải video MP4 thất bại'
+              : status === 'queued'
+                ? 'Đang xếp hàng chờ luồng tải MP4...'
+                : 'Đang tải video MP4 về máy tính...'),
         status,
         progress,
         updatedAt: nowIso,
@@ -164,26 +279,31 @@ function normalizeJobFromEvent(ev: RealtimeEvent): {
         ? 'done'
         : st === 'FAILED' || st === 'ERROR'
           ? 'error'
-          : 'running'
+          : st === 'QUEUED' || st === 'PENDING'
+            ? 'queued'
+            : 'running'
     const progress =
       typeof p.progress === 'number'
         ? Math.max(0, Math.min(100, Math.round(p.progress)))
         : status === 'done'
           ? 100
-          : 55
+          : status === 'queued'
+            ? 0
+            : 55
     return {
       job: {
         id: `mix_${videoId || nowIso}`,
         kind: 'mix',
         label: videoId ? `Mix video #${videoId.slice(-6)}` : 'Mix video',
         detail:
-          typeof p.message === 'string' && p.message
-            ? p.message
-            : status === 'done'
-              ? 'Đã Mix hoàn tất'
-              : status === 'error'
-                ? 'Mix video thất bại'
-                : 'Đang xử lý Mix trên máy tính...',
+          eventMsg ||
+          (status === 'done'
+            ? 'Đã Mix hoàn tất'
+            : status === 'error'
+              ? 'Mix video thất bại'
+              : status === 'queued'
+                ? 'Đang xếp hàng chờ luồng Mix...'
+                : 'Đang xử lý Mix trên máy tính...'),
         status,
         progress,
         updatedAt: nowIso,
@@ -195,30 +315,41 @@ function normalizeJobFromEvent(ev: RealtimeEvent): {
     const jobId = String(p.job_id ?? p.video_id ?? '').trim()
     const st = String(p.status ?? '').toUpperCase()
     const status: BackgroundJobStatus =
-      st === 'PUBLISHED' || st === 'DRYRUN_OK' || st === 'DONE'
+      st === 'PUBLISHED' || st === 'DRYRUN_OK' || st === 'DONE' || st === 'CANCELLED'
         ? 'done'
-        : st === 'FAILED' || st === 'ERROR'
+        : st === 'FAILED' || st === 'ERROR' || st === 'OUTCOME_UNKNOWN'
           ? 'error'
-          : 'running'
+          : st === 'QUEUED' || st === 'PENDING' || st === 'RETRY_WAIT'
+            ? 'queued'
+            : 'running'
     const progress =
       typeof p.progress === 'number'
         ? Math.max(0, Math.min(100, Math.round(p.progress)))
         : status === 'done'
           ? 100
-          : 50
+          : status === 'queued'
+            ? 0
+            : 50
     return {
       job: {
         id: `publish_${jobId || nowIso}`,
         kind: 'publish',
         label: jobId ? `Đăng bài #${jobId.slice(0, 8)}` : 'Đăng video Shopee',
         detail:
-          typeof p.message === 'string' && p.message
-            ? p.message
-            : status === 'done'
-              ? 'Đăng video hoàn tất'
-              : status === 'error'
-                ? 'Đăng bài gặp lỗi'
-                : 'Đang tải lên & đăng Shopee Video...',
+          eventMsg ||
+          (st === 'CANCELLED'
+            ? 'Bài đăng đã hủy'
+            : st === 'OUTCOME_UNKNOWN'
+              ? 'Chưa xác nhận được kết quả đăng — vui lòng kiểm tra'
+              : st === 'RETRY_WAIT'
+                ? 'Tạm lỗi, đang chờ thử lại tự động'
+                : status === 'queued'
+                  ? 'Đang chờ tới lượt đăng Shopee...'
+                  : status === 'done'
+                    ? 'Đăng video hoàn tất'
+                    : status === 'error'
+                      ? 'Đăng bài gặp lỗi'
+                      : 'Đang tải lên & đăng Shopee Video...'),
         status,
         progress,
         updatedAt: nowIso,
@@ -234,26 +365,31 @@ function normalizeJobFromEvent(ev: RealtimeEvent): {
         ? 'done'
         : st === 'FAILED' || st === 'ERROR'
           ? 'error'
-          : 'running'
+          : st === 'QUEUED' || st === 'PENDING'
+            ? 'queued'
+            : 'running'
     const progress =
       typeof p.progress === 'number'
         ? Math.max(0, Math.min(100, Math.round(p.progress)))
         : status === 'done'
           ? 100
-          : 45
+          : status === 'queued'
+            ? 0
+            : 45
     return {
       job: {
         id: `crawl_${handle || nowIso}`,
         kind: 'crawl',
         label: handle ? `Quét kênh @${handle}` : 'Quét kênh TikTok',
         detail:
-          typeof p.message === 'string' && p.message
-            ? p.message
-            : status === 'done'
-              ? 'Quét kênh hoàn tất'
-              : status === 'error'
-                ? 'Quét kênh gặp lỗi'
-                : 'Đang quét danh sách video TikTok...',
+          eventMsg ||
+          (status === 'done'
+            ? 'Quét kênh hoàn tất'
+            : status === 'error'
+              ? 'Quét kênh gặp lỗi'
+              : status === 'queued'
+                ? 'Đang chờ quét kênh TikTok...'
+                : 'Đang quét danh sách video TikTok...'),
         status,
         progress,
         updatedAt: nowIso,
@@ -262,17 +398,90 @@ function normalizeJobFromEvent(ev: RealtimeEvent): {
   }
 
   if (ev.type === 'matching.updated') {
+    if (p.silent_tray === true) {
+      return { job: null }
+    }
+    const st = String(p.status ?? '').toUpperCase()
+    const isQueued = st === 'QUEUED' || st === 'PENDING'
+    const isRunning = p.running === true || st === 'RUNNING' || st === 'STARTED'
+    const isError = st === 'FAILED' || st === 'ERROR'
+    const status: BackgroundJobStatus = isQueued
+      ? 'queued'
+      : isRunning
+        ? 'running'
+        : isError
+          ? 'error'
+          : 'done'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : status === 'done'
+          ? 100
+          : status === 'queued'
+            ? 0
+            : 40
+    const customLabel = typeof p.label === 'string' && p.label.trim() ? p.label.trim() : 'Ghép sản phẩm tự động'
     return {
       job: {
-        id: `matching_${String(p.product_id ?? 'batch')}`,
+        id: `matching_${String(p.task_id ?? p.product_id ?? 'batch')}`,
         kind: 'matching',
-        label: 'Ghép sản phẩm Shopee',
+        label: customLabel,
         detail:
-          typeof p.message === 'string' && p.message
-            ? p.message
-            : 'Đã cập nhật kết quả ghép sản phẩm',
-        status: 'done',
-        progress: 100,
+          eventMsg ||
+          (status === 'running'
+            ? 'Đang tìm & ghép sản phẩm Shopee...'
+            : status === 'error'
+              ? 'Ghép sản phẩm gặp lỗi'
+              : status === 'queued'
+                ? 'Đang chờ ghép sản phẩm...'
+                : 'Đã cập nhật kết quả ghép sản phẩm'),
+        status,
+        progress,
+        updatedAt: nowIso,
+      },
+    }
+  }
+
+  if (ev.type === 'task.progress') {
+    const taskId = String(p.task_id ?? nowIso).trim()
+    const rawKind = String(p.kind ?? 'system').toLowerCase()
+    const kind: BackgroundJobKind = VALID_JOB_KINDS.has(rawKind)
+      ? (rawKind as BackgroundJobKind)
+      : 'system'
+    const st = String(p.status ?? '').toUpperCase()
+    const status: BackgroundJobStatus =
+      st === 'DONE' || st === 'COMPLETED' || st === 'SUCCESS'
+        ? 'done'
+        : st === 'FAILED' || st === 'ERROR'
+          ? 'error'
+          : st === 'QUEUED' || st === 'PENDING'
+            ? 'queued'
+            : 'running'
+    const progress =
+      typeof p.progress === 'number'
+        ? Math.max(0, Math.min(100, Math.round(p.progress)))
+        : status === 'done'
+          ? 100
+          : status === 'queued'
+            ? 0
+            : 30
+    const customLabel = typeof p.label === 'string' && p.label.trim() ? p.label.trim() : 'Tác vụ nền'
+    return {
+      job: {
+        id: `task_${taskId}`,
+        kind,
+        label: customLabel,
+        detail:
+          eventMsg ||
+          (status === 'done'
+            ? 'Đã hoàn tất'
+            : status === 'error'
+              ? 'Gặp lỗi khi xử lý'
+              : status === 'queued'
+                ? 'Đang chờ xử lý...'
+                : 'Đang xử lý...'),
+        status,
+        progress,
         updatedAt: nowIso,
       },
     }
@@ -317,6 +526,7 @@ export interface AuthContextValue {
   togglePrivacyMode: () => void
   backgroundJobs: BackgroundJobItem[]
   autoPrepareByVideo: Record<string, AutoPrepareState>
+  syncServerTasks: (items: BackgroundJobItem[], fetchedAtMs: number) => void
   clearFinishedJobs: () => void
   ingestRealtimeEvent: (ev: RealtimeEvent) => void
   setSession: (user: AuthUser | null, quota?: QuotaStatus | null, token?: string) => void
@@ -358,12 +568,24 @@ export function AuthProvider({
   const [privacyMode, setPrivacyModeState] = useState<boolean>(readInitialPrivacyMode)
   const [backgroundJobs, setBackgroundJobs] = useState<BackgroundJobItem[]>([])
   const [autoPrepareByVideo, setAutoPrepareByVideo] = useState<Record<string, AutoPrepareState>>({})
+  const clearedAtMsRef = useRef<number>(0)
 
   const meQuery = useMeQuery(meEnabled)
 
   const user: AuthUser | null = meQuery.data?.user ?? manualUser
   const quota: QuotaStatus | null = meQuery.data?.quota ?? manualQuota
   const booting = !refreshChecked || (meEnabled && meQuery.isPending && !user)
+
+  const prevUserIdRef = useRef<string | null>(user?.id ?? null)
+  useEffect(() => {
+    const uid = user?.id ?? null
+    if (prevUserIdRef.current !== uid) {
+      prevUserIdRef.current = uid
+      clearedAtMsRef.current = 0
+      setBackgroundJobs([])
+      setAutoPrepareByVideo({})
+    }
+  }, [user?.id])
 
   const desktopDevicesQuery = useDesktopDevices(false)
   const desktopDevices: DesktopDeviceInfo[] = useMemo(
@@ -393,18 +615,63 @@ export function AuthProvider({
     })
   }, [])
 
+  const syncServerTasks = useCallback((serverItems: BackgroundJobItem[], fetchedAtMs: number) => {
+    setBackgroundJobs((prev) => {
+      const localById = new Map(prev.map((item) => [item.id, item]))
+      const merged = new Map<string, BackgroundJobItem>()
+      const clearedAt = clearedAtMsRef.current
+
+      for (const srv of serverItems) {
+        const srvMs = resolveItemMs(srv)
+        const isFinished = srv.status === 'done' || srv.status === 'error'
+        // Never resurrect finished items cleared after this HTTP request started
+        if (isFinished && clearedAt > 0 && srvMs <= clearedAt) {
+          continue
+        }
+        const local = localById.get(srv.id)
+        if (local && resolveItemMs(local) > srvMs) {
+          merged.set(srv.id, local)
+        } else {
+          merged.set(srv.id, { ...srv, updatedMs: srvMs })
+        }
+      }
+
+      // Preserve live WS updates emitted during/after this fetch (or synthetic events not yet in /tasks)
+      for (const local of prev) {
+        if (merged.has(local.id)) continue
+        const localMs = resolveItemMs(local)
+        const isFinished = local.status === 'done' || local.status === 'error'
+        if (isFinished && clearedAt > 0 && localMs <= clearedAt) continue
+        if (localMs >= fetchedAtMs - 1500) {
+          merged.set(local.id, local)
+        }
+      }
+
+      return capAndOrderJobs(Array.from(merged.values()))
+    })
+  }, [])
+
   const ingestRealtimeEvent = useCallback((ev: RealtimeEvent) => {
+    if (ev.type === 'task.cleared') {
+      const p = (ev.payload || {}) as Record<string, unknown>
+      const clearedMs =
+        typeof p.cleared_at_ms === 'number' && Number.isFinite(p.cleared_at_ms)
+          ? p.cleared_at_ms
+          : Date.now()
+      clearedAtMsRef.current = Math.max(clearedAtMsRef.current, clearedMs)
+      setBackgroundJobs((prev) =>
+        prev.filter(
+          (item) =>
+            item.status === 'queued' ||
+            item.status === 'running' ||
+            resolveItemMs(item) > clearedMs
+        )
+      )
+      return
+    }
     const { job, autoPrep } = normalizeJobFromEvent(ev)
     if (job) {
-      setBackgroundJobs((prev) => {
-        const idx = prev.findIndex((item) => item.id === job.id)
-        if (idx >= 0) {
-          const next = [...prev]
-          next[idx] = job
-          return next
-        }
-        return [job, ...prev].slice(0, 30)
-      })
+      setBackgroundJobs((prev) => mergeBackgroundJob(prev, job))
     }
     if (autoPrep) {
       setAutoPrepareByVideo((prev) => ({
@@ -415,8 +682,25 @@ export function AuthProvider({
   }, [])
 
   const clearFinishedJobs = useCallback(() => {
-    setBackgroundJobs((prev) => prev.filter((item) => item.status === 'running'))
-  }, [])
+    const nowMs = Date.now()
+    clearedAtMsRef.current = Math.max(clearedAtMsRef.current, nowMs)
+    setBackgroundJobs((prev) => prev.filter((item) => item.status === 'queued' || item.status === 'running'))
+    qc.setQueryData(['tasks'], (prev: unknown) => {
+      if (!prev || typeof prev !== 'object') return prev
+      const obj = prev as { items?: BackgroundJobItem[] }
+      if (!Array.isArray(obj.items)) return prev
+      const kept = obj.items.filter((i) => i.status === 'queued' || i.status === 'running')
+      return {
+        ...obj,
+        items: kept,
+        queued_count: kept.filter((i) => i.status === 'queued').length,
+        running_count: kept.filter((i) => i.status === 'running').length,
+        finished_count: 0,
+        error_count: 0,
+      }
+    })
+    void apiRequest('/tasks/finished', { method: 'DELETE' }).catch(() => undefined)
+  }, [qc])
 
   useRealtime(Boolean(user) && Boolean(getAccessToken()), ingestRealtimeEvent)
 
@@ -470,16 +754,29 @@ export function AuthProvider({
     return () => window.removeEventListener('popstate', onPopState)
   }, [])
 
+  const resetClientSessionState = useCallback(() => {
+    clearedAtMsRef.current = 0
+    setManualUser(null)
+    setManualQuota(null)
+    setMeEnabled(false)
+    setBackgroundJobs([])
+    setAutoPrepareByVideo({})
+    setVideoPreview(null)
+    setToasts([])
+    setCommandOpen(false)
+    setDesktopModalOpen(false)
+    setQuotaModalOpen(false)
+    setChangePasswordModalOpen(false)
+    clearLocalPreviewSession()
+    qc.clear()
+  }, [qc])
+
   useEffect(() => {
     setOnSessionExpired(() => {
-      setManualUser(null)
-      setManualQuota(null)
-      setMeEnabled(false)
-      clearLocalPreviewSession()
-      qc.clear()
+      resetClientSessionState()
     })
     return () => setOnSessionExpired(null)
-  }, [qc])
+  }, [resetClientSessionState])
 
   useEffect(() => {
     if (skipBootstrap || initialUser) return
@@ -540,13 +837,9 @@ export function AuthProvider({
     } finally {
       setAccessToken('')
       clearBootstrapRefreshCooldown()
-      setManualUser(null)
-      setManualQuota(null)
-      setMeEnabled(false)
-      clearLocalPreviewSession()
-      qc.clear()
+      resetClientSessionState()
     }
-  }, [qc])
+  }, [resetClientSessionState])
 
   const activeDevice = useMemo(() => desktopDevices.find((d) => d.online) ?? null, [desktopDevices])
   const desktopOnlineCount = useMemo(
@@ -607,6 +900,7 @@ export function AuthProvider({
       togglePrivacyMode,
       backgroundJobs,
       autoPrepareByVideo,
+      syncServerTasks,
       clearFinishedJobs,
       ingestRealtimeEvent,
       setSession,
@@ -639,6 +933,7 @@ export function AuthProvider({
       togglePrivacyMode,
       backgroundJobs,
       autoPrepareByVideo,
+      syncServerTasks,
       clearFinishedJobs,
       ingestRealtimeEvent,
       setSession,

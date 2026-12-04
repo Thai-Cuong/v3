@@ -420,7 +420,7 @@ def _parse_tabular_records(
             row_errors.append(msg)
             all_issues.append(SheetRowIssue(row_num, "tai_khoan", "error", msg))
         elif known_accounts is not None and account_name.lower() not in norm_accounts:
-            msg = f"Không tìm thấy tài khoản Shopee '{account_name}' trong workspace."
+            msg = f"Không tìm thấy tài khoản Shopee '{account_name}' trong danh sách."
             row_errors.append(msg)
             all_issues.append(SheetRowIssue(row_num, "tai_khoan", "error", msg))
 
@@ -440,7 +440,7 @@ def _parse_tabular_records(
             all_issues.append(SheetRowIssue(row_num, "san_pham_shopee", "warning", w_msg))
 
         if known_presets is not None and preset_mix.lower() not in norm_presets:
-            msg = f"Preset Mix '{preset_mix}' không tồn tại."
+            msg = f"Mẫu Mix '{preset_mix}' không tồn tại."
             row_errors.append(msg)
             all_issues.append(SheetRowIssue(row_num, "preset_mix", "error", msg))
 
@@ -519,7 +519,35 @@ def parse_xlsx_bytes(
     default_hashtags: str | None = None,
 ) -> SheetParseReport:
     """Parse an `.xlsx` workbook bytes payload and validate each schedule row."""
-    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    import xml.etree.ElementTree as ET
+    import zipfile
+    import zlib
+
+    from openpyxl.utils.exceptions import InvalidFileException
+
+    max_uncompressed = 50 * 1024 * 1024
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            total_uncompressed = 0
+            for info in zf.infolist():
+                if info.file_size > max_uncompressed:
+                    raise ValueError("Tệp Excel giải nén vượt quá giới hạn an toàn 50 MB.")
+                # Stream actual decompressed bytes so spoofed ZIP central directory headers cannot bypass the 50 MB cap
+                with zf.open(info, "r") as member:
+                    while True:
+                        chunk = member.read(65536)
+                        if not chunk:
+                            break
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > max_uncompressed:
+                            raise ValueError("Tệp Excel giải nén vượt quá giới hạn an toàn 50 MB.")
+    except (zipfile.BadZipFile, zlib.error, RuntimeError, OSError) as exc:
+        raise ValueError("Tệp Excel (.xlsx) không hợp lệ hoặc bị hỏng.") from exc
+
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except (zipfile.BadZipFile, InvalidFileException, ET.ParseError, KeyError, zlib.error, OSError) as exc:
+        raise ValueError("Tệp Excel (.xlsx) không hợp lệ hoặc bị hỏng.") from exc
     try:
         sheet = wb["LichDangVideo"] if "LichDangVideo" in wb.sheetnames else wb.active
         assert sheet is not None
@@ -528,6 +556,8 @@ def parse_xlsx_bytes(
             if idx > MAX_SHEET_IMPORT_ROWS + 1:
                 raise ValueError(f"Tệp Excel vượt quá giới hạn tối đa {MAX_SHEET_IMPORT_ROWS} dòng dữ liệu.")
             records.append([_cell_to_str(cell) for cell in row])
+    except (ET.ParseError, KeyError, zlib.error, OSError, InvalidFileException) as exc:
+        raise ValueError("Tệp Excel (.xlsx) bị lỗi cấu trúc XML hoặc không đọc được.") from exc
     finally:
         wb.close()
 
@@ -657,6 +687,7 @@ async def fetch_google_sheets_csv(
         redirect_allowed_host_suffixes=GOOGLE_SHEETS_REDIRECT_SUFFIXES,
         max_redirects=5,
         timeout_sec=timeout_sec,
+        max_bytes=max_bytes,
         headers={"Accept": "text/csv,text/plain;q=0.9,*/*;q=0.1"},
         transport=transport,
     )

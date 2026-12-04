@@ -207,7 +207,6 @@ function buildShopeeAccount(overrides: Partial<ShopeeAccountRow> = {}): ShopeeAc
     shop_id: '880011',
     affiliate_id: '990011',
     avatar_url: '',
-    group_name: 'Mỹ phẩm',
     notes: 'Tài khoản chủ lực',
     enabled: true,
     egress_mode: 'pc_tunnel',
@@ -521,7 +520,7 @@ describe('P2_T4 R1 Acceptance — Desktop Companion, LocalPreview (:17890), Comm
 
     const topbarBtn = await screen.findByTestId('topbar-desktop-button')
     await waitFor(() => {
-      expect(topbarBtn).toHaveTextContent('Online (1 PC)')
+      expect(topbarBtn).toHaveTextContent('App PC: Đã kết nối')
     })
 
     // Single WebSocket opened with single ws-ticket
@@ -552,8 +551,8 @@ describe('P2_T4 R1 Acceptance — Desktop Companion, LocalPreview (:17890), Comm
     fireEvent.click(topbarBtn)
     const modal = await screen.findByTestId('desktop-modal')
     expect(devicesGetCount).toBe(1)
-    expect(within(modal).getByTestId('desktop-device-status-win11-studio-pc')).toHaveTextContent('Online')
-    expect(within(modal).getByTestId('desktop-device-status-win10-backup-pc')).toHaveTextContent('Offline')
+    expect(within(modal).getByTestId('desktop-device-status-win11-studio-pc')).toHaveTextContent('Đã kết nối')
+    expect(within(modal).getByTestId('desktop-device-status-win10-backup-pc')).toHaveTextContent('Mất kết nối')
 
     // Generate 8-char pair code + copy + deep_link + countdown
     fireEvent.click(within(modal).getByTestId('desktop-toggle-add-device'))
@@ -614,7 +613,7 @@ describe('P2_T4 R1 Acceptance — Desktop Companion, LocalPreview (:17890), Comm
     await waitFor(
       () => {
         expect(devicesGetCount).toBe(beforeBurst + 1)
-        expect(topbarBtn).toHaveTextContent('Chưa kết nối PC')
+        expect(topbarBtn).toHaveTextContent('App PC: Mất kết nối')
       },
       { timeout: 1500 }
     )
@@ -802,9 +801,13 @@ describe('P2_T4 R1 Acceptance — AccountsPage, AccountFormModal (4x 409 + 429, 
       </QueryClientProvider>
     )
 
-    // 1. Exact Vietnamese cart badges
-    expect(await screen.findByTestId('account-cart-badge-acc-cart-1')).toHaveTextContent('Giỏ hàng')
-    expect(screen.getByTestId('account-cart-badge-acc-nocart-2')).toHaveTextContent('Khóa giỏ')
+    // 1. Exact Vietnamese permission rows (✓ Đăng video / ✓ Giỏ hàng vs ✕ Giỏ hàng)
+    const cartRow = await screen.findByTestId('account-cart-badge-acc-cart-1')
+    const noCartRow = screen.getByTestId('account-cart-badge-acc-nocart-2')
+    expect(cartRow).toHaveTextContent('✓ Đăng video')
+    expect(cartRow).toHaveTextContent('✓ Giỏ hàng')
+    expect(noCartRow).toHaveTextContent('✓ Đăng video')
+    expect(noCartRow).toHaveTextContent('✕ Giỏ hàng')
 
     // 2. Open single Add modal -> test BOUND_OTHER_USER warning, proxy test, and 409/429 error matrix in real DOM
     fireEvent.click(screen.getByTestId('accounts-add-btn'))
@@ -842,7 +845,7 @@ describe('P2_T4 R1 Acceptance — AccountsPage, AccountFormModal (4x 409 + 429, 
     }
     fireEvent.click(screen.getByTestId('account-form-submit'))
     await waitFor(() => {
-      expect(screen.getByTestId('account-form-error')).toHaveTextContent('đã tồn tại trong danh sách')
+      expect(screen.getByTestId('account-form-error')).toHaveTextContent('đã có trong danh sách')
     })
 
     // Submit -> 409 SHOPEE_UID_COOLDOWN
@@ -872,14 +875,12 @@ describe('P2_T4 R1 Acceptance — AccountsPage, AccountFormModal (4x 409 + 429, 
     nextUidStatus = 'REBIND_SELF'
     fireEvent.change(cookieInput, { target: { value: 'SPC_U=900100; SPC_ST=.rebind_tok' } })
     await waitFor(() => {
-      expect(screen.getByTestId('parse-cookie-uid-warning')).toHaveTextContent('76B cố định cũ')
+      expect(screen.getByTestId('parse-cookie-uid-warning')).toHaveTextContent('có thể thêm lại ngay')
     })
     fireEvent.keyDown(window, { key: 'Escape' })
 
-    // 3. Edit existing account with mismatched SPC_U -> 409 SHOPEE_UID_MISMATCH
-    const actionMenus = screen.getAllByLabelText('Thao tác khác')
-    fireEvent.click(actionMenus[0]!)
-    fireEvent.click(await screen.findByText('Đồng bộ tài khoản'))
+    // 3. Quick sync + edit existing account with mismatched SPC_U -> 409 SHOPEE_UID_MISMATCH
+    fireEvent.click(screen.getByTestId('account-sync-btn-acc-cart-1'))
     await waitFor(() => expect(syncCalled).toBe(1))
 
     fireEvent.click(screen.getAllByLabelText('Thao tác khác')[0]!)
@@ -888,12 +889,12 @@ describe('P2_T4 R1 Acceptance — AccountsPage, AccountFormModal (4x 409 + 429, 
     fireEvent.change(editCookie, { target: { value: 'SPC_U=999999; SPC_ST=.other_uid' } })
     fireEvent.click(screen.getByTestId('account-form-submit'))
     await waitFor(() => {
-      expect(screen.getByTestId('account-form-error')).toHaveTextContent('không khớp UID Shopee')
+      expect(screen.getByTestId('account-form-error')).toHaveTextContent('không khớp với tài khoản')
     })
     fireEvent.keyDown(window, { key: 'Escape' })
 
     // 4. Bulk import with partial failure display
-    fireEvent.click(screen.getByTestId('bulk-import'))
+    fireEvent.click(screen.getByTestId('accounts-bulk-import-btn'))
     const bulkTextarea = await screen.findByTestId('account-bulk-textarea')
     fireEvent.change(bulkTextarea, {
       target: {
@@ -909,15 +910,15 @@ describe('P2_T4 R1 Acceptance — AccountsPage, AccountFormModal (4x 409 + 429, 
     })
     fireEvent.keyDown(window, { key: 'Escape' })
 
-    // 5. Bulk check & bulk delete with 24h cooldown + cancel pending jobs warning
+    // 5. Bulk check & bulk delete
     fireEvent.click(screen.getByLabelText('Chọn tất cả'))
-    fireEvent.click(await screen.findByTestId('bulk-check'))
+    fireEvent.click(await screen.findByRole('button', { name: /^Đồng bộ$/i }))
     await waitFor(() => expect(bulkCheckBodies).toHaveLength(1))
 
     fireEvent.click(screen.getByLabelText('Chọn tất cả'))
-    fireEvent.click(await screen.findByTestId('bulk-delete'))
-    expect(await screen.findByText(/cooldown/i)).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Xác nhận xóa' }))
+    fireEvent.click(await screen.findByRole('button', { name: /Xóa đã chọn/i }))
+    expect(await screen.findByText(/Xóa tài khoản khỏi phần mềm/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Xóa tài khoản' }))
     await waitFor(() => expect(bulkDeleteBodies).toHaveLength(1))
   })
 })
@@ -1035,7 +1036,7 @@ describe('P2_T4 R1 Acceptance — AccountDetailDrawer 5 Tabs, Strict OpenAPI Wir
         return jsonResp({
           account_id: acc.id,
           range: r,
-          orders: r === 'yesterday' ? 7 : r === '7d' ? 29 : 64,
+          orders: r === '2d' || r === 'yesterday' ? 7 : r === '7d' ? 29 : 64,
           clicks: 410,
           gmv: 15000000,
           est_commission: 1500000,
@@ -1109,9 +1110,9 @@ describe('P2_T4 R1 Acceptance — AccountDetailDrawer 5 Tabs, Strict OpenAPI Wir
       </QueryClientProvider>
     )
 
-    // Tab 1: Overview — copy-cookie, full-precheck, sync, and numeric MCN reply
-    const overviewPanel = await screen.findByTestId('drawer-panel-overview')
-    expect(within(overviewPanel).getAllByText('MCN Beauty VN').length).toBeGreaterThanOrEqual(1)
+    // Default tab is Hiệu suất; switch to Cookie & Proxy (overview) -> copy-cookie, full-precheck, sync
+    fireEvent.click(await screen.findByTestId('drawer-tab-overview'))
+    await screen.findByTestId('drawer-panel-overview')
 
     fireEvent.click(screen.getByTestId('copy-cookie'))
     await waitFor(() => {
@@ -1121,16 +1122,9 @@ describe('P2_T4 R1 Acceptance — AccountDetailDrawer 5 Tabs, Strict OpenAPI Wir
     fireEvent.click(screen.getByTestId('full-precheck'))
     fireEvent.click(screen.getByTestId('drawer-sync'))
 
-    // Tab 5: Device — STRICT READ-ONLY (TC-3.4: 0 buttons, 0 inputs, 0 selects!)
-    fireEvent.click(screen.getByTestId('drawer-tab-device'))
-    const devicePanel = await screen.findByTestId('device-tab-readonly')
-    expect(devicePanel).toHaveTextContent('dev_s22_246813579')
-    expect(devicePanel).toHaveTextContent('SM-S908E')
-    expect(devicePanel).toHaveTextContent('f1e2d3c4b5a60708')
-    expect(devicePanel).toHaveTextContent('76 bytes')
-    expect(within(devicePanel).queryAllByRole('button')).toHaveLength(0)
-    expect(within(devicePanel).queryAllByRole('textbox')).toHaveLength(0)
-    expect(within(devicePanel).queryAllByRole('combobox')).toHaveLength(0)
+    // Device tab is hidden from regular users
+    expect(screen.queryByTestId('drawer-tab-device')).toBeNull()
+    expect(screen.queryByTestId('device-tab-readonly')).toBeNull()
 
     // Tab 4: Videos — confirm delete video
     fireEvent.click(screen.getByTestId('drawer-tab-videos'))
@@ -1143,12 +1137,12 @@ describe('P2_T4 R1 Acceptance — AccountDetailDrawer 5 Tabs, Strict OpenAPI Wir
       expect(deletedVideoIds).toEqual(['post_998877'])
     })
 
-    // Tab 2: Performance — switch between 30d and yesterday
+    // Tab 2: Performance — switch between 30d and 2d (2 ngày gần nhất)
     fireEvent.click(screen.getByTestId('drawer-tab-performance'))
     expect(await screen.findByTestId('perf-orders')).toHaveTextContent('64')
-    fireEvent.click(screen.getByRole('tab', { name: 'Hôm qua' }))
+    fireEvent.click(screen.getByRole('tab', { name: '2 ngày gần nhất' }))
     await waitFor(() => {
-      expect(perfRangesRequested).toContain('yesterday')
+      expect(perfRangesRequested).toContain('2d')
       expect(screen.getByTestId('perf-orders')).toHaveTextContent('7')
     })
 
@@ -1169,10 +1163,11 @@ describe('P2_T4 R1 Acceptance — AccountDetailDrawer 5 Tabs, Strict OpenAPI Wir
       expect(notifRefreshCalled).toBe(1)
     })
 
-    // Back to Tab 1: malformed non-numeric MCN invite must be filtered out & valid numeric invite accepted
-    fireEvent.click(screen.getByTestId('drawer-tab-overview'))
-    const overviewAgain = await screen.findByTestId('drawer-panel-overview')
-    expect(within(overviewAgain).queryByText('Bad Invite')).not.toBeInTheDocument()
+    // Tab Thuế & MCN: malformed non-numeric MCN invite must be filtered out & valid numeric invite accepted
+    fireEvent.click(screen.getByTestId('drawer-tab-finance'))
+    const financePanel = await screen.findByTestId('drawer-mcn-section')
+    expect(within(financePanel).getAllByText('MCN Beauty VN').length).toBeGreaterThanOrEqual(1)
+    expect(within(financePanel).queryByText('Bad Invite')).not.toBeInTheDocument()
     fireEvent.click(screen.getByTestId('mcn-reply-accept'))
     await waitFor(() => {
       expect(mcnRepliesReceived).toHaveLength(1)
@@ -1261,7 +1256,7 @@ describe('P2_T4 R1 Acceptance — AdminPage Shopee UID Registry & Release Cache 
       </QueryClientProvider>
     )
 
-    fireEvent.click(await screen.findByRole('button', { name: /UID Shopee/i }))
+    fireEvent.click(await screen.findByTestId('admin-tab-uids'))
     expect(await screen.findByText('888999000')).toBeInTheDocument()
     expect(screen.getByText('seller-r1@svs.local')).toBeInTheDocument()
     expect(screen.getByText('dev_s22_888999000')).toBeInTheDocument()

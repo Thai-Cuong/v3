@@ -15,10 +15,10 @@ _EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-
 def _validate_email_address(value: str) -> str:
     cleaned = value.strip()
     if len(cleaned) > 254 or not _EMAIL_RE.match(cleaned):
-        raise ValueError("Địa chỉ email không hợp lệ.")
+        raise ValueError("Email không hợp lệ. Vui lòng kiểm tra lại.")
     local, domain = cleaned.rsplit("@", 1)
     if len(local) > 64 or ".." in local or ".." in domain:
-        raise ValueError("Địa chỉ email không hợp lệ.")
+        raise ValueError("Email không hợp lệ. Vui lòng kiểm tra lại.")
     return cleaned
 
 
@@ -48,7 +48,7 @@ class VerifyEmailRequest(BaseModel):
     def ensure_code_or_token(self) -> VerifyEmailRequest:
         resolved = (self.code or self.token or "").strip()
         if len(resolved) < 4:
-            raise ValueError("Mã xác nhận phải có ít nhất 4 ký tự.")
+            raise ValueError("Mã xác nhận không hợp lệ.")
         self.code = resolved
         return self
 
@@ -81,7 +81,7 @@ class ResetPasswordRequest(BaseModel):
     def ensure_code_or_token(self) -> ResetPasswordRequest:
         resolved = (self.code or self.token or "").strip()
         if len(resolved) < 4:
-            raise ValueError("Mã đặt lại mật khẩu phải có ít nhất 4 ký tự.")
+            raise ValueError("Mã xác nhận không hợp lệ.")
         self.code = resolved
         return self
 
@@ -97,6 +97,7 @@ class UserProfile(BaseModel):
     email_verified: bool
     plan_code: str
     plan_expires_at: datetime | None = None
+    custom_limits_json: dict[str, int] = Field(default_factory=dict)
     is_suspended: bool
     created_at: datetime
 
@@ -119,6 +120,9 @@ class QuotaSnapshot(BaseModel):
     shopee_signs_used: int
     total_api_units_used: int
     daily_api_units_limit: int
+    max_new_channels_per_day: int = 3
+    tiktok_crawl_cooldown_sec: int = 180
+    tiktok_crawls_per_hour: int = 10
     publish_total_used: int
     reset_at: str
 

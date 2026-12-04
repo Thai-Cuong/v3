@@ -232,3 +232,45 @@ func TestUploaderBlocksSpecialIPv6AndOctalHexProxyURLs(t *testing.T) {
 		}
 	}
 }
+
+func TestUploadS3MultipartWeakETagProducesValidXML(t *testing.T) {
+	allowInsecureLocalhostForTests = true
+	defer func() { allowInsecureLocalhostForTests = false }()
+
+	var capturedCompleteXML string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.RawQuery == "uploads=":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<InitiateMultipartUploadResult><UploadId>uid-weak-1</UploadId></InitiateMultipartUploadResult>`))
+		case r.Method == http.MethodPut && strings.Contains(r.URL.RawQuery, "partNumber="):
+			w.Header().Set("ETag", `W/"etag-weak-123"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.Contains(r.URL.RawQuery, "uploadId="):
+			buf := make([]byte, 4096)
+			n, _ := r.Body.Read(buf)
+			capturedCompleteXML = string(buf[:n])
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<CompleteMultipartUploadResult/>`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	mp4 := filepath.Join(dir, "weak_etag.mp4")
+	// Size > chunkBytes (1024) forces multipart upload path
+	if err := os.WriteFile(mp4, make([]byte, 2048), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UploadS3SigV4(context.Background(), srv.URL+"/obj.mp4", "AK", "SK", "us-east-1", mp4, 1024); err != nil {
+		t.Fatalf("UploadS3SigV4 failed: %v", err)
+	}
+	if !strings.Contains(capturedCompleteXML, `<ETag>"etag-weak-123"</ETag>`) {
+		t.Fatalf("expected clean ETag XML, got: %s", capturedCompleteXML)
+	}
+	if strings.Contains(capturedCompleteXML, "W/") || strings.Contains(capturedCompleteXML, "&#34;") {
+		t.Fatalf("weak ETag prefix or mangled quotes leaked into XML: %s", capturedCompleteXML)
+	}
+}

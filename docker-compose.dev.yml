@@ -13,7 +13,7 @@ services:
       SVS_MIGRATOR_PASSWORD: ${SVS_MIGRATOR_PASSWORD:-svs_migrator_local_dev}
       SVS_APP_PASSWORD: ${SVS_APP_PASSWORD:-svs_app_local_dev}
     ports:
-      - "${SVS_TEST_PG_PORT:-5432}:5432"
+      - "127.0.0.1:${SVS_TEST_PG_PORT:-5432}:5432"
     volumes:
       - svs_v3_dev_pgdata:/var/lib/postgresql/data
       - ./infra/postgres/init_roles.sh:/docker-entrypoint-initdb.d/01_init_roles.sh:ro
@@ -35,7 +35,7 @@ services:
       - --maxmemory-policy
       - noeviction
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - svs_v3_dev_redis_queue:/data
     healthcheck:
@@ -58,7 +58,7 @@ services:
       - --maxmemory-policy
       - allkeys-lru
     ports:
-      - "6380:6379"
+      - "127.0.0.1:6380:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

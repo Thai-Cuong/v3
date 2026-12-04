@@ -578,7 +578,17 @@ async def test_tc_4_1_tiktok_crawl_cookies_quota_and_302_refresh(
     ref_data = ref_res.json()
     assert ref_data["http_status"] == 302
     assert ref_data["followed_redirects"] is False
-    assert ref_data["play_url"].startswith("https://v19-web-newkey.tiktokcdn.com/nowm/")
+    assert "play_url" not in ref_data
+    assert "play_api_url" not in ref_data
+    assert ref_data["has_playable_url"] is True
+    db_session.expire_all()
+    async with with_tenant_tx(db_session, user.id):
+        db_vid = (
+            await db_session.execute(
+                select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == LONG_VIDEO_ID)
+            )
+        ).scalar_one()
+        assert db_vid.play_url.startswith("https://v19-web-newkey.tiktokcdn.com/nowm/")
 
     play_dispatches = [
         d for d in tunnel.dispatches if d["action"] == "http_proxy" and "/aweme/v1/play/" in str(d["payload"].get("url"))
@@ -815,7 +825,7 @@ async def test_tc_5_2_pillow_crop_and_max_5_confirmed_matches_64bit_str(
     db_session: AsyncSession,
 ) -> None:
     """TC-5.2: Pillow crop works on image search; saving 5 Shopee products succeeds (64-bit str); 6th is blocked with 409."""
-    _, client, tunnel, _, _ = domain_app_bundle
+    app_inst, client, tunnel, _, _ = domain_app_bundle
     user, token, _ = await create_verified_user(email="tc52@example.com", plan_code="vip1")
     headers = {"Authorization": f"Bearer {token}"}
     acc = await _seed_shopee_account(db_session, user.id)
@@ -831,14 +841,18 @@ async def test_tc_5_2_pillow_crop_and_max_5_confirmed_matches_64bit_str(
         await db_session.flush()
     await db_session.commit()
 
-    # 1. Image search with Pillow crop_box (0.1, 0.2, 0.5, 0.5 of 400x300 -> 200x150)
+    async def _fake_fetch_image(*_args: Any, **_kwargs: Any) -> bytes:
+        return base64.b64decode(_make_sample_png_b64(400, 300))
+
+    app_inst.state.matcher_engine.fetch_image_from_url = _fake_fetch_image  # type: ignore[method-assign]
+
+    # 1. Image search with Pillow crop_box (0.1, 0.2, 0.5, 0.5 of 400x300 -> 200x150) using DB-owned product cover
     img_res = await client.post(
         "/api/v3/matching/search",
         headers=headers,
         json={
             "product_id": LONG_PRODUCT_ID,
             "mode": "image",
-            "image_b64": _make_sample_png_b64(400, 300),
             "crop_box": {"x": 0.1, "y": 0.2, "w": 0.5, "h": 0.5},
             "account_id": str(acc.id),
         },

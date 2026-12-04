@@ -610,13 +610,14 @@ async def test_tc_1_5_quota_429_reserve_refund_vip_expiry_and_future_target_date
 ) -> None:
     user, token, _ = await create_verified_user(email="tc15_quota@svs.local", plan_code="free")
 
-    # Consume 10 TikTok + 20 Shopee (15 signed, 5 unsigned) = 30 units
+    # Wave 8 Pillar 2: TikTok calls are tracked for analytics (`tiktok_requests_used`) but DO NOT
+    # deduct or block against `daily_api_units_limit` (Shopee calls only -> 30 Shopee units on `free`).
     for _ in range(10):
         res = await quota_guard.reserve_api_unit(db_session, user, provider="tiktok", action="crawl_page")
         await quota_guard.commit_ledger(db_session, res, status_code=200, latency_ms=45)
 
     last_shopee_res = None
-    for idx in range(20):
+    for idx in range(30):
         last_shopee_res = await quota_guard.reserve_api_unit(
             db_session,
             user,
@@ -624,24 +625,25 @@ async def test_tc_1_5_quota_429_reserve_refund_vip_expiry_and_future_target_date
             action="check_live" if idx < 15 else "affiliate_info",
             is_signed=(idx < 15),
         )
-        if idx < 19:
+        if idx < 29:
             await quota_guard.commit_ledger(db_session, last_shopee_res, status_code=200, latency_ms=80)
 
-    # 31st request must fail with 429 API_QUOTA_EXCEEDED
+    # 31st Shopee request must fail with 429 API_QUOTA_EXCEEDED
     with pytest.raises(AppError) as exc_31:
         await quota_guard.reserve_api_unit(db_session, user, provider="shopee", action="extra_call", is_signed=True)
     assert exc_31.value.status_code == 429
     assert exc_31.value.code == ErrorCode.API_QUOTA_EXCEEDED
     assert exc_31.value.details["tiktok_used"] == 10
-    assert exc_31.value.details["shopee_used"] == 20
+    assert exc_31.value.details["shopee_used"] == 30
     assert exc_31.value.details["limit"] == 30
 
-    # Refund the 20th uncommitted reservation (internal error before egress) -> idempotent & frees 1 unit
+    # Refund the 30th uncommitted reservation (internal error before egress) -> idempotent & frees 1 unit
     assert last_shopee_res is not None
     await quota_guard.refund(db_session, last_shopee_res)
     await quota_guard.refund(db_session, last_shopee_res)  # second call must be a safe no-op
     snap = await quota_guard.get_user_quota_snapshot(db_session, user)
-    assert snap["shopee_requests_used"] == 19
+    assert snap["shopee_requests_used"] == 29
+    assert snap["tiktok_requests_used"] == 10
     assert snap["shopee_signs_used"] == 15
     assert snap["total_api_units_used"] == 29
 
@@ -824,10 +826,11 @@ async def test_tc_1_6_admin_rbac_sql_guards_cross_tenant_suspend_ws_and_uid_rele
         app.state.tunnel_hub = None
         app.state.realtime_hub = None
 
-    # Existing valid JWT & refresh cookie & desktop token are immediately rejected
+    # Existing valid JWT is immediately rejected via Redis revocation (401 TOKEN_REVOKED);
+    # refresh cookie & desktop token are immediately rejected
     assert (
         await async_client.get("/api/v3/auth/me", headers={"Authorization": f"Bearer {jwt_a}"})
-    ).status_code == 403
+    ).status_code == 401
     assert (
         await async_client.post("/api/v3/auth/refresh", cookies={REFRESH_COOKIE_NAME: cookie_a})
     ).status_code == 403

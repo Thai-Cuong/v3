@@ -1,12 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
-  Eye,
-  FileSpreadsheet,
-  Pencil,
+  Clock,
+  GripVertical,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -49,10 +49,18 @@ import {
   SHOPEE_CAPTION_MAX_LEN,
   formatShopeeCaption,
 } from '@/shared/caption'
-import { useAuth } from '@/shared/authContext'
-import { cn, fmtBytes, fmtDuration, fmtShortDateTime, toDatetimeLocalValue } from '@/shared/format'
+import { useStudio } from '@/shared/context'
+import {
+  cn,
+  fmtBytes,
+  fmtDuration,
+  fmtShortDateTime,
+  toDatetimeLocalValue,
+} from '@/shared/format'
 import {
   DEFAULT_LOCAL_PREVIEW_BASE,
+  normalizeBase,
+  probeLocalDesktopHealth,
   uploadLocalVideo,
   type LocalImportResult,
 } from '@/shared/localPreview'
@@ -64,12 +72,14 @@ import {
 } from '@/shared/schedule'
 import {
   Button,
+  Checkbox,
   ConfirmDialog,
+  DataTable,
   Dialog,
   EmptyState,
   FormField,
   Input,
-  KpiStrip,
+  MediaThumb,
   PageHeader,
   RowActionMenu,
   SectionPanel,
@@ -78,8 +88,12 @@ import {
   StatusText,
   Switch,
   Textarea,
+  type ColumnSpec,
 } from '@/components/ui'
-import PublishJobDetailSheet, { publishStatusMeta } from './publishing/PublishJobDetailSheet'
+import PublishJobDetailSheet, {
+  formatPublishStepLabel,
+  publishStatusMeta,
+} from './publishing/PublishJobDetailSheet'
 import SheetImportTab from './publishing/SheetImportTab'
 
 type PubTab = 'jobs' | 'campaigns' | 'calendar' | 'sheets'
@@ -107,26 +121,24 @@ const VN_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
   day: '2-digit',
 })
 
-const VN_WEEKDAY_FMT = new Intl.DateTimeFormat('vi-VN', {
-  timeZone: 'Asia/Ho_Chi_Minh',
-  weekday: 'short',
-  day: '2-digit',
-  month: '2-digit',
-})
-
 function vnYmd(dateObj: Date): string {
   return VN_DATE_FMT.format(dateObj)
 }
 
-function next7VnDays(): { ymd: string; label: string; isToday: boolean }[] {
+function next7VnDays(): { ymd: string; label: string; sub: string; isToday: boolean }[] {
   const now = new Date()
   const todayStr = vnYmd(now)
+  const weekdays = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7']
   return Array.from({ length: 7 }).map((_, i) => {
     const d = new Date(now.getTime() + i * 86_400_000)
     const ymd = vnYmd(d)
+    const parts = ymd.split('-')
+    const sub = parts.length === 3 ? `${parts[2]}/${parts[1]}` : ymd
+    const vnWeekdayIdx = new Date(`${ymd}T12:00:00+07:00`).getDay()
     return {
       ymd,
-      label: VN_WEEKDAY_FMT.format(d),
+      label: i === 0 ? 'Hôm nay' : i === 1 ? 'Ngày mai' : weekdays[vnWeekdayIdx] || ymd,
+      sub,
       isToday: ymd === todayStr,
     }
   })
@@ -135,7 +147,7 @@ function next7VnDays(): { ymd: string; label: string; isToday: boolean }[] {
 function formatApiErrorMessage(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 429 || err.code === 'PUBLISH_QUOTA_EXCEEDED') {
-      return `Tài khoản đã hết hạn mức đăng trong ngày: ${err.message}`
+      return `Tài khoản đã hết lượt đăng trong ngày: ${err.message}`
     }
     if (err.code === 'PLAN_EXPIRED') {
       return `Gói dịch vụ đã hết hạn: ${err.message}`
@@ -165,15 +177,13 @@ function buildIsoForVnDateAndTime(targetYmd: string, sourceScheduledAt?: string 
 export default function PublishingPage() {
   const {
     pushToast,
+    openVideoPreview,
     desktopOnline: ctxDesktopOnline,
     previewToken: ctxPreviewToken,
     previewAddr: ctxPreviewAddr,
-  } = useAuth()
+  } = useStudio()
   const qc = useQueryClient()
-  const initialParams = useMemo(
-    () => new URLSearchParams(typeof window !== 'undefined' ? window.location.search : ''),
-    []
-  )
+
   const initialQuery = useMemo(
     () =>
       readLocationQuery(
@@ -184,21 +194,22 @@ export default function PublishingPage() {
   )
 
   const [tab, setTab] = useState<PubTab>(() => {
-    const t = initialParams.get('tab')
+    const t = initialQuery.tab
     if (t === 'jobs' || t === 'campaigns' || t === 'calendar' || t === 'sheets') return t
     return 'jobs'
   })
   const [statusFilter, setStatusFilter] = useState<JobStatusFilter>(() => {
-    const st = (initialParams.get('status') || '').toUpperCase()
+    const st = (initialQuery.status || '').toUpperCase()
+    if (st === 'SCHEDULED' || st === 'PENDING') return 'PENDING'
     if (st === 'FAILED' || st === 'OUTCOME_UNKNOWN' || st === 'PUBLISHED' || st === 'DRYRUN_OK') {
       return st
     }
     return 'ALL'
   })
   const [accountFilter, setAccountFilter] = useState('ALL')
-  const [search, setSearch] = useState(() => initialQuery.q || '')
+  const [search, setSearch] = useState(() => initialQuery.q || initialQuery.query || '')
 
-  // Overview query (1 single GET) + cached settings values (shared with SettingsPage via TanStack Query)
+  // Single overview GET + shared cached settings
   const overviewQuery = usePublishingOverview()
   const overview = overviewQuery.data
   const settingsQuery = useSettingsValues()
@@ -206,6 +217,26 @@ export default function PublishingPage() {
   const effectiveDefaultHashtags = useMemo(() => {
     const raw = settingsQuery.data?.values?.['publish.default_hashtags']
     return typeof raw === 'string' && raw.trim() ? raw.trim() : DEFAULT_HASHTAGS
+  }, [settingsQuery.data?.values])
+
+  const effectiveDefaultNoCartPolicy = useMemo<'block' | 'post_without_cart'>(() => {
+    const raw = settingsQuery.data?.values?.['publish.no_cart_policy']
+    return raw === 'block' ? 'block' : 'post_without_cart'
+  }, [settingsQuery.data?.values])
+
+  const effectiveDefaultDailyQuota = useMemo(() => {
+    const raw = Number(settingsQuery.data?.values?.['publish.default_daily_quota'] ?? 50)
+    return Number.isFinite(raw) && raw >= 1 ? Math.min(200, Math.round(raw)) : 50
+  }, [settingsQuery.data?.values])
+
+  const effectiveDefaultWindowStart = useMemo(() => {
+    const raw = settingsQuery.data?.values?.['publish.default_window_start']
+    return typeof raw === 'string' && /^\d{2}:\d{2}$/.test(raw.trim()) ? raw.trim() : '08:00'
+  }, [settingsQuery.data?.values])
+
+  const effectiveDefaultWindowEnd = useMemo(() => {
+    const raw = settingsQuery.data?.values?.['publish.default_window_end']
+    return typeof raw === 'string' && /^\d{2}:\d{2}$/.test(raw.trim()) ? raw.trim() : '22:00'
   }, [settingsQuery.data?.values])
 
   const effectiveCaptionTemplate = useMemo(() => {
@@ -218,10 +249,14 @@ export default function PublishingPage() {
   const accounts = useMemo(() => overview?.accounts ?? [], [overview?.accounts])
   const channels = useMemo(() => overview?.channels ?? [], [overview?.channels])
   const readyVideos = useMemo(() => overview?.ready_videos ?? [], [overview?.ready_videos])
-  const dailyQuotas = useMemo(
-    () => overview?.daily_quota_by_account ?? [],
-    [overview?.daily_quota_by_account]
-  )
+
+  const readyVideoById = useMemo(() => {
+    const map = new Map<string, (typeof readyVideos)[number]>()
+    for (const v of readyVideos) {
+      map.set(v.video_id, v)
+    }
+    return map
+  }, [readyVideos])
 
   // Mutations
   const createJobMut = useCreatePublishJob()
@@ -238,7 +273,7 @@ export default function PublishingPage() {
   const scheduleCampMut = useScheduleCampaign()
   const scheduleAllMut = useScheduleAllCampaigns()
 
-  // Calendar account filter & drag-drop state (W7-5)
+  // Calendar account filter & drag-drop state
   const [calendarAccountId, setCalendarAccountId] = useState<string>('')
   const [draggingJobId, setDraggingJobId] = useState<string | null>(null)
   const [dragOverYmd, setDragOverYmd] = useState<string | null>(null)
@@ -285,7 +320,9 @@ export default function PublishingPage() {
   // Local MP4 import
   const localMp4InputRef = useRef<HTMLInputElement | null>(null)
   const [uploadingLocalMp4, setUploadingLocalMp4] = useState(false)
-  const [localUploadInfo, setLocalUploadInfo] = useState<(LocalImportResult & { file_name: string }) | null>(null)
+  const [localUploadInfo, setLocalUploadInfo] = useState<
+    (LocalImportResult & { file_name: string; machine_id?: string }) | null
+  >(null)
   const [localUploadError, setLocalUploadError] = useState('')
 
   const desktopDevicesQuery = useDesktopDevices(jobModalOpen)
@@ -295,16 +332,17 @@ export default function PublishingPage() {
   )
   const localDesktopOnline = activeOnlineDevice !== null || ctxDesktopOnline
   const localPreviewToken = activeOnlineDevice?.preview_token || ctxPreviewToken
-  const localPreviewAddr = activeOnlineDevice?.preview_addr || ctxPreviewAddr || DEFAULT_LOCAL_PREVIEW_BASE
+  const localPreviewAddr =
+    activeOnlineDevice?.preview_addr || ctxPreviewAddr || DEFAULT_LOCAL_PREVIEW_BASE
 
-  // Reschedule Modal (time + caption)
+  // Reschedule Modal (time + caption <= 150 chars)
   const [rescheduleTarget, setRescheduleTarget] = useState<PublishJobResponse | null>(null)
   const [rescheduleValue, setRescheduleValue] = useState('')
   const [rescheduleCaption, setRescheduleCaption] = useState('')
   const [rescheduleError, setRescheduleError] = useState('')
   const rescheduleCaptionRef = useRef<HTMLTextAreaElement | null>(null)
 
-  // Outcome Review Modal
+  // Outcome Review Modal (OUTCOME_UNKNOWN)
   const [outcomeTarget, setOutcomeTarget] = useState<PublishJobResponse | null>(null)
   const [outcomeDecision, setOutcomeDecision] = useState<'PUBLISHED' | 'FAILED'>('PUBLISHED')
   const [outcomePostId, setOutcomePostId] = useState('')
@@ -312,7 +350,7 @@ export default function PublishingPage() {
   const [outcomeNote, setOutcomeNote] = useState('')
   const [outcomeError, setOutcomeError] = useState('')
 
-  // Auto-Schedule Modal (Lịch tự động)
+  // Auto-Schedule Modal (Lịch tự động — ZERO "Chiến dịch")
   const [campModalOpen, setCampModalOpen] = useState(false)
   const [editingCamp, setEditingCamp] = useState<PublishCampaignResponse | null>(null)
   const [campName, setCampName] = useState('')
@@ -352,6 +390,7 @@ export default function PublishingPage() {
     }
     return found
   }, [jobs, detailJobId, transitionsByJobId])
+
   const detailAccount = useMemo(
     () => (detailJob ? accounts.find((a) => a.id === detailJob.account_id) ?? null : null),
     [accounts, detailJob]
@@ -380,6 +419,8 @@ export default function PublishingPage() {
       template: jobCaption,
       productTitle: firstProdTitle,
       videoCaption: selectedReadyVideo?.description || '',
+      products: selectedReadyVideo?.matched_products,
+      channelHandle: selectedReadyVideo?.channel_handle || '',
       defaultHashtags: effectiveDefaultHashtags,
       maxLength: SHOPEE_CAPTION_MAX_LEN,
     })
@@ -437,7 +478,6 @@ export default function PublishingPage() {
     return map
   }, [jobs])
 
-  // Default calendar filter to first account with scheduled jobs in 7-day window (or 'ALL')
   useEffect(() => {
     if (calendarAccountId) return
     const firstWithJobs = accounts.find((a) => (calendarAccountJobCounts[a.id] || 0) > 0)
@@ -453,14 +493,20 @@ export default function PublishingPage() {
   const calendarDays = useMemo(() => {
     const days = next7VnDays()
     return days.map((day) => {
-      const dayJobs = jobs.filter((j) => {
-        if (effectiveCalendarAccount !== 'ALL' && j.account_id !== effectiveCalendarAccount) {
+      const dayJobs = jobs
+        .filter((j) => {
+          if (effectiveCalendarAccount !== 'ALL' && j.account_id !== effectiveCalendarAccount) {
+            return false
+          }
+          if (j.target_date) return j.target_date === day.ymd
+          if (j.scheduled_at) return vnYmd(new Date(j.scheduled_at)) === day.ymd
           return false
-        }
-        if (j.target_date) return j.target_date === day.ymd
-        if (j.scheduled_at) return vnYmd(new Date(j.scheduled_at)) === day.ymd
-        return false
-      })
+        })
+        .sort((a, b) => {
+          const ta = a.scheduled_at ? new Date(a.scheduled_at).getTime() : 0
+          const tb = b.scheduled_at ? new Date(b.scheduled_at).getTime() : 0
+          return ta - tb
+        })
       return { ...day, jobs: dayJobs }
     })
   }, [jobs, effectiveCalendarAccount])
@@ -508,7 +554,7 @@ export default function PublishingPage() {
         .catch(() => {
           if (!cancelled) setCampRemotePreview(null)
         })
-    }, 150)
+    }, 120)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
@@ -570,12 +616,20 @@ export default function PublishingPage() {
         .catch(() => {
           if (!cancelled) setJobBatchRemotePreview(null)
         })
-    }, 150)
+    }, 120)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [jobModalOpen, batchCountNum, jobBatchDate, jobBatchStart, jobBatchEnd, batchJitterNum, jobBatchSeed])
+  }, [
+    jobModalOpen,
+    batchCountNum,
+    jobBatchDate,
+    jobBatchStart,
+    jobBatchEnd,
+    batchJitterNum,
+    jobBatchSeed,
+  ])
 
   const batchPreviewDisplayTimes =
     jobBatchRemotePreview && jobBatchRemotePreview.display_times.length > 0
@@ -619,10 +673,11 @@ export default function PublishingPage() {
     }
   }
 
-  // Handlers
   const resolveAccountPolicy = (accId: string): 'block' | 'post_without_cart' => {
     const found = accounts.find((a) => a.id === accId)
-    return found?.no_cart_policy === 'post_without_cart' ? 'post_without_cart' : 'block'
+    if (found?.no_cart_policy === 'block') return 'block'
+    if (found?.no_cart_policy === 'post_without_cart') return 'post_without_cart'
+    return effectiveDefaultNoCartPolicy
   }
 
   const openCreateJobModal = () => {
@@ -631,9 +686,9 @@ export default function PublishingPage() {
     setJobVideoId(readyVideos[0]?.video_id || '')
     setJobBatchVideoIds([])
     setJobBatchDate(todayYmd())
-    setJobBatchStart('08:00')
-    setJobBatchEnd('22:00')
-    setJobBatchJitter('15')
+    setJobBatchStart(effectiveDefaultWindowStart)
+    setJobBatchEnd(effectiveDefaultWindowEnd)
+    setJobBatchJitter('10')
     setJobBatchSeed((s) => s + 1)
     setJobBatchRemotePreview(null)
     setJobLocalAssetId('')
@@ -643,12 +698,10 @@ export default function PublishingPage() {
     setJobCaption(effectiveCaptionTemplate)
     setJobCaptionDirty(false)
     setJobScheduleMode('schedule')
-    const tomorrow = new Date(Date.now() + 3600_000)
-    setJobScheduledAt(toDatetimeLocalValue(tomorrow.toISOString()))
+    const nextHour = new Date(Date.now() + 3600_000)
+    setJobScheduledAt(toDatetimeLocalValue(nextHour.toISOString()))
     setJobAttachCart(true)
-    setJobNoCartPolicy(
-      defaultAcc?.no_cart_policy === 'post_without_cart' ? 'post_without_cart' : 'block'
-    )
+    setJobNoCartPolicy(resolveAccountPolicy(defaultAcc?.id || ''))
     setJobNoCartDirty(false)
     setJobFormError('')
     setJobModalOpen(true)
@@ -660,18 +713,58 @@ export default function PublishingPage() {
     if (!file) return
     setLocalUploadError('')
     if (!localDesktopOnline || !localPreviewToken) {
-      const msg = 'Vui lòng bật ứng dụng máy tính ShopeeVideo.exe trước khi tải video MP4 cục bộ.'
+      const msg = 'Vui lòng mở App máy tính (ShopeeVideo.exe) trước khi tải file MP4 từ máy.'
       setLocalUploadError(msg)
       pushToast('warning', msg)
       return
     }
     setUploadingLocalMp4(true)
     try {
-      const res = await uploadLocalVideo(file, localPreviewToken, localPreviewAddr)
-      setLocalUploadInfo({ ...res, file_name: file.name })
+      const onlineDevices = (desktopDevicesQuery.data?.items ?? []).filter((d) => d.online)
+      let uploadToken = localPreviewToken
+      let uploadAddr = localPreviewAddr
+      let uploadMachineId = activeOnlineDevice?.machine_id || ''
+
+      // Trap #1 guard: auto-detect which PC's ShopeeVideo.exe is running locally on THIS browser machine
+      if (onlineDevices.length > 0) {
+        const candidateBases = Array.from(
+          new Set([
+            ...onlineDevices.map((d) => normalizeBase(d.preview_addr || DEFAULT_LOCAL_PREVIEW_BASE)),
+            DEFAULT_LOCAL_PREVIEW_BASE,
+          ])
+        )
+        let probedMachineId = ''
+        let probedBase = ''
+        for (const candidate of candidateBases) {
+          const probe = await probeLocalDesktopHealth(candidate)
+          if (probe.ok) {
+            probedBase = probe.base
+            probedMachineId = probe.machine_id
+            break
+          }
+        }
+        if (probedMachineId) {
+          const matched = onlineDevices.find((d) => d.machine_id === probedMachineId)
+          if (!matched || !matched.preview_token) {
+            throw new Error(
+              'App ShopeeVideo.exe trên máy tính này chưa kết nối với tài khoản hiện tại. Vui lòng ghép nối máy này trước khi tải MP4.'
+            )
+          }
+          uploadToken = matched.preview_token
+          uploadAddr = probedBase || matched.preview_addr || DEFAULT_LOCAL_PREVIEW_BASE
+          uploadMachineId = matched.machine_id
+        } else if (onlineDevices.length > 1) {
+          throw new Error(
+            'Bạn đang kết nối nhiều máy tính nhưng không nhận diện được ShopeeVideo.exe cục bộ trên máy này. Hãy cập nhật và mở ShopeeVideo.exe v3.0.0 trên máy này.'
+          )
+        }
+      }
+
+      const res = await uploadLocalVideo(file, uploadToken, uploadAddr)
+      setLocalUploadInfo({ ...res, file_name: file.name, machine_id: uploadMachineId || undefined })
       setJobLocalAssetId(res.asset_id)
       setJobVideoId('')
-      pushToast('success', `Đã nạp video "${file.name}" vào máy trạm (${res.asset_id})`)
+      pushToast('success', `Đã tải "${file.name}" vào máy tính (${res.asset_id})`)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       setLocalUploadError(msg)
@@ -690,7 +783,7 @@ export default function PublishingPage() {
     }
     const isBatch = jobBatchVideoIds.length > 1
     if (!isBatch && !jobVideoId && !jobLocalAssetId.trim()) {
-      setJobFormError('Vui lòng chọn video sẵn sàng hoặc chọn tệp video từ máy tính.')
+      setJobFormError('Vui lòng chọn video hoặc tải file MP4 từ máy tính.')
       return
     }
 
@@ -714,13 +807,14 @@ export default function PublishingPage() {
           jitter_minutes: batchJitterNum,
           scheduled_slots: batchPreviewIsoSlots,
           caption_template: jobCaption.trim() || effectiveCaptionTemplate,
-          hashtags: effectiveDefaultHashtags,
           auto_attach_product: jobAttachCart,
           no_cart_policy: jobNoCartPolicy,
         })
         pushToast(
           res.skipped_count > 0 ? 'warning' : 'success',
-          `Đã tạo ${res.created_count} bài đăng${res.skipped_count > 0 ? ` (bỏ qua ${res.skipped_count})` : ''}.`
+          `Đã tạo ${res.created_count} bài đăng${
+            res.skipped_count > 0 ? ` (bỏ qua ${res.skipped_count})` : ''
+          }.`
         )
         setJobModalOpen(false)
         return
@@ -759,6 +853,10 @@ export default function PublishingPage() {
           selectedReadyVideo?.latest_render_asset_id ||
           selectedReadyVideo?.asset_id ||
           '',
+        target_machine_id:
+          jobLocalAssetId.trim() && localUploadInfo?.machine_id
+            ? localUploadInfo.machine_id
+            : undefined,
         caption: captionPreview.text || jobCaption,
         products,
         scheduled_at: scheduledIso,
@@ -773,28 +871,33 @@ export default function PublishingPage() {
     }
   }
 
-  const handleExecuteJob = async (job: PublishJobResponse, dryRun: boolean) => {
-    try {
-      const res = await executeJobMut.mutateAsync({ jobId: job.id, dryRun })
-      recordJobTransitions(res.job)
-      if (dryRun) {
-        const steps = res.steps_completed ?? []
-        setDryRunReport({ jobId: job.id, steps })
-        pushToast('success', `Chạy thử hợp lệ · Hoàn tất ${steps.length} bước kiểm tra.`)
-      } else {
-        pushToast(
-          res.ok ? 'success' : 'warning',
-          res.ok
-            ? `Đã gửi đăng bài #${job.video_id || job.id.slice(0, 8)} thành công.`
-            : `Tác vụ đăng kết thúc với trạng thái ${publishStatusMeta(res.job?.status || 'FAILED').label}.`
-        )
+  const handleExecuteJob = useCallback(
+    async (job: PublishJobResponse, dryRun: boolean) => {
+      try {
+        const res = await executeJobMut.mutateAsync({ jobId: job.id, dryRun })
+        recordJobTransitions(res.job)
+        if (dryRun) {
+          const steps = res.steps_completed ?? []
+          setDryRunReport({ jobId: job.id, steps })
+          pushToast('success', `Chạy thử OK · Đã kiểm tra ${steps.length} bước.`)
+        } else {
+          pushToast(
+            res.ok ? 'success' : 'warning',
+            res.ok
+              ? `Đã gửi đăng bài #${job.video_id || job.id.slice(0, 8)} thành công.`
+              : `Tác vụ đăng kết thúc với trạng thái ${
+                  publishStatusMeta(res.job?.status || 'FAILED').label
+                }.`
+          )
+        }
+      } catch (err) {
+        pushToast('error', formatApiErrorMessage(err))
       }
-    } catch (err) {
-      pushToast('error', formatApiErrorMessage(err))
-    }
-  }
+    },
+    [executeJobMut, pushToast]
+  )
 
-  const openRescheduleModal = (job: PublishJobResponse) => {
+  const openRescheduleModal = useCallback((job: PublishJobResponse) => {
     setRescheduleTarget(job)
     setRescheduleValue(
       job.scheduled_at
@@ -803,7 +906,7 @@ export default function PublishingPage() {
     )
     setRescheduleCaption(job.caption || '')
     setRescheduleError('')
-  }
+  }, [])
 
   const handleRescheduleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -832,21 +935,21 @@ export default function PublishingPage() {
     }
   }
 
-  const openOutcomeReviewModal = (job: PublishJobResponse) => {
+  const openOutcomeReviewModal = useCallback((job: PublishJobResponse) => {
     setOutcomeTarget(job)
     setOutcomeDecision('PUBLISHED')
     setOutcomePostId(job.published_post_id || '')
     setOutcomePostUrl(job.published_post_url || '')
     setOutcomeNote('')
     setOutcomeError('')
-  }
+  }, [])
 
   const handleOutcomeReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!outcomeTarget) return
     setOutcomeError('')
     if (outcomeDecision === 'PUBLISHED' && !outcomePostId.trim()) {
-      setOutcomeError('Vui lòng nhập Mã bài đăng Shopee (post_id) khi xác nhận Đã đăng.')
+      setOutcomeError('Vui lòng nhập Mã bài đăng Shopee khi xác nhận Đã đăng.')
       return
     }
     try {
@@ -865,7 +968,7 @@ export default function PublishingPage() {
         'success',
         outcomeDecision === 'PUBLISHED'
           ? 'Đã xác nhận bài đăng thành công trên Shopee.'
-          : 'Đã đánh dấu chưa lên để xếp hàng thử lại.'
+          : 'Đã chuyển sang trạng thái lỗi để thử lại.'
       )
       setOutcomeTarget(null)
     } catch (err) {
@@ -886,10 +989,10 @@ export default function PublishingPage() {
       setCampName(camp.name)
       setCampAccountId(camp.account_id)
       setCampChannels(camp.channel_handles ?? [])
-      setCampDailyQuota(String(camp.daily_quota ?? 5))
-      setCampStart(camp.start_time_hhmm || '08:00')
-      setCampEnd(camp.end_time_hhmm || '22:00')
-      setCampJitter(String(camp.jitter_minutes ?? 15))
+      setCampDailyQuota(String(camp.daily_quota ?? effectiveDefaultDailyQuota))
+      setCampStart(camp.start_time_hhmm || effectiveDefaultWindowStart)
+      setCampEnd(camp.end_time_hhmm || effectiveDefaultWindowEnd)
+      setCampJitter(String(camp.jitter_minutes ?? 10))
       setCampCaption(camp.caption_template || effectiveCaptionTemplate)
       setCampAutoAttach(Boolean(camp.auto_attach_product))
       setCampNoCartPolicy(resolveAccountPolicy(camp.account_id))
@@ -900,10 +1003,10 @@ export default function PublishingPage() {
       setCampName('')
       setCampAccountId(defaultAccId)
       setCampChannels([])
-      setCampDailyQuota('5')
-      setCampStart('08:00')
-      setCampEnd('22:00')
-      setCampJitter('15')
+      setCampDailyQuota(String(effectiveDefaultDailyQuota))
+      setCampStart(effectiveDefaultWindowStart)
+      setCampEnd(effectiveDefaultWindowEnd)
+      setCampJitter('10')
       setCampCaption(effectiveCaptionTemplate)
       setCampAutoAttach(true)
       setCampNoCartPolicy(resolveAccountPolicy(defaultAccId))
@@ -923,9 +1026,9 @@ export default function PublishingPage() {
       name: campName.trim(),
       account_id: campAccountId,
       channel_handles: campChannels,
-      daily_quota: Math.max(1, Math.min(50, Number(campDailyQuota) || 5)),
-      start_time_hhmm: campStart || '08:00',
-      end_time_hhmm: campEnd || '22:00',
+      daily_quota: Math.max(1, Math.min(200, Number(campDailyQuota) || effectiveDefaultDailyQuota)),
+      start_time_hhmm: campStart || effectiveDefaultWindowStart,
+      end_time_hhmm: campEnd || effectiveDefaultWindowEnd,
       jitter_minutes: Math.max(0, Math.min(60, Number(campJitter) || 0)),
       caption_template: campCaption.trim() || effectiveCaptionTemplate,
       auto_attach_product: campAutoAttach,
@@ -966,10 +1069,7 @@ export default function PublishingPage() {
         campaignId: camp.id,
         body: { enabled: nextEnabled, auto_schedule_today: nextEnabled },
       })
-      pushToast(
-        'success',
-        `${nextEnabled ? 'Đã bật' : 'Đã tắt'} lịch tự động "${camp.name}".`
-      )
+      pushToast('success', `${nextEnabled ? 'Đã bật' : 'Đã tạm dừng'} lịch tự động "${camp.name}".`)
     } catch (err) {
       pushToast('error', formatApiErrorMessage(err))
     }
@@ -979,7 +1079,7 @@ export default function PublishingPage() {
     setScheduleFeedback(null)
     try {
       const res = await scheduleCampMut.mutateAsync({ campaignId: camp.id, body: {} })
-      const summary = `Lịch tự động "${camp.name}" (${res.target_date}): tạo ${res.created_count} bài · bỏ qua ${res.skipped_count} · chặn hạn mức ngày ${res.quota_blocked_count}.`
+      const summary = `Lịch tự động "${camp.name}" (${res.target_date}): tạo ${res.created_count} bài · bỏ qua ${res.skipped_count} · hết lượt đăng ngày ${res.quota_blocked_count}.`
       setScheduleFeedback(summary)
       pushToast(res.quota_blocked_count > 0 ? 'warning' : 'success', summary)
     } catch (err) {
@@ -993,7 +1093,7 @@ export default function PublishingPage() {
     setScheduleFeedback(null)
     try {
       const res = await scheduleAllMut.mutateAsync({})
-      const summary = `Rải lịch tất cả (${res.target_date}): xử lý ${res.campaigns_processed} lịch tự động · tạo mới ${res.total_created} bài · chặn hạn mức ngày ${res.total_quota_blocked}.`
+      const summary = `Lên lịch tất cả (${res.target_date}): xử lý ${res.campaigns_processed} lịch tự động · tạo mới ${res.total_created} bài · hết lượt đăng ngày ${res.total_quota_blocked}.`
       setScheduleFeedback(summary)
       pushToast(res.total_quota_blocked > 0 ? 'warning' : 'success', summary)
     } catch (err) {
@@ -1009,7 +1109,7 @@ export default function PublishingPage() {
       if (deleteTarget.kind === 'job') {
         await deleteJobMut.mutateAsync(deleteTarget.id)
         if (detailJobId === deleteTarget.id) setDetailJobId(null)
-        pushToast('success', `Đã xóa/hủy bài đăng ${deleteTarget.label}.`)
+        pushToast('success', `Đã xóa bài đăng ${deleteTarget.label}.`)
       } else {
         await deleteCampMut.mutateAsync(deleteTarget.id)
         pushToast('success', `Đã xóa lịch tự động "${deleteTarget.label}".`)
@@ -1020,83 +1120,242 @@ export default function PublishingPage() {
     }
   }
 
+  const jobColumns = useMemo<ColumnSpec<PublishJobResponse>[]>(
+    () => [
+      {
+        id: 'video',
+        header: 'Video đăng',
+        width: '26%',
+        cell: (j) => {
+          const readyVid = j.video_id ? readyVideoById.get(j.video_id) : undefined
+          const thumbSrc = readyVid?.cover_url || j.products?.[0]?.image_url || ''
+          return (
+            <div className="flex min-w-0 items-center gap-3">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  openVideoPreview({
+                    videoId: j.video_id || j.id.slice(0, 8),
+                    caption: j.caption || '',
+                    handle: readyVid?.channel_handle || 'shopee',
+                    thumbnailUrl: thumbSrc,
+                    durationSeconds: readyVid?.duration_sec || 0,
+                    productTitle: j.products?.[0]?.title,
+                    localAssetId: j.local_asset_id || undefined,
+                  })
+                }}
+                className="group relative h-14 w-10 shrink-0 overflow-hidden rounded-md border border-line bg-slate-900"
+                title="Xem trước video"
+              >
+                <MediaThumb src={thumbSrc} alt={j.video_id || j.id} className="h-full w-full" />
+                <span className="absolute inset-0 flex items-center justify-center bg-black/35 opacity-0 transition-opacity group-hover:opacity-100">
+                  <Play className="h-3.5 w-3.5 text-white" />
+                </span>
+              </button>
+              <div className="min-w-0" title={`ID: ${j.video_id || j.id}`}>
+                <div className="line-clamp-2 text-[13px] font-semibold text-ink">
+                  {j.caption || `Video #${j.video_id || j.id.slice(0, 8)}`}
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[11.5px] text-ink-muted">
+                  #{j.video_id || j.local_asset_id || j.id.slice(0, 8)}
+                </div>
+              </div>
+            </div>
+          )
+        },
+      },
+      {
+        id: 'account',
+        header: 'Tài khoản & Giỏ',
+        width: '21%',
+        sortValue: (j) => j.account_name || '',
+        cell: (j) => {
+          const prods = j.products ?? []
+          const firstProd = prods[0]
+          const extra = prods.length > 1 ? prods.length - 1 : 0
+          return (
+            <div className="min-w-0">
+              <div className="truncate font-semibold text-ink">{j.account_name || '—'}</div>
+              <div className="flex items-center gap-1.5 text-[11.5px] text-ink-muted">
+                <span className="truncate" title={firstProd?.title || undefined}>
+                  {firstProd ? firstProd.title || `SP #${firstProd.item_id}` : 'Không gắn giỏ'}
+                </span>
+                {extra > 0 && (
+                  <span className="shrink-0 font-mono text-[11px] font-semibold text-brand">
+                    +{extra} SP
+                  </span>
+                )}
+              </div>
+            </div>
+          )
+        },
+      },
+      {
+        id: 'schedule',
+        header: 'Giờ đăng',
+        width: '14%',
+        sortValue: (j) => (j.scheduled_at ? new Date(j.scheduled_at).getTime() : 0),
+        cell: (j) => (
+          <div className="font-mono text-[12px] tabular-nums">
+            <div className="font-semibold text-ink">
+              {j.scheduled_at ? fmtShortDateTime(j.scheduled_at) : 'Đăng ngay'}
+            </div>
+            {j.published_post_id ? (
+              <div className="truncate text-[11px] text-emerald-700">#{j.published_post_id}</div>
+            ) : (
+              <div className="text-[11px] text-ink-muted">{j.target_date}</div>
+            )}
+          </div>
+        ),
+      },
+      {
+        id: 'status',
+        header: 'Trạng thái',
+        width: '26%',
+        sortValue: (j) => j.status,
+        cell: (j) => {
+          const meta = publishStatusMeta(j.status)
+          return (
+            <div className="min-w-0">
+              <StatusText tone={meta.tone}>{meta.label}</StatusText>
+              {j.error_message && (
+                <div
+                  className="mt-0.5 line-clamp-2 text-[11.5px] text-red-700"
+                  title={j.error_message}
+                >
+                  {j.error_message}
+                </div>
+              )}
+              {j.status === 'OUTCOME_UNKNOWN' && (
+                <div className="mt-1.5" onClick={(e) => e.stopPropagation()}>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => openOutcomeReviewModal(j)}
+                  >
+                    <ShieldAlert className="h-3 w-3" /> Xác nhận kết quả
+                  </Button>
+                </div>
+              )}
+            </div>
+          )
+        },
+      },
+      {
+        id: 'actions',
+        header: 'Thao tác',
+        align: 'center',
+        width: '144px',
+        cell: (j) => {
+          const canExec = !['PUBLISHED', 'RUNNING', 'OUTCOME_UNKNOWN', 'CANCELLED'].includes(
+            j.status
+          )
+          const canResched = [
+            'QUEUED',
+            'SCHEDULED',
+            'READY',
+            'DRYRUN_OK',
+            'RETRY_WAIT',
+            'FAILED',
+          ].includes(j.status)
+
+          return (
+            <div
+              className="flex items-center justify-end gap-1"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {j.status === 'PUBLISHED' ? (
+                <Button size="sm" variant="ghost" disabled className="min-w-[96px]">
+                  <CheckCircle2 className="h-3.5 w-3.5" /> Đã đăng
+                </Button>
+              ) : j.status === 'OUTCOME_UNKNOWN' ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="min-w-[96px]"
+                  onClick={() => openOutcomeReviewModal(j)}
+                >
+                  <ShieldAlert className="h-3.5 w-3.5" /> Xác nhận kết quả
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="min-w-[96px]"
+                  disabled={!canExec || executeJobMut.isPending}
+                  onClick={() => void handleExecuteJob(j, false)}
+                >
+                  <Send className="h-3.5 w-3.5" /> Đăng ngay
+                </Button>
+              )}
+
+              <RowActionMenu
+                items={[
+                  {
+                    label: 'Chạy thử',
+                    icon: <ShieldCheck className="h-3.5 w-3.5" />,
+                    disabled: !canExec || executeJobMut.isPending,
+                    onClick: () => void handleExecuteJob(j, true),
+                  },
+                  {
+                    label: 'Sửa lịch & mô tả',
+                    icon: <Clock className="h-3.5 w-3.5" />,
+                    disabled: !canResched,
+                    onClick: () => openRescheduleModal(j),
+                  },
+                  ...(j.status === 'OUTCOME_UNKNOWN'
+                    ? [
+                        {
+                          label: 'Xác nhận kết quả',
+                          icon: <ShieldAlert className="h-3.5 w-3.5" />,
+                          onClick: () => openOutcomeReviewModal(j),
+                        },
+                      ]
+                    : []),
+                  {
+                    label: 'Xóa bài đăng',
+                    icon: <Trash2 className="h-3.5 w-3.5" />,
+                    danger: true,
+                    onClick: () =>
+                      setDeleteTarget({
+                        kind: 'job',
+                        id: j.id,
+                        label: `#${j.video_id || j.id.slice(0, 8)}`,
+                      }),
+                  },
+                ]}
+              />
+            </div>
+          )
+        },
+      },
+    ],
+    [
+      executeJobMut.isPending,
+      handleExecuteJob,
+      openOutcomeReviewModal,
+      openRescheduleModal,
+      openVideoPreview,
+      readyVideoById,
+    ]
+  )
+
   return (
     <div className="flex flex-col gap-5 pb-10">
       <PageHeader
-        title="Đăng & Lịch"
-        count={jobs.length}
-        subtitle="Quản lý hàng đợi đăng Shopee Video, Lịch tự động, lịch 7 ngày GMT+7 và nhập/xuất Excel hoặc Google Sheets."
+        title="Lịch đăng"
+        subtitle="Quản lý bài đăng, hẹn giờ tự động và nhập lịch từ Excel / Google Sheets."
         actions={
           <>
-            <Button
-              variant="secondary"
-              loading={overviewQuery.isFetching}
-              onClick={() => void overviewQuery.refetch()}
-            >
-              <RefreshCw className="h-3.5 w-3.5" /> Làm mới
-            </Button>
-            <Button
-              variant="secondary"
-              loading={scheduleAllMut.isPending}
-              onClick={() => void handleScheduleAll()}
-            >
-              <Sparkles className="h-3.5 w-3.5" /> Rải lịch tất cả
+            <Button variant="secondary" onClick={() => openCampaignModal()}>
+              <Sparkles className="h-3.5 w-3.5" /> Tạo lịch tự động
             </Button>
             <Button variant="primary" onClick={openCreateJobModal}>
               <Plus className="h-3.5 w-3.5" /> Tạo bài đăng
             </Button>
           </>
         }
-      />
-
-      <KpiStrip
-        cols={4}
-        items={[
-          {
-            label: 'Chờ đăng / Hẹn giờ',
-            value: counts.pending,
-            sub: `${campaigns.filter((c) => c.enabled).length} lịch tự động đang bật`,
-            tone: 'warning',
-            active: tab === 'jobs' && statusFilter === 'PENDING',
-            onClick: () => {
-              setTab('jobs')
-              setStatusFilter(statusFilter === 'PENDING' ? 'ALL' : 'PENDING')
-            },
-          },
-          {
-            label: 'Đã đăng thành công',
-            value: counts.published,
-            sub: `${counts.dryrun} chạy thử hợp lệ`,
-            tone: 'success',
-            active: tab === 'jobs' && statusFilter === 'PUBLISHED',
-            onClick: () => {
-              setTab('jobs')
-              setStatusFilter(statusFilter === 'PUBLISHED' ? 'ALL' : 'PUBLISHED')
-            },
-          },
-          {
-            label: 'Cần kiểm tra kết quả',
-            value: counts.unknown,
-            sub: 'Xác nhận bài đã lên kênh chưa',
-            tone: counts.unknown > 0 ? 'warning' : 'neutral',
-            active: tab === 'jobs' && statusFilter === 'OUTCOME_UNKNOWN',
-            onClick: () => {
-              setTab('jobs')
-              setStatusFilter(statusFilter === 'OUTCOME_UNKNOWN' ? 'ALL' : 'OUTCOME_UNKNOWN')
-            },
-          },
-          {
-            label: 'Bài đăng thất bại',
-            value: counts.failed,
-            sub: `${readyVideos.length} video sẵn sàng đăng`,
-            tone: counts.failed > 0 ? 'danger' : 'neutral',
-            active: tab === 'jobs' && statusFilter === 'FAILED',
-            onClick: () => {
-              setTab('jobs')
-              setStatusFilter(statusFilter === 'FAILED' ? 'ALL' : 'FAILED')
-            },
-          },
-        ]}
       />
 
       {scheduleFeedback && (
@@ -1113,9 +1372,10 @@ export default function PublishingPage() {
           <div className="flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0 text-blue-600" />
             <span>
-              <strong>Chạy thử hợp lệ</strong> — Hoàn tất kiểm tra:{' '}
-              <span className="font-mono text-[12px]">
-                {dryRunReport.steps.join(' → ') || 'Kiểm tra sẵn sàng'}
+              <strong>Chạy thử OK</strong> — Đã kiểm tra:{' '}
+              <span className="text-[12.5px]">
+                {dryRunReport.steps.map((s) => formatPublishStepLabel(s)).join(' → ') ||
+                  'Sẵn sàng đăng'}
               </span>
             </span>
           </div>
@@ -1125,7 +1385,7 @@ export default function PublishingPage() {
         </div>
       )}
 
-      {/* 4 Tabs */}
+      {/* 4 Tabs + Refresh (1:1 V2) */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <SegmentedControl
           value={tab}
@@ -1134,12 +1394,32 @@ export default function PublishingPage() {
             { value: 'jobs', label: 'Bài đăng', count: jobs.length },
             { value: 'campaigns', label: 'Lịch tự động', count: campaigns.length },
             { value: 'calendar', label: 'Lịch 7 ngày' },
-            { value: 'sheets', label: 'Nhập Excel/Sheets' },
+            { value: 'sheets', label: 'Nhập Excel / Sheets' },
           ]}
         />
+        <div className="flex items-center gap-2">
+          {tab === 'campaigns' && campaigns.length > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={scheduleAllMut.isPending}
+              onClick={() => void handleScheduleAll()}
+            >
+              <Sparkles className="h-3.5 w-3.5" /> Lên lịch tất cả
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={overviewQuery.isFetching}
+            onClick={() => void overviewQuery.refetch()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Làm mới
+          </Button>
+        </div>
       </div>
 
-      {/* TAB 1: JOBS */}
+      {/* TAB 1: BÀI ĐĂNG */}
       {tab === 'jobs' && (
         <SectionPanel
           toolbar={
@@ -1149,7 +1429,7 @@ export default function PublishingPage() {
                 <Input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Tìm tài khoản, caption, Video ID, mã lỗi..."
+                  placeholder="Tìm tài khoản, mô tả, Video ID..."
                   className="pl-9"
                 />
               </div>
@@ -1158,23 +1438,23 @@ export default function PublishingPage() {
                 aria-label="Lọc theo trạng thái bài đăng"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value as JobStatusFilter)}
-                className="w-48 shrink-0"
+                className="w-40 shrink-0"
               >
-                <option value="ALL">Tất cả trạng thái ({counts.all})</option>
-                <option value="PENDING">Chờ đăng / Hẹn giờ ({counts.pending})</option>
+                <option value="ALL">Tất cả ({counts.all})</option>
+                <option value="PENDING">Chờ đăng ({counts.pending})</option>
                 <option value="PUBLISHED">Đã đăng ({counts.published})</option>
-                <option value="DRYRUN_OK">Chạy thử hợp lệ ({counts.dryrun})</option>
-                <option value="OUTCOME_UNKNOWN">Cần kiểm tra kết quả ({counts.unknown})</option>
-                <option value="FAILED">Thất bại ({counts.failed})</option>
+                <option value="DRYRUN_OK">Chạy thử OK ({counts.dryrun})</option>
+                <option value="OUTCOME_UNKNOWN">Chưa rõ kết quả ({counts.unknown})</option>
+                <option value="FAILED">Lỗi ({counts.failed})</option>
               </Select>
 
               <Select
                 aria-label="Lọc theo tài khoản Shopee"
                 value={accountFilter}
                 onChange={(e) => setAccountFilter(e.target.value)}
-                className="w-44 shrink-0"
+                className="w-48 shrink-0"
               >
-                <option value="ALL">Tất cả tài khoản</option>
+                <option value="ALL">Tài khoản ({accounts.length})</option>
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
                     {acc.name}
@@ -1190,341 +1470,186 @@ export default function PublishingPage() {
                   setAccountFilter('ALL')
                   setSearch('')
                 }}
+                className="shrink-0"
               >
                 <RotateCcw className="h-3.5 w-3.5" /> Đặt lại
               </Button>
             </div>
           }
         >
-          {filteredJobs.length === 0 ? (
-            <EmptyState
-              icon={<CalendarClock className="h-5 w-5" />}
-              title="Chưa có bài đăng nào"
-              detail="Nhấn 'Tạo bài đăng' hoặc chạy 'Rải lịch tất cả' để bắt đầu lên lịch đăng Shopee Video."
-              action={
-                <Button variant="primary" size="sm" onClick={openCreateJobModal}>
-                  <Plus className="h-3.5 w-3.5" /> Tạo bài đăng
-                </Button>
-              }
-            />
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[920px] border-collapse text-left text-[13px]">
-                <thead>
-                  <tr className="border-b border-line bg-surface-subtle/60 text-[12px] font-semibold text-ink-muted">
-                    <th className="px-4 py-2.5">Video &amp; Caption</th>
-                    <th className="px-4 py-2.5">Tài khoản</th>
-                    <th className="px-4 py-2.5">Giỏ hàng</th>
-                    <th className="px-4 py-2.5">Lịch hẹn</th>
-                    <th className="px-4 py-2.5">Trạng thái</th>
-                    <th className="px-4 py-2.5 text-right">Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line-subtle bg-surface">
-                  {filteredJobs.map((job) => {
-                    const meta = publishStatusMeta(job.status)
-                    const canExec = !['PUBLISHED', 'RUNNING', 'OUTCOME_UNKNOWN', 'CANCELLED'].includes(
-                      job.status
-                    )
-                    const canResched = [
-                      'QUEUED',
-                      'SCHEDULED',
-                      'READY',
-                      'RETRY_WAIT',
-                      'FAILED',
-                    ].includes(job.status)
-                    return (
-                      <tr key={job.id} className="hover:bg-surface-subtle/40">
-                        <td className="max-w-[300px] px-4 py-3">
-                          <button
-                            type="button"
-                            onClick={() => setDetailJobId(job.id)}
-                            className="w-full text-left"
-                          >
-                            <div className="truncate font-medium text-ink hover:text-brand">
-                              {job.caption || `Video #${job.video_id || job.id.slice(0, 8)}`}
-                            </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-ink-muted">
-                              <span>#{job.video_id || job.local_asset_id || job.id.slice(0, 8)}</span>
-                              {job.published_post_id && (
-                                <span className="text-emerald-700">
-                                  Post: {job.published_post_id}
-                                </span>
-                              )}
-                              {job.error_code && (
-                                <span className="text-red-700">{job.error_code}</span>
-                              )}
-                            </div>
-                          </button>
-                        </td>
-                        <td className="px-4 py-3 text-[12.5px] font-medium text-ink-secondary">
-                          {job.account_name || '—'}
-                        </td>
-                        <td className="px-4 py-3 text-[12px] text-ink-muted">
-                          {(job.products?.length ?? 0) > 0
-                            ? `${job.products?.length ?? 0} sản phẩm`
-                            : 'Không gắn SP'}
-                        </td>
-                        <td className="px-4 py-3 font-mono text-[12px] text-ink-secondary">
-                          <div>{job.scheduled_at ? fmtShortDateTime(job.scheduled_at) : 'Đăng ngay'}</div>
-                          <div className="text-[11px] text-ink-muted">{job.target_date}</div>
-                        </td>
-                        <td className="px-4 py-3">
-                          <StatusText tone={meta.tone}>{meta.label}</StatusText>
-                          {job.error_message && (
-                            <div
-                              className="mt-0.5 max-w-[180px] truncate text-[11px] text-red-700"
-                              title={job.error_message}
-                            >
-                              {job.error_message}
-                            </div>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right">
-                          <div className="flex flex-wrap items-center justify-end gap-1.5">
-                            {job.status === 'OUTCOME_UNKNOWN' && (
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                onClick={() => openOutcomeReviewModal(job)}
-                              >
-                                <ShieldAlert className="h-3.5 w-3.5" /> Đối soát kết quả
-                              </Button>
-                            )}
-                            {canExec && (
-                              <>
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  disabled={executeJobMut.isPending}
-                                  onClick={() => void handleExecuteJob(job, true)}
-                                >
-                                  <ShieldCheck className="h-3.5 w-3.5" /> Chạy thử
-                                </Button>
-                                <Button
-                                  size="sm"
-                                  variant="primary"
-                                  disabled={executeJobMut.isPending}
-                                  onClick={() => void handleExecuteJob(job, false)}
-                                >
-                                  <Send className="h-3.5 w-3.5" /> Đăng ngay
-                                </Button>
-                              </>
-                            )}
-                            {canResched && (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => openRescheduleModal(job)}
-                              >
-                                Đổi lịch
-                              </Button>
-                            )}
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              aria-label="Xem chi tiết bài đăng"
-                              onClick={() => setDetailJobId(job.id)}
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              aria-label="Xóa bài đăng"
-                              onClick={() =>
-                                setDeleteTarget({
-                                  kind: 'job',
-                                  id: job.id,
-                                  label: `#${job.video_id || job.id.slice(0, 8)}`,
-                                })
-                              }
-                            >
-                              <Trash2 className="h-3.5 w-3.5 text-red-600" />
-                            </Button>
-                          </div>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+          <DataTable
+            columns={jobColumns}
+            data={filteredJobs}
+            getRowId={(j) => j.id}
+            loading={overviewQuery.isLoading}
+            minWidth="940px"
+            onRowClick={(j) => setDetailJobId(j.id)}
+            emptyIcon={<CalendarClock className="h-5 w-5" />}
+            emptyTitle="Chưa có bài đăng nào"
+            emptyDetail="Bấm Tạo bài đăng hoặc thiết lập Lịch tự động để bắt đầu."
+          />
         </SectionPanel>
       )}
 
-      {/* TAB 2: LỊCH TỰ ĐỘNG */}
-      {tab === 'campaigns' && (
-        <SectionPanel
-          title="Lịch tự động"
-          subtitle="Tự động nhặt video đã Mix từ đúng kênh TikTok đã gắn và rải lịch đều trong khung giờ mỗi ngày."
-          actions={
-            <>
-              <Button
-                size="sm"
-                variant="secondary"
-                loading={scheduleAllMut.isPending}
-                onClick={() => void handleScheduleAll()}
-              >
-                <Sparkles className="h-3.5 w-3.5" /> Rải lịch tất cả
-              </Button>
-              <Button size="sm" variant="primary" onClick={() => openCampaignModal()}>
-                <Plus className="h-3.5 w-3.5" /> Tạo lịch tự động
-              </Button>
-            </>
-          }
-        >
-          {campaigns.length === 0 ? (
+      {/* TAB 2: LỊCH TỰ ĐỘNG (1:1 V2 2-column card grid, ZERO "Lên lịch" button next to "Sửa") */}
+      {tab === 'campaigns' &&
+        (campaigns.length === 0 ? (
+          <SectionPanel>
             <EmptyState
               icon={<Sparkles className="h-5 w-5" />}
               title="Chưa có lịch tự động nào"
-              detail="Tạo lịch tự động để hệ thống tự rải lịch video theo tài khoản, khung giờ và hạn mức mỗi ngày."
+              detail="Tạo lịch tự động để hệ thống tự chọn video đã Mix và rải đều trong khung giờ mỗi ngày."
               action={
                 <Button size="sm" variant="primary" onClick={() => openCampaignModal()}>
                   <Plus className="h-3.5 w-3.5" /> Tạo lịch tự động
                 </Button>
               }
             />
-          ) : (
-            <div className="divide-y divide-line-subtle">
-              {campaigns.map((camp) => (
+          </SectionPanel>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {campaigns.map((camp) => {
+              const pct = Math.min(
+                100,
+                Math.round((camp.published_today / Math.max(1, camp.daily_quota)) * 100)
+              )
+              return (
                 <div
                   key={camp.id}
                   data-testid={`auto-schedule-card-${camp.id}`}
-                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+                  className="flex flex-col justify-between gap-4 rounded-xl border border-line bg-surface p-5"
                 >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <Switch
-                        checked={camp.enabled}
-                        label={`Bật/Tắt lịch tự động ${camp.name}`}
-                        onChange={(next) => void handleToggleCampaign(camp, next)}
-                      />
-                      <span className="text-[14px] font-semibold text-ink">{camp.name}</span>
-                      <StatusText tone={camp.enabled ? 'success' : 'neutral'}>
-                        {camp.enabled ? 'Đang bật' : 'Tạm dừng'}
-                      </StatusText>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-ink-muted">
-                      <span>
-                        Tài khoản: <strong className="text-ink">{camp.account_name || camp.account_id}</strong>
-                      </span>
-                      <span>
-                        Khung giờ:{' '}
-                        <strong className="font-mono text-ink">
-                          {camp.start_time_hhmm} – {camp.end_time_hhmm}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-[15px] font-semibold text-ink">{camp.name}</div>
+                      <div className="mt-0.5 text-[12.5px] text-ink-muted">
+                        Tài khoản:{' '}
+                        <strong className="text-ink-secondary">
+                          {camp.account_name || camp.account_id}
                         </strong>{' '}
-                        (±{camp.jitter_minutes}p)
-                      </span>
-                      <span>
-                        Hạn mức: <strong className="font-mono text-ink">{camp.daily_quota}/ngày</strong>
-                      </span>
-                      <span>
-                        Hôm nay: <strong className="font-mono text-ink">{camp.published_today}</strong> đã đăng ·{' '}
-                        <strong className="font-mono text-ink">{camp.scheduled_count}</strong> chờ đăng
-                      </span>
-                    </div>
-                    {(camp.channel_handles?.length ?? 0) > 0 && (
-                      <div className="text-[12px] text-ink-muted">
-                        Kênh nguồn: {(camp.channel_handles ?? []).map((h) => `@${h}`).join(', ')}
+                        · Khung giờ{' '}
+                        <span className="font-mono">
+                          {camp.start_time_hhmm}–{camp.end_time_hhmm}
+                        </span>
                       </div>
-                    )}
-                  </div>
-
-                  <div className="flex shrink-0 flex-wrap items-center gap-2">
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => openCampaignModal(camp)}
-                    >
-                      <Pencil className="h-3.5 w-3.5" /> Sửa
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label={`Xóa lịch tự động ${camp.name}`}
-                      onClick={() =>
-                        setDeleteTarget({ kind: 'campaign', id: camp.id, label: camp.name })
-                      }
-                    >
-                      <Trash2 className="h-3.5 w-3.5 text-red-600" />
-                    </Button>
-                    <RowActionMenu
-                      items={[
-                        {
-                          label: 'Bổ sung lịch hôm nay',
-                          icon: <CalendarClock className="h-3.5 w-3.5" />,
-                          onClick: () => void handleScheduleCampaign(camp),
-                        },
-                      ]}
+                    </div>
+                    <Switch
+                      checked={camp.enabled}
+                      label={`Bật/Tắt lịch tự động ${camp.name}`}
+                      onChange={(next) => void handleToggleCampaign(camp, next)}
                     />
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </SectionPanel>
-      )}
 
-      {/* TAB 3: 7-DAY CALENDAR (GMT+7) */}
-      {tab === 'calendar' && (
-        <div className="flex flex-col gap-4" data-testid="publishing-calendar-tab">
-          {dailyQuotas.length > 0 && (
-            <SectionPanel
-              title="Hạn mức đăng bài theo tài khoản (GMT+7)"
-              subtitle="Theo dõi số bài đã đăng và giữ chỗ trong ngày mục tiêu."
-            >
-              <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
-                {dailyQuotas.map((q) => (
-                  <div
-                    key={`${q.account_id}_${q.target_date}`}
-                    className="rounded-xl border border-line bg-surface-subtle/40 px-3.5 py-3"
-                  >
-                    <div className="truncate text-[13px] font-semibold text-ink">
-                      {q.account_name}
+                  <div className="flex flex-col gap-2 text-[12.5px] text-ink-secondary">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-ink-muted">Kênh nguồn:</span>
+                      {(camp.channel_handles ?? []).length > 0 ? (
+                        (camp.channel_handles ?? []).map((h) => (
+                          <span key={h} className="font-mono text-[12px] font-medium text-ink">
+                            @{h}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-ink">Tất cả kênh</span>
+                      )}
+                      <span className="text-ink-faint">·</span>
+                      <span className="text-ink-muted">
+                        Lệch ngẫu nhiên ±{camp.jitter_minutes} phút
+                      </span>
                     </div>
-                    <div className="mt-1 font-mono text-[12px] text-ink-secondary">
-                      Đã dùng/giữ chỗ:{' '}
-                      <strong>
-                        {q.used_or_reserved}/{q.effective_limit}
-                      </strong>
-                    </div>
-                    <div className="mt-0.5 text-[11.5px] text-ink-muted">
-                      Còn lại: {q.remaining} · Ngày {q.target_date}
+                    <div className="truncate text-[12px] text-ink-muted">
+                      Mẫu mô tả: <span className="text-ink-secondary">{camp.caption_template}</span>
                     </div>
                   </div>
-                ))}
-              </div>
-            </SectionPanel>
-          )}
 
-          <SectionPanel
-            title="Lịch đăng 7 ngày tới (GMT+7)"
-            subtitle="Kéo-thả bài đăng sang ngày khác để đổi lịch nhanh, hoặc nhấp vào thẻ để xem chi tiết & sửa mô tả."
-            actions={
-              <div className="flex flex-wrap items-center gap-2">
-                <Select
-                  aria-label="Lọc lịch 7 ngày theo tài khoản Shopee"
-                  data-testid="calendar-account-filter"
-                  value={effectiveCalendarAccount}
-                  onChange={(e) => setCalendarAccountId(e.target.value)}
-                  className="w-56"
-                >
-                  <option value="ALL">
-                    Tất cả tài khoản ({Object.values(calendarAccountJobCounts).reduce((a, b) => a + b, 0)})
-                  </option>
-                  {accounts.map((acc) => (
-                    <option key={acc.id} value={acc.id}>
-                      {acc.name} ({calendarAccountJobCounts[acc.id] || 0} bài)
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            }
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-[12px]">
+                      <span className="text-ink-muted">Hôm nay</span>
+                      <span className="font-mono font-semibold text-ink tabular-nums">
+                        {camp.published_today}/{camp.daily_quota} đã đăng · {camp.scheduled_count}{' '}
+                        chờ đăng
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-surface-hover">
+                      <div
+                        className="h-full rounded-full bg-brand transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-subtle pt-3.5">
+                    <StatusText tone={camp.enabled ? 'success' : 'neutral'}>
+                      {camp.enabled ? 'Đang bật' : 'Tạm dừng'}
+                    </StatusText>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => openCampaignModal(camp)}
+                      >
+                        Sửa
+                      </Button>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        title="Xóa lịch tự động"
+                        aria-label={`Xóa lịch tự động ${camp.name}`}
+                        onClick={() =>
+                          setDeleteTarget({ kind: 'campaign', id: camp.id, label: camp.name })
+                        }
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-red-600" />
+                      </Button>
+                      <RowActionMenu
+                        items={[
+                          {
+                            label: 'Tạo thêm bài hôm nay',
+                            icon: <CalendarClock className="h-3.5 w-3.5" />,
+                            onClick: () => void handleScheduleCampaign(camp),
+                          },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ))}
+
+      {/* TAB 3: LỊCH 7 NGÀY (Wide Shopee Account Filter + Drag & Drop, ZERO < 60p warning) */}
+      {tab === 'calendar' && (
+        <SectionPanel
+          title="Lịch đăng 7 ngày"
+          subtitle="Kéo thả thẻ giữa các ngày để đổi lịch nhanh, hoặc bấm vào thẻ để chỉnh giờ và mô tả."
+          actions={
+            <Select
+              aria-label="Lọc lịch 7 ngày theo tài khoản Shopee"
+              data-testid="calendar-account-filter"
+              value={effectiveCalendarAccount}
+              onChange={(e) => setCalendarAccountId(e.target.value)}
+              className="min-w-[240px] w-auto"
+            >
+              <option value="ALL">
+                Tất cả tài khoản (
+                {Object.values(calendarAccountJobCounts).reduce((a, b) => a + b, 0)} bài)
+              </option>
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.name} ({calendarAccountJobCounts[acc.id] || 0} bài)
+                </option>
+              ))}
+            </Select>
+          }
+        >
+          <div
+            data-testid="publishing-calendar-tab"
+            className="grid grid-cols-1 divide-y divide-line-subtle md:grid-cols-7 md:divide-x md:divide-y-0"
           >
-            <div className="grid grid-cols-1 divide-y divide-line-subtle md:grid-cols-7 md:divide-x md:divide-y-0">
-              {calendarDays.map((day) => (
+            {calendarDays.map((day) => {
+              const isDropTarget = dragOverYmd === day.ymd
+              return (
                 <div
                   key={day.ymd}
                   data-testid={`calendar-day-${day.ymd}`}
@@ -1537,18 +1662,17 @@ export default function PublishingPage() {
                   }}
                   onDrop={(e) => {
                     e.preventDefault()
-                    const droppedJobId =
-                      e.dataTransfer.getData('text/plain') || draggingJobId
+                    const droppedJobId = e.dataTransfer.getData('text/plain') || draggingJobId
                     if (droppedJobId) {
                       void handleCalendarDrop(day.ymd, droppedJobId)
                     }
                   }}
                   className={cn(
-                    'flex min-h-[220px] flex-col p-3 transition-colors',
-                    dragOverYmd === day.ymd && 'bg-brand-soft/30'
+                    'flex min-h-[340px] flex-col transition-colors',
+                    isDropTarget && 'bg-brand-soft/45'
                   )}
                 >
-                  <div className="mb-2.5 flex items-center justify-between border-b border-line-subtle pb-2">
+                  <div className="flex items-baseline justify-between border-b border-line-subtle bg-surface-subtle/60 px-3 py-2.5">
                     <span
                       className={cn(
                         'text-[12.5px] font-semibold',
@@ -1557,18 +1681,25 @@ export default function PublishingPage() {
                     >
                       {day.label}
                     </span>
-                    <span className="font-mono text-[11px] text-ink-muted">
-                      {day.jobs.length}
-                    </span>
+                    <span className="font-mono text-[11.5px] text-ink-muted">{day.sub}</span>
                   </div>
-                  <div className="flex flex-1 flex-col gap-2">
+                  <div className="flex flex-1 flex-col gap-2 p-2.5">
                     {day.jobs.length === 0 ? (
-                      <div className="py-6 text-center text-[11.5px] text-ink-faint">
-                        Trống lịch
+                      <div
+                        className={cn(
+                          'my-auto rounded-lg border border-dashed px-2 py-5 text-center text-[11.5px] transition-colors',
+                          isDropTarget
+                            ? 'border-brand bg-brand-soft/30 font-medium text-brand'
+                            : 'border-transparent text-ink-faint'
+                        )}
+                      >
+                        {isDropTarget ? 'Thả để chuyển sang ngày này' : 'Chưa có lịch'}
                       </div>
                     ) : (
                       day.jobs.map((job) => {
-                        const meta = publishStatusMeta(job.status)
+                        const hhmm = job.scheduled_at
+                          ? fmtShortDateTime(job.scheduled_at).split(' ')[1] || '—'
+                          : 'Ngay'
                         const draggable = [
                           'QUEUED',
                           'SCHEDULED',
@@ -1582,32 +1713,60 @@ export default function PublishingPage() {
                             draggable={draggable}
                             data-testid={`calendar-job-${job.id}`}
                             onDragStart={(e) => {
+                              if (!draggable) return
                               setDraggingJobId(job.id)
                               e.dataTransfer.setData('text/plain', job.id)
+                              e.dataTransfer.effectAllowed = 'move'
                             }}
                             onDragEnd={() => {
                               setDraggingJobId(null)
                               setDragOverYmd(null)
                             }}
-                            onClick={() => openRescheduleModal(job)}
+                            onClick={() => {
+                              if (draggable) {
+                                openRescheduleModal(job)
+                              } else {
+                                setDetailJobId(job.id)
+                              }
+                            }}
                             className={cn(
-                              'cursor-pointer rounded-lg border border-line bg-surface-subtle/50 p-2 text-left transition-colors hover:border-brand/50 hover:bg-surface',
-                              draggable && 'cursor-grab active:cursor-grabbing'
+                              'group flex cursor-pointer flex-col gap-1 rounded-lg border border-line bg-surface p-2 text-left transition-all hover:border-brand/60 hover:bg-brand-soft/20',
+                              draggingJobId === job.id && 'opacity-50'
                             )}
                           >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="font-mono text-[11px] font-semibold text-ink-secondary">
-                                {job.scheduled_at
-                                  ? fmtShortDateTime(job.scheduled_at).split(' ')[1] || '—'
-                                  : 'Ngay'}
+                            <div className="flex items-center justify-between gap-1 font-mono text-[11px]">
+                              <div className="flex items-center gap-1">
+                                {draggable && (
+                                  <GripVertical className="h-3 w-3 shrink-0 cursor-grab text-ink-faint group-hover:text-ink-muted" />
+                                )}
+                                <span className="font-semibold text-ink">{hhmm}</span>
+                              </div>
+                              <span
+                                className={cn(
+                                  'font-sans text-[10.5px] font-semibold',
+                                  job.status === 'PUBLISHED'
+                                    ? 'text-emerald-700'
+                                    : job.status === 'FAILED'
+                                      ? 'text-red-600'
+                                      : job.status === 'OUTCOME_UNKNOWN'
+                                        ? 'text-amber-700'
+                                        : 'text-amber-700'
+                                )}
+                              >
+                                {job.status === 'PUBLISHED'
+                                  ? 'Đã đăng'
+                                  : job.status === 'FAILED'
+                                    ? 'Lỗi'
+                                    : job.status === 'OUTCOME_UNKNOWN'
+                                      ? 'Chưa rõ'
+                                      : 'Chờ đăng'}
                               </span>
-                              <StatusText tone={meta.tone}>{meta.label}</StatusText>
                             </div>
-                            <div className="mt-1 truncate text-[12px] font-medium text-ink">
-                              {job.caption || `#${job.video_id || job.id.slice(0, 6)}`}
-                            </div>
-                            <div className="mt-0.5 truncate text-[11px] text-ink-muted">
+                            <div className="truncate text-[11.5px] font-semibold text-ink">
                               {job.account_name}
+                            </div>
+                            <div className="line-clamp-2 text-[11px] leading-snug text-ink-muted">
+                              {job.caption || `#${job.video_id || job.id.slice(0, 6)}`}
                             </div>
                           </div>
                         )
@@ -1615,10 +1774,10 @@ export default function PublishingPage() {
                     )}
                   </div>
                 </div>
-              ))}
-            </div>
-          </SectionPanel>
-        </div>
+              )
+            })}
+          </div>
+        </SectionPanel>
       )}
 
       {/* TAB 4: EXCEL / GOOGLE SHEETS */}
@@ -1628,6 +1787,7 @@ export default function PublishingPage() {
       <PublishJobDetailSheet
         job={detailJob}
         account={detailAccount}
+        readyVideo={detailJob?.video_id ? readyVideoById.get(detailJob.video_id) : null}
         busy={executeJobMut.isPending || deleteJobMut.isPending}
         lastDryRunSteps={dryRunReport?.jobId === detailJob?.id ? dryRunReport?.steps : undefined}
         onClose={() => setDetailJobId(null)}
@@ -1641,14 +1801,27 @@ export default function PublishingPage() {
             label: `#${job.video_id || job.id.slice(0, 8)}`,
           })
         }
+        onPreviewVideo={(job) => {
+          const rv = job.video_id ? readyVideoById.get(job.video_id) : undefined
+          const thumbSrc = rv?.cover_url || job.products?.[0]?.image_url || ''
+          openVideoPreview({
+            videoId: job.video_id || job.id.slice(0, 8),
+            caption: job.caption || '',
+            handle: rv?.channel_handle || 'shopee',
+            thumbnailUrl: thumbSrc,
+            durationSeconds: rv?.duration_sec || 0,
+            productTitle: job.products?.[0]?.title,
+            localAssetId: job.local_asset_id || undefined,
+          })
+        }}
       />
 
-      {/* CREATE JOB MODAL (SINGLE + BATCH MULTI-VIDEO) */}
+      {/* CREATE JOB MODAL (SINGLE + BATCH MULTI-VIDEO WITH SLOT PREVIEW & RED < 5 MIN WARNING) */}
       <Dialog
         open={jobModalOpen}
         onOpenChange={setJobModalOpen}
         title="Tạo bài đăng Shopee Video"
-        description="Chọn 1 hoặc nhiều video đã sẵn sàng, cấu hình lịch rải giờ và mô tả ≤ 150 ký tự."
+        description="Chọn tài khoản Shopee, một hoặc nhiều video sẵn sàng và thiết lập lịch đăng rải đều."
         size="lg"
         footer={
           <>
@@ -1680,7 +1853,7 @@ export default function PublishingPage() {
           )}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <FormField label="Tài khoản Shopee" required>
+            <FormField label="Tài khoản đăng" required>
               <Select
                 aria-label="Chọn tài khoản Shopee"
                 value={jobAccountId}
@@ -1700,16 +1873,22 @@ export default function PublishingPage() {
               </Select>
             </FormField>
 
-            <FormField label="Video sẵn sàng (đã tải / đã Mix)">
+            <FormField label="Chọn từ Thư viện">
               <Select
-                aria-label="Chọn video sẵn sàng"
+                aria-label="Chọn từ Thư viện"
                 value={jobVideoId}
                 onChange={(e) => {
-                  setJobVideoId(e.target.value)
-                  if (e.target.value) setJobBatchVideoIds([])
+                  const nextVid = e.target.value
+                  setJobVideoId(nextVid)
+                  if (nextVid) {
+                    setJobBatchVideoIds([])
+                    setJobLocalAssetId('')
+                    setLocalUploadInfo(null)
+                    setLocalUploadError('')
+                  }
                 }}
               >
-                <option value="">-- Hoặc chọn tệp video trên máy bên dưới --</option>
+                <option value="">-- Hoặc tải file MP4 từ máy bên dưới --</option>
                 {readyVideos.map((v) => (
                   <option key={v.video_id} value={v.video_id}>
                     #{v.video_id} · {(v.description || v.channel_handle || 'Video').slice(0, 42)}
@@ -1735,32 +1914,33 @@ export default function PublishingPage() {
                   </button>
                 )}
               </div>
-              <div className="grid max-h-[108px] grid-cols-1 gap-1.5 overflow-y-auto sm:grid-cols-2">
+              <div className="flex max-h-44 flex-col divide-y divide-line-subtle overflow-y-auto rounded-lg border border-line bg-surface">
                 {readyVideos.slice(0, 50).map((v) => {
                   const checked = jobBatchVideoIds.includes(v.video_id)
                   return (
                     <label
                       key={v.video_id}
-                      className={cn(
-                        'flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-[12px]',
-                        checked ? 'border-brand bg-brand-soft/30 text-ink' : 'border-line bg-surface text-ink-secondary'
-                      )}
+                      className="flex cursor-pointer items-center gap-3 px-3 py-2.5 hover:bg-surface-subtle/60"
                     >
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         checked={checked}
-                        onChange={() =>
+                        onChange={(val) =>
                           setJobBatchVideoIds((prev) =>
-                            checked
-                              ? prev.filter((id) => id !== v.video_id)
-                              : [...prev, v.video_id]
+                            val ? [...prev, v.video_id] : prev.filter((id) => id !== v.video_id)
                           )
                         }
-                        className="h-3.5 w-3.5 rounded border-line text-brand focus:ring-brand"
                       />
-                      <span className="truncate">
-                        #{v.video_id.slice(-6)} · {v.description || v.channel_handle || 'Video'}
-                      </span>
+                      <MediaThumb
+                        src={v.cover_url}
+                        alt={v.video_id}
+                        className="h-10 w-8 shrink-0 rounded"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12.5px] font-semibold text-ink">
+                          {v.description || `Video #${v.video_id}`}
+                        </div>
+                        <div className="text-[11.5px] text-ink-muted">@{v.channel_handle}</div>
+                      </div>
                     </label>
                   )
                 })}
@@ -1799,6 +1979,7 @@ export default function PublishingPage() {
                     max={60}
                     value={jobBatchJitter}
                     onChange={(e) => setJobBatchJitter(e.target.value)}
+                    className="font-mono tabular-nums"
                   />
                 </FormField>
               </div>
@@ -1806,14 +1987,14 @@ export default function PublishingPage() {
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[12px] font-semibold text-ink">
-                    Xem trước các mốc giờ đăng ({batchPreviewDisplayTimes.length} mốc)
+                    Khung giờ dự kiến ({batchPreviewDisplayTimes.length} mốc)
                   </span>
                   <button
                     type="button"
                     onClick={() => setJobBatchSeed((s) => s + 1)}
                     className="inline-flex items-center gap-1 text-[11.5px] font-medium text-brand hover:underline"
                   >
-                    <RefreshCw className="h-3 w-3" /> Tạo lại mốc giờ
+                    <RefreshCw className="h-3 w-3" /> Đổi giờ ngẫu nhiên
                   </button>
                 </div>
                 <div className="flex max-h-[110px] flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-line bg-surface p-2">
@@ -1829,13 +2010,16 @@ export default function PublishingPage() {
                 <div
                   role={batchTooDense ? 'alert' : undefined}
                   className={cn(
-                    'rounded-lg border px-3 py-2 text-[12px]',
+                    'flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px]',
                     batchTooDense
                       ? 'border-red-300 bg-red-50 font-medium text-red-800'
-                      : 'border-amber-200 bg-amber-50/70 text-amber-900'
+                      : 'border-line-subtle bg-surface text-ink-secondary'
                   )}
                 >
-                  {batchSummaryMessage}
+                  {batchTooDense && (
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600" />
+                  )}
+                  <span>{batchSummaryMessage}</span>
                 </div>
               </div>
             </div>
@@ -1843,8 +2027,8 @@ export default function PublishingPage() {
             <>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <FormField
-                  label="Tệp video trên máy (tùy chọn)"
-                  hint="Chọn tệp .mp4 từ máy tính qua ứng dụng ShopeeVideo hoặc nhập mã tệp."
+                  label="Hoặc tải file MP4 từ máy"
+                  hint="Chọn file MP4 từ máy qua ShopeeVideo.exe hoặc nhập mã file."
                 >
                   <div className="flex flex-col gap-2">
                     <div className="flex items-center gap-2">
@@ -1865,12 +2049,18 @@ export default function PublishingPage() {
                         onClick={() => localMp4InputRef.current?.click()}
                       >
                         <Upload className="h-3.5 w-3.5" />
-                        {uploadingLocalMp4 ? 'Đang nạp MP4...' : 'Chọn tệp .mp4 từ máy tính'}
+                        {uploadingLocalMp4 ? 'Đang tải MP4...' : 'Chọn file MP4'}
                       </Button>
                       <Input
                         value={jobLocalAssetId}
-                        onChange={(e) => setJobLocalAssetId(e.target.value)}
-                        placeholder="Mã tệp video..."
+                        onChange={(e) => {
+                          const nextAsset = e.target.value
+                          setJobLocalAssetId(nextAsset)
+                          if (localUploadInfo && nextAsset.trim() !== localUploadInfo.asset_id) {
+                            setLocalUploadInfo(null)
+                          }
+                        }}
+                        placeholder="Mã file video..."
                         className="flex-1 font-mono text-[12px]"
                       />
                     </div>
@@ -1881,8 +2071,11 @@ export default function PublishingPage() {
                       >
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
                         <span>
-                          Đã nạp <strong>{localUploadInfo.file_name}</strong> ({localUploadInfo.asset_id}
-                          {localUploadInfo.file_size ? ` · ${fmtBytes(localUploadInfo.file_size)}` : ''}
+                          Đã tải <strong>{localUploadInfo.file_name}</strong> (
+                          {localUploadInfo.asset_id}
+                          {localUploadInfo.file_size
+                            ? ` · ${fmtBytes(localUploadInfo.file_size)}`
+                            : ''}
                           {localUploadInfo.duration_ms
                             ? ` · ${fmtDuration(localUploadInfo.duration_ms / 1000)}`
                             : ''}
@@ -1903,35 +2096,35 @@ export default function PublishingPage() {
                   </div>
                 </FormField>
 
-                <FormField label="Chính sách không có quyền giỏ hàng">
+                <FormField label="Khi không có giỏ">
                   <Select
-                    aria-label="Chính sách không có giỏ hàng"
+                    aria-label="Khi không có giỏ"
                     value={jobNoCartPolicy}
                     onChange={(e) => {
                       setJobNoCartPolicy(e.target.value as 'block' | 'post_without_cart')
                       setJobNoCartDirty(true)
                     }}
                   >
-                    <option value="block">Chặn đăng</option>
-                    <option value="post_without_cart">Vẫn đăng video thường</option>
+                    <option value="block">Không đăng</option>
+                    <option value="post_without_cart">Vẫn đăng (không giỏ)</option>
                   </Select>
                 </FormField>
               </div>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <FormField label="Chế độ hẹn giờ">
+                <FormField label="Chế độ đăng">
                   <Select
                     aria-label="Chế độ hẹn giờ"
                     value={jobScheduleMode}
                     onChange={(e) => setJobScheduleMode(e.target.value as 'schedule' | 'now')}
                   >
                     <option value="schedule">Hẹn giờ đăng</option>
-                    <option value="now">Đưa vào hàng đợi đăng ngay</option>
+                    <option value="now">Đăng ngay</option>
                   </Select>
                 </FormField>
 
                 {jobScheduleMode === 'schedule' && (
-                  <FormField label="Thời điểm đăng (GMT+7)">
+                  <FormField label="Thời gian đăng">
                     <Input
                       type="datetime-local"
                       value={jobScheduledAt}
@@ -1944,8 +2137,8 @@ export default function PublishingPage() {
           )}
 
           <FormField
-            label="Mô tả bài đăng"
-            hint={`Xem trước chuẩn Shopee (${captionPreview.length}/${SHOPEE_CAPTION_MAX_LEN} ký tự): ${captionPreview.text}`}
+            label={`Mô tả (tối đa ${SHOPEE_CAPTION_MAX_LEN} ký tự)`}
+            hint={`Xem trước (${captionPreview.length}/${SHOPEE_CAPTION_MAX_LEN} ký tự): ${captionPreview.text}`}
           >
             <div className="flex flex-col gap-1.5">
               <CaptionVariableChips
@@ -1974,12 +2167,12 @@ export default function PublishingPage() {
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-[13px] font-medium text-ink">
-                  Tự động gắn giỏ hàng sản phẩm Shopee đã khớp
+                  Tự gắn sản phẩm đã ghép
                 </div>
                 <div className="text-[12px] text-ink-muted">
                   {selectedReadyVideo?.matched_products?.length
-                    ? `Đã tìm thấy ${selectedReadyVideo.matched_products.length} sản phẩm đã xác nhận cho video này.`
-                    : 'Video chưa có sản phẩm khớp hoặc đang dùng tệp cục bộ.'}
+                    ? `Đã tìm thấy ${selectedReadyVideo.matched_products.length} sản phẩm đã ghép cho video này.`
+                    : 'Video chưa ghép sản phẩm hoặc đang dùng file từ máy.'}
                 </div>
               </div>
               <Switch
@@ -2010,19 +2203,14 @@ export default function PublishingPage() {
         </form>
       </Dialog>
 
-      {/* RESCHEDULE MODAL (TIME + CAPTION) */}
+      {/* RESCHEDULE MODAL (TIME + CAPTION <= 150 CHARS) */}
       <Dialog
         open={Boolean(rescheduleTarget)}
         onOpenChange={(open) => {
           if (!open) setRescheduleTarget(null)
         }}
-        title="Đổi lịch & sửa mô tả bài đăng"
-        description={
-          rescheduleTarget
-            ? `Bài đăng #${rescheduleTarget.video_id || rescheduleTarget.id.slice(0, 8)} · ${rescheduleTarget.account_name}`
-            : ''
-        }
-        size="md"
+        title="Sửa lịch & mô tả"
+        size="sm"
         footer={
           <>
             <Button variant="secondary" onClick={() => setRescheduleTarget(null)}>
@@ -2038,7 +2226,7 @@ export default function PublishingPage() {
           </>
         }
       >
-        <form onSubmit={(e) => void handleRescheduleSubmit(e)} className="flex flex-col gap-3.5">
+        <form onSubmit={(e) => void handleRescheduleSubmit(e)} className="flex flex-col gap-4">
           {rescheduleError && (
             <div
               role="alert"
@@ -2047,7 +2235,7 @@ export default function PublishingPage() {
               {rescheduleError}
             </div>
           )}
-          <FormField label="Giờ hẹn mới (GMT+7)" required>
+          <FormField label="Thời gian đăng" required>
             <Input
               type="datetime-local"
               value={rescheduleValue}
@@ -2055,8 +2243,8 @@ export default function PublishingPage() {
             />
           </FormField>
           <FormField
-            label={`Mô tả bài đăng (tối đa ${SHOPEE_CAPTION_MAX_LEN} ký tự)`}
-            hint={`${rescheduleCaption.length}/${SHOPEE_CAPTION_MAX_LEN} ký tự`}
+            label={`Mô tả bài đăng (${rescheduleCaption.length}/${SHOPEE_CAPTION_MAX_LEN} ký tự)`}
+            hint={`Tối đa ${SHOPEE_CAPTION_MAX_LEN} ký tự theo quy định Shopee Video.`}
           >
             <div className="flex flex-col gap-1.5">
               <CaptionVariableChips
@@ -2079,13 +2267,13 @@ export default function PublishingPage() {
         </form>
       </Dialog>
 
-      {/* OUTCOME REVIEW MODAL */}
+      {/* OUTCOME REVIEW MODAL (CẦN KIỂM TRA KẾT QUẢ) */}
       <Dialog
         open={Boolean(outcomeTarget)}
         onOpenChange={(open) => {
           if (!open) setOutcomeTarget(null)
         }}
-        title="Cần kiểm tra kết quả đăng bài"
+        title="Xác nhận kết quả đăng"
         description="Kiểm tra trên ứng dụng Shopee Video rồi xác nhận bài đã lên kênh hoặc chưa lên để thử lại."
         size="md"
         footer={
@@ -2132,7 +2320,7 @@ export default function PublishingPage() {
                   placeholder="Nhập mã bài đăng thực tế từ Shopee Video..."
                 />
               </FormField>
-              <FormField label="Liên kết bài đăng (tùy chọn)">
+              <FormField label="Link bài đăng (tùy chọn)">
                 <Input
                   value={outcomePostUrl}
                   onChange={(e) => setOutcomePostUrl(e.target.value)}
@@ -2153,12 +2341,13 @@ export default function PublishingPage() {
         </form>
       </Dialog>
 
-      {/* AUTO-SCHEDULE CRUD MODAL (LỊCH TỰ ĐỘNG) */}
+      {/* CREATE / EDIT LỊCH TỰ ĐỘNG MODAL (ZERO "Chiến dịch") */}
       <Dialog
         open={campModalOpen}
         onOpenChange={setCampModalOpen}
-        title={editingCamp ? 'Chỉnh sửa lịch tự động' : 'Tạo lịch tự động'}
-        size="lg"
+        title={editingCamp ? `Chỉnh sửa lịch tự động — ${editingCamp.name}` : 'Tạo lịch tự động'}
+        description="Hệ thống tự chọn video đã Mix từ các kênh nguồn và rải đều trong khung giờ đăng mỗi ngày."
+        size="md"
         footer={
           <>
             <Button variant="secondary" onClick={() => setCampModalOpen(false)}>
@@ -2189,10 +2378,10 @@ export default function PublishingPage() {
               <Input
                 value={campName}
                 onChange={(e) => setCampName(e.target.value)}
-                placeholder="VD: Gia dụng 08:00-22:00"
+                placeholder="VD: Gia dụng hằng ngày 08:00–22:00"
               />
             </FormField>
-            <FormField label="Tài khoản Shopee" required>
+            <FormField label="Tài khoản đăng" required>
               <Select
                 aria-label="Tài khoản lịch tự động"
                 value={campAccountId}
@@ -2213,7 +2402,7 @@ export default function PublishingPage() {
             </FormField>
           </div>
 
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <FormField label="Số bài / ngày">
               <Input
                 type="number"
@@ -2223,6 +2412,7 @@ export default function PublishingPage() {
                 max={100}
                 value={campDailyQuota}
                 onChange={(e) => setCampDailyQuota(e.target.value)}
+                className="font-mono tabular-nums"
               />
             </FormField>
             <FormField label="Từ giờ">
@@ -2252,15 +2442,16 @@ export default function PublishingPage() {
                 max={60}
                 value={campJitter}
                 onChange={(e) => setCampJitter(e.target.value)}
+                className="font-mono tabular-nums"
               />
             </FormField>
           </div>
 
-          {/* Preview Time-Slot Pills + Density Warning (W7-5) */}
+          {/* Preview Time-Slot Pills + Red < 5 min/video Warning */}
           <div className="space-y-2 rounded-xl border border-line bg-surface-subtle/40 p-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12px] font-semibold text-ink">
-                Xem trước các mốc giờ đăng ({campPreviewDisplayTimes.length} mốc)
+                Khung giờ dự kiến ({campPreviewDisplayTimes.length} mốc)
               </span>
               <button
                 type="button"
@@ -2268,7 +2459,7 @@ export default function PublishingPage() {
                 onClick={() => setCampPreviewSeed((s) => s + 1)}
                 className="inline-flex items-center gap-1 text-[11.5px] font-medium text-brand hover:underline"
               >
-                <RefreshCw className="h-3 w-3" /> Tạo lại mốc giờ
+                <RefreshCw className="h-3 w-3" /> Đổi giờ ngẫu nhiên
               </button>
             </div>
             <div
@@ -2292,7 +2483,7 @@ export default function PublishingPage() {
                 'flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px]',
                 campTooDense
                   ? 'border-red-300 bg-red-50 font-medium text-red-800'
-                  : 'border-amber-200 bg-amber-50/75 text-amber-900'
+                  : 'border-line-subtle bg-surface text-ink-secondary'
               )}
             >
               {campTooDense && (
@@ -2303,7 +2494,7 @@ export default function PublishingPage() {
           </div>
 
           {channels.length > 0 && (
-            <FormField label="Kênh TikTok nguồn (bỏ trống = lấy tất cả kênh)">
+            <FormField label="Kênh TikTok (bỏ trống = lấy tất cả)">
               <div className="flex flex-wrap gap-2">
                 {channels.map((ch) => {
                   const selected = campChannels.includes(ch.handle)
@@ -2332,8 +2523,8 @@ export default function PublishingPage() {
           )}
 
           <FormField
-            label="Mẫu mô tả lịch tự động"
-            hint={`Xem trước chuẩn Shopee (${campCaptionPreview.length}/${SHOPEE_CAPTION_MAX_LEN} ký tự): ${campCaptionPreview.text}`}
+            label="Mẫu mô tả"
+            hint={`Xem trước (${campCaptionPreview.length}/${SHOPEE_CAPTION_MAX_LEN} ký tự): ${campCaptionPreview.text}`}
           >
             <div className="flex flex-col gap-1.5">
               <CaptionVariableChips
@@ -2358,32 +2549,36 @@ export default function PublishingPage() {
           </FormField>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <FormField label="Chính sách không có giỏ hàng">
+            <FormField label="Khi không có giỏ">
               <Select
-                aria-label="Chính sách giỏ hàng lịch tự động"
+                aria-label="Khi không có giỏ"
                 value={campNoCartPolicy}
                 onChange={(e) => {
                   setCampNoCartPolicy(e.target.value as 'block' | 'post_without_cart')
                   setCampNoCartDirty(true)
                 }}
               >
-                <option value="block">Chặn đăng</option>
-                <option value="post_without_cart">Vẫn đăng video thường</option>
+                <option value="block">Không đăng</option>
+                <option value="post_without_cart">Vẫn đăng (không giỏ)</option>
               </Select>
             </FormField>
 
             <div className="flex flex-col justify-center gap-2 pt-2">
               <label className="flex items-center justify-between text-[13px] text-ink">
-                <span>Tự động gắn sản phẩm giỏ hàng</span>
+                <span>Tự gắn sản phẩm giỏ hàng</span>
                 <Switch
                   checked={campAutoAttach}
                   onChange={setCampAutoAttach}
-                  label="Tự động gắn sản phẩm"
+                  label="Tự gắn sản phẩm giỏ hàng"
                 />
               </label>
               <label className="flex items-center justify-between text-[13px] text-ink">
-                <span>Kích hoạt lịch tự động</span>
-                <Switch checked={campEnabled} onChange={setCampEnabled} label="Kích hoạt lịch tự động" />
+                <span>Bật lịch tự động</span>
+                <Switch
+                  checked={campEnabled}
+                  onChange={setCampEnabled}
+                  label="Bật lịch tự động"
+                />
               </label>
             </div>
           </div>
@@ -2399,10 +2594,11 @@ export default function PublishingPage() {
         title={deleteTarget?.kind === 'campaign' ? 'Xóa lịch tự động?' : 'Xóa / Hủy bài đăng?'}
         description={
           deleteTarget?.kind === 'campaign'
-            ? `Lịch tự động "${deleteTarget.label}" sẽ bị xóa vĩnh viễn.`
-            : `Bài đăng ${deleteTarget?.label || ''} sẽ bị hủy hoặc xóa khỏi hàng đợi.`
+            ? `Bạn có chắc muốn xóa lịch tự động "${deleteTarget.label}"? Các bài đã lên lịch trước đó vẫn giữ nguyên.`
+            : `Bạn có chắc muốn xóa hoặc hủy bài đăng ${deleteTarget?.label ?? ''}?`
         }
         confirmLabel="Xác nhận xóa"
+        danger
         loading={deleteJobMut.isPending || deleteCampMut.isPending}
         onConfirm={handleConfirmDelete}
       />

@@ -56,7 +56,7 @@ from app.services.signer_client import SignerClient
 from app.workers.arq_settings import build_worker_jobs
 from app.workers.profile_prewarmer import (
     DEFAULT_PREWARMER_MAX_BATCH,
-    PREWARMER_LOCK_KEY,
+    get_prewarmer_lock_key,
     run_profile_prewarmer,
 )
 from tests.conftest import UserFactory
@@ -638,7 +638,8 @@ async def test_aud023_profile_prewarmer_redis_lock_and_bounded_batch(
 
             # Lock key must exist in Redis while task1 is running
             redis_q = get_redis_queue()
-            ttl = await redis_q.ttl(PREWARMER_LOCK_KEY)
+            lock_key = get_prewarmer_lock_key()
+            ttl = await redis_q.ttl(lock_key)
             assert 0 < ttl <= 330
 
             # Second overlapping invocation MUST skip cleanly without provisioning
@@ -655,7 +656,7 @@ async def test_aud023_profile_prewarmer_redis_lock_and_bounded_batch(
             res1 = await task1
             # Default max_batch=2 bounded the cycle to exactly 2 provisioned profiles
             assert res1["provisioned"] == 2
-            assert await redis_q.get(PREWARMER_LOCK_KEY) is None
+            assert await redis_q.get(lock_key) is None
         finally:
             await client.close()
 

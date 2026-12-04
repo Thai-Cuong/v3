@@ -12,19 +12,19 @@ func TestStatusLabelsAndTooltips(t *testing.T) {
 			t.Fatalf("invalid tooltip for %q: %q", st, tip)
 		}
 	}
-	if got := StatusLabel(StatusOnline); got != "● Trạng thái: Online" {
+	if got := StatusLabel(StatusOnline); got != "● Đã kết nối" {
 		t.Fatalf("unexpected online label: %q", got)
 	}
-	if got := StatusLabel(StatusOffline); got != "● Trạng thái: Offline" {
+	if got := StatusLabel(StatusOffline); got != "● Mất kết nối" {
 		t.Fatalf("unexpected offline label: %q", got)
 	}
-	if got := StatusLabel(StatusUnpaired); got != "● Trạng thái: Chưa ghép nối" {
+	if got := StatusLabel(StatusUnpaired); got != "● Chưa kết nối" {
 		t.Fatalf("unexpected unpaired label: %q", got)
 	}
-	if got := StatusLabel(StatusAuthRevoked); got != "● Trạng thái: Cần ghép nối lại (401)" {
+	if got := StatusLabel(StatusAuthRevoked); got != "● Cần kết nối lại" {
 		t.Fatalf("unexpected auth revoked label: %q", got)
 	}
-	if got := StatusLabel(StatusConnecting); got != "● Trạng thái: Đang kết nối..." {
+	if got := StatusLabel(StatusConnecting); got != "● Đang kết nối..." {
 		t.Fatalf("unexpected connecting label: %q", got)
 	}
 }

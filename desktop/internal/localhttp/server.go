@@ -2,6 +2,7 @@ package localhttp
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,6 +16,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"svs/desktop/internal/config"
 	"svs/desktop/internal/media"
@@ -22,7 +25,15 @@ import (
 
 const maxLocalImportBytes = 500 * 1024 * 1024 // 500 MB
 
-var frameSem = make(chan struct{}, 2)
+var (
+	frameSem    = make(chan struct{}, 2)
+	thumbSem    = make(chan struct{}, 2)
+	importSem   = make(chan struct{}, 2)
+	thumbFlight struct {
+		mu sync.Mutex
+		m  map[string]chan struct{}
+	}
+)
 
 type PairHandlerFunc func(code, serverURL string) error
 
@@ -33,6 +44,7 @@ type Config struct {
 	OriginFunc  func() string
 	OriginsFunc func() []string
 	IPCSecret   string
+	MachineID   string
 	OnPair      PairHandlerFunc
 }
 
@@ -97,7 +109,15 @@ func NewServerHandler(cfg Config) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","service":"ShopeeVideo.exe","version":"2.0.0"}`))
+		resp := map[string]string{
+			"status":  "ok",
+			"service": "ShopeeVideo.exe",
+			"version": config.AppVersion,
+		}
+		if mid := strings.TrimSpace(cfg.MachineID); mid != "" {
+			resp["machine_id"] = mid
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// Local-only IPC endpoint for single-instance shopeevideo:// handoff.
@@ -198,23 +218,69 @@ func NewServerHandler(cfg Config) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			tmpF, tErr := os.CreateTemp(store.ThumbDir(), assetID+"_thumb_*.jpg")
-			if tErr != nil {
-				http.Error(w, "thumb_tmp_failed", http.StatusInternalServerError)
-				return
+			// Singleflight deduplication per assetID + bounded FFmpeg concurrency
+			thumbFlight.mu.Lock()
+			if thumbFlight.m == nil {
+				thumbFlight.m = make(map[string]chan struct{})
 			}
-			tmpName := tmpF.Name()
-			_ = tmpF.Close()
-			if err := media.ExtractThumbnailJPEG(r.Context(), srcPath, tmpName); err != nil {
-				_ = os.Remove(tmpName)
+			if waitCh, busy := thumbFlight.m[assetID]; busy {
+				thumbFlight.mu.Unlock()
+				select {
+				case <-waitCh:
+				case <-r.Context().Done():
+					http.Error(w, "request_cancelled", http.StatusRequestTimeout)
+					return
+				}
+			} else {
+				doneCh := make(chan struct{})
+				thumbFlight.m[assetID] = doneCh
+				thumbFlight.mu.Unlock()
+
+				func() {
+					defer func() {
+						thumbFlight.mu.Lock()
+						delete(thumbFlight.m, assetID)
+						thumbFlight.mu.Unlock()
+						close(doneCh)
+					}()
+					select {
+					case thumbSem <- struct{}{}:
+						defer func() { <-thumbSem }()
+					case <-r.Context().Done():
+						return
+					}
+					if _, statErr := os.Stat(thumbPath); statErr == nil {
+						return
+					}
+					tmpF, tErr := os.CreateTemp(store.ThumbDir(), assetID+"_thumb_*.jpg")
+					if tErr != nil {
+						return
+					}
+					tmpName := tmpF.Name()
+					_ = tmpF.Close()
+					// Detach shared thumbnail extraction from leader's r.Context() so cancelling requester A does not fail waiter B.
+					tCtx, tCancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer tCancel()
+					if err := media.ExtractThumbnailJPEG(tCtx, srcPath, tmpName); err != nil {
+						_ = os.Remove(tmpName)
+						return
+					}
+					if err := os.Rename(tmpName, thumbPath); err != nil {
+						_ = os.Remove(tmpName)
+					}
+				}()
+			}
+			if _, statErr := os.Stat(thumbPath); statErr != nil {
 				http.Error(w, "thumb_failed", http.StatusInternalServerError)
 				return
 			}
-			if err := os.Rename(tmpName, thumbPath); err != nil {
-				_ = os.Remove(tmpName)
-			}
+		}
+		if !store.IsInsideAllowedDir(thumbPath) {
+			http.NotFound(w, r)
+			return
 		}
 		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		http.ServeFile(w, r, thumbPath)
 	})
@@ -302,6 +368,13 @@ func NewServerHandler(cfg Config) http.Handler {
 			http.Error(w, "store_unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		select {
+		case importSem <- struct{}{}:
+			defer func() { <-importSem }()
+		case <-r.Context().Done():
+			http.Error(w, "request_cancelled", http.StatusRequestTimeout)
+			return
+		}
 		tmp, err := os.CreateTemp(store.MediaDir(), "import_*.part")
 		if err != nil {
 			http.Error(w, "create_temp_failed", http.StatusInternalServerError)
@@ -338,13 +411,24 @@ func NewServerHandler(cfg Config) http.Handler {
 		shaHex := hex.EncodeToString(hSHA.Sum(nil))
 		assetID := "local_" + shaHex[:22]
 		dstPath := filepath.Join(store.MediaDir(), assetID+".mp4")
-		if err := os.Rename(tmpName, dstPath); err != nil {
+		stDst, alreadyExistedErr := os.Stat(dstPath)
+		alreadyExisted := alreadyExistedErr == nil && stDst.Size() > 0
+		if alreadyExisted {
 			_ = os.Remove(tmpName)
-			http.Error(w, "store_failed", http.StatusInternalServerError)
-			return
+		} else if err := os.Rename(tmpName, dstPath); err != nil {
+			_ = os.Remove(tmpName)
+			// Re-check if a concurrent duplicate upload just finished creating the same content-addressed file.
+			if stAfter, statErr := os.Stat(dstPath); statErr == nil && stAfter.Size() > 0 {
+				alreadyExisted = true
+			} else {
+				http.Error(w, "store_failed", http.StatusInternalServerError)
+				return
+			}
 		}
 		if err := store.Put(assetID, dstPath); err != nil {
-			_ = os.Remove(dstPath)
+			if !alreadyExisted {
+				_ = os.Remove(dstPath)
+			}
 			http.Error(w, "store_index_failed", http.StatusInternalServerError)
 			return
 		}

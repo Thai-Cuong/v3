@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -50,22 +51,25 @@ type MixOptions struct {
 	FontSize     int     `json:"font_size"`
 	TextColor    string  `json:"text_color"`
 	CRF          int     `json:"crf"`
-	Preset       string  `json:"preset"`  // ffmpeg x264 preset, default "veryfast"
-	Encoder      string  `json:"encoder"` // "libx264" / "h264" (default) or "libx265" / "hevc"
+	Preset       string  `json:"preset"`   // ffmpeg x264/gpu preset, default "veryfast"
+	Encoder      string  `json:"encoder"`  // "libx264" / "h264" (default), "h264_nvenc", "h264_qsv", "h264_amf"
+	HWAccel      string  `json:"hw_accel"` // "auto" | "nvenc" | "qsv" | "amf" | "cpu"
+	Threads      int     `json:"threads"`  // 0 = auto, 1..16
 }
 
 type VideoMeta struct {
-	Width      int     `json:"width"`
-	Height     int     `json:"height"`
-	DurationMS int64   `json:"duration_ms"`
-	FPS        float64 `json:"fps"`
-	VBitrate   int     `json:"vbitrate"`
-	ABitrate   int     `json:"abitrate"`
-	VideoCodec string  `json:"video_codec"`
-	HasAudio   bool    `json:"has_audio"`
-	FileSize   int64   `json:"file_size"`
-	MD5        string  `json:"md5,omitempty"`
-	SHA256     string  `json:"sha256,omitempty"`
+	Width           int     `json:"width"`
+	Height          int     `json:"height"`
+	DurationMS      int64   `json:"duration_ms"`
+	FPS             float64 `json:"fps"`
+	VBitrate        int     `json:"vbitrate"`
+	ABitrate        int     `json:"abitrate"`
+	VideoCodec      string  `json:"video_codec"`
+	HasAudio        bool    `json:"has_audio"`
+	FileSize        int64   `json:"file_size"`
+	MD5             string  `json:"md5,omitempty"`
+	SHA256          string  `json:"sha256,omitempty"`
+	ResolvedEncoder string  `json:"resolved_encoder,omitempty"`
 }
 
 var (
@@ -370,7 +374,35 @@ func BuildMixFFmpegArgs(inputPath, outputPath string, srcMeta VideoMeta, opt Mix
 	}
 	preset := sanitizeFFmpegPreset(opt.Preset)
 	enc := strings.ToLower(strings.TrimSpace(opt.Encoder))
-	useHEVC := enc == "hevc" || enc == "libx265"
+	hwAccel := strings.ToLower(strings.TrimSpace(opt.HWAccel))
+	targetEnc := "libx264"
+	switch enc {
+	case "hevc", "libx265":
+		targetEnc = "libx265"
+	case "h264_nvenc", "nvenc":
+		targetEnc = "h264_nvenc"
+	case "h264_qsv", "qsv":
+		targetEnc = "h264_qsv"
+	case "h264_amf", "amf":
+		targetEnc = "h264_amf"
+	default:
+		switch hwAccel {
+		case "nvenc":
+			targetEnc = "h264_nvenc"
+		case "qsv":
+			targetEnc = "h264_qsv"
+		case "amf":
+			targetEnc = "h264_amf"
+		default:
+			targetEnc = "libx264"
+		}
+	}
+	threads := opt.Threads
+	if threads < 0 {
+		threads = 0
+	} else if threads > 16 {
+		threads = 16
+	}
 
 	// 1. Video filter chain (exact V1 order: setsar -> crop_zoom -> scale/fit -> flip -> eq -> unsharp -> setpts -> drawtext -> format)
 	vFilters := []string{"setsar=1"}
@@ -476,7 +508,11 @@ func BuildMixFFmpegArgs(inputPath, outputPath string, srcMeta VideoMeta, opt Mix
 	if androidClean {
 		args = append(args, "-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact")
 	}
-	if useHEVC {
+	if threads > 0 {
+		args = append(args, "-threads", strconv.Itoa(threads))
+	}
+	switch targetEnc {
+	case "libx265":
 		args = append(args,
 			"-c:v", "libx265",
 			"-preset", preset,
@@ -490,7 +526,80 @@ func BuildMixFFmpegArgs(inputPath, outputPath string, srcMeta VideoMeta, opt Mix
 		if androidClean {
 			args = append(args, "-bsf:v", "filter_units=remove_types=39|40")
 		}
-	} else {
+	case "h264_nvenc":
+		nvPreset := "p3"
+		switch preset {
+		case "ultrafast":
+			nvPreset = "p1"
+		case "superfast":
+			nvPreset = "p2"
+		case "veryfast":
+			nvPreset = "p3"
+		case "faster", "fast":
+			nvPreset = "p4"
+		case "medium", "slow":
+			nvPreset = "p5"
+		}
+		args = append(args,
+			"-c:v", "h264_nvenc",
+			"-preset", nvPreset,
+			"-rc", "vbr",
+			"-cq", strconv.Itoa(crf),
+			"-b:v", "0",
+			"-pix_fmt", "yuv420p",
+			"-maxrate", maxrate,
+			"-bufsize", bufsize,
+			"-profile:v", "high",
+			"-level:v", "4.0",
+			"-r", strconv.Itoa(fps),
+			"-g", strconv.Itoa(fps*10),
+		)
+		if androidClean {
+			args = append(args, "-bf", "0", "-bsf:v", "filter_units=remove_types=6")
+		}
+	case "h264_qsv":
+		qsvPreset := preset
+		if qsvPreset == "ultrafast" || qsvPreset == "superfast" {
+			qsvPreset = "veryfast"
+		}
+		args = append(args,
+			"-c:v", "h264_qsv",
+			"-preset", qsvPreset,
+			"-global_quality", strconv.Itoa(crf),
+			"-pix_fmt", "yuv420p",
+			"-maxrate", maxrate,
+			"-bufsize", bufsize,
+			"-profile:v", "high",
+			"-r", strconv.Itoa(fps),
+			"-g", strconv.Itoa(fps*10),
+		)
+		if androidClean {
+			args = append(args, "-bf", "0", "-bsf:v", "filter_units=remove_types=6")
+		}
+	case "h264_amf":
+		amfQuality := "speed"
+		if preset == "faster" || preset == "fast" || preset == "medium" {
+			amfQuality = "balanced"
+		} else if preset == "slow" {
+			amfQuality = "quality"
+		}
+		args = append(args,
+			"-c:v", "h264_amf",
+			"-quality", amfQuality,
+			"-rc", "cqp",
+			"-qp_i", strconv.Itoa(crf),
+			"-qp_p", strconv.Itoa(crf),
+			"-pix_fmt", "yuv420p",
+			"-maxrate", maxrate,
+			"-bufsize", bufsize,
+			"-profile:v", "high",
+			"-r", strconv.Itoa(fps),
+			"-g", strconv.Itoa(fps*10),
+		)
+		if androidClean {
+			args = append(args, "-bsf:v", "filter_units=remove_types=6")
+		}
+	default:
 		args = append(args,
 			"-c:v", "libx264",
 			"-preset", preset,
@@ -524,6 +633,41 @@ func BuildAndroidCleanFFmpegArgs(inputPath, outputPath string, opt MixOptions) [
 	return args
 }
 
+type cappedTailBuffer struct {
+	limit int
+	buf   []byte
+}
+
+func (c *cappedTailBuffer) Write(p []byte) (int, error) {
+	if c.limit <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= c.limit {
+		c.buf = append(c.buf[:0], p[len(p)-c.limit:]...)
+		return len(p), nil
+	}
+	total := len(c.buf) + len(p)
+	if total > c.limit {
+		drop := total - c.limit
+		c.buf = append(c.buf[drop:], p...)
+	} else {
+		c.buf = append(c.buf, p...)
+	}
+	return len(p), nil
+}
+
+func (c *cappedTailBuffer) Bytes() []byte {
+	return c.buf
+}
+
+func runCmdWithCappedOutput(cmd *exec.Cmd, limit int) ([]byte, error) {
+	tb := &cappedTailBuffer{limit: limit}
+	cmd.Stdout = tb
+	cmd.Stderr = tb
+	err := cmd.Run()
+	return tb.Bytes(), err
+}
+
 // RunMix executes FFmpeg atomically (.partial.mp4 -> rename), probes the result, and hashes SHA256/MD5.
 func RunMix(ctx context.Context, srcPath, dstPath string, opt MixOptions) (*VideoMeta, error) {
 	ffmpegBin, err := resolveOrInstallTool(ctx, "ffmpeg")
@@ -534,25 +678,61 @@ func RunMix(ctx context.Context, srcPath, dstPath string, opt MixOptions) (*Vide
 	if err != nil {
 		return nil, fmt.Errorf("probe source video failed: %w", err)
 	}
-	partialPath := strings.TrimSuffix(dstPath, ".mp4") + ".partial.mp4"
-	_ = os.Remove(partialPath)
-
-	args, tmpTxt, err := BuildMixFFmpegArgs(srcPath, partialPath, srcMeta, opt)
-	if tmpTxt != "" {
-		defer os.Remove(tmpTxt)
-	}
+	baseName := strings.TrimSuffix(filepath.Base(dstPath), ".mp4")
+	tmpF, err := os.CreateTemp(filepath.Dir(dstPath), baseName+"_*.partial.mp4")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create partial mix file failed: %w", err)
 	}
-	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
-	applyHiddenProcess(cmd)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = os.Remove(partialPath)
-		msg := string(out)
-		if len(msg) > 500 {
-			msg = msg[len(msg)-500:]
+	partialPath := tmpF.Name()
+	_ = tmpF.Close()
+	defer os.Remove(partialPath)
+
+	effectiveOpt := opt
+	encLower := strings.ToLower(strings.TrimSpace(opt.Encoder))
+	usedEncoder := "libx264"
+	if encLower == "hevc" || encLower == "libx265" {
+		usedEncoder = "libx265"
+	} else {
+		usedEncoder = ResolvePreferredH264Encoder(ctx, opt.HWAccel)
+		effectiveOpt.Encoder = usedEncoder
+	}
+
+	runOnce := func(runOpt MixOptions) ([]byte, error) {
+		args, tmpTxt, buildErr := BuildMixFFmpegArgs(srcPath, partialPath, srcMeta, runOpt)
+		if tmpTxt != "" {
+			defer os.Remove(tmpTxt)
 		}
-		return nil, fmt.Errorf("ffmpeg mix failed: %w (%s)", err, strings.TrimSpace(msg))
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+		applyHiddenProcess(cmd)
+		return runCmdWithCappedOutput(cmd, 64<<10)
+	}
+
+	if out, err := runOnce(effectiveOpt); err != nil {
+		_ = os.Remove(partialPath)
+		if usedEncoder != "libx264" && usedEncoder != "libx265" && ctx.Err() == nil {
+			log.Printf("[ShopeeVideo] GPU encode (%s) thất bại, tự động chuyển về CPU libx264...", usedEncoder)
+			fallbackOpt := opt
+			fallbackOpt.Encoder = "libx264"
+			fallbackOpt.HWAccel = "cpu"
+			usedEncoder = "libx264"
+			if out2, err2 := runOnce(fallbackOpt); err2 != nil {
+				_ = os.Remove(partialPath)
+				msg := string(out2)
+				if len(msg) > 500 {
+					msg = msg[len(msg)-500:]
+				}
+				return nil, fmt.Errorf("ffmpeg mix failed (cpu fallback): %w (%s)", err2, strings.TrimSpace(msg))
+			}
+		} else {
+			msg := string(out)
+			if len(msg) > 500 {
+				msg = msg[len(msg)-500:]
+			}
+			return nil, fmt.Errorf("ffmpeg mix failed: %w (%s)", err, strings.TrimSpace(msg))
+		}
 	}
 
 	if err := os.Rename(partialPath, dstPath); err != nil {
@@ -564,6 +744,7 @@ func RunMix(ctx context.Context, srcPath, dstPath string, opt MixOptions) (*Vide
 	if err != nil {
 		return nil, fmt.Errorf("probe mixed output failed: %w", err)
 	}
+	meta.ResolvedEncoder = usedEncoder
 	if f, err := os.Open(dstPath); err == nil {
 		hMD5 := md5.New()
 		hSHA := sha256.New()
@@ -638,7 +819,7 @@ func ExtractCoverJPEG(ctx context.Context, mp4Path, outJPG string) error {
 	}
 	cmd2 := exec.CommandContext(ctx, ffmpegBin, "-y", "-ss", "00:00:00.0", "-i", mp4Path, "-vframes", "1", "-q:v", "2", outJPG)
 	applyHiddenProcess(cmd2)
-	if out, err := cmd2.CombinedOutput(); err != nil {
+	if out, err := runCmdWithCappedOutput(cmd2, 32<<10); err != nil {
 		return fmt.Errorf("ffmpeg extract cover failed: %w (%s)", err, string(out))
 	}
 	return nil
@@ -658,7 +839,7 @@ func ExtractThumbnailJPEG(ctx context.Context, mp4Path, outJPG string) error {
 	}
 	cmd2 := exec.CommandContext(ctx, ffmpegBin, "-y", "-ss", "0.0", "-i", mp4Path, "-frames:v", "1", "-vf", "scale=240:-2", "-q:v", "4", outJPG)
 	applyHiddenProcess(cmd2)
-	if out, err := cmd2.CombinedOutput(); err != nil {
+	if out, err := runCmdWithCappedOutput(cmd2, 32<<10); err != nil {
 		return fmt.Errorf("ffmpeg extract thumb failed: %w (%s)", err, string(out))
 	}
 	return nil
@@ -677,7 +858,7 @@ func ExtractFrameJPEG(ctx context.Context, mp4Path string, sec float64, outJPG s
 	}
 	cmd := exec.CommandContext(ctx, ffmpegBin, "-y", "-ss", fmt.Sprintf("%.3f", sec), "-i", mp4Path, "-frames:v", "1", "-q:v", "2", outJPG)
 	applyHiddenProcess(cmd)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runCmdWithCappedOutput(cmd, 32<<10); err != nil {
 		return fmt.Errorf("ffmpeg extract frame failed: %w (%s)", err, string(out))
 	}
 	return nil

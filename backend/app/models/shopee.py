@@ -142,7 +142,6 @@ class ShopeeAccount(Base):
     daily_quota: Mapped[int | None] = mapped_column(Integer, nullable=True)
     perf_range: Mapped[str | None] = mapped_column(Text, nullable=True)
     no_cart_policy: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'inherit'"))
-    group_name: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
     requires_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("FALSE"))
     min_interval_sec: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))

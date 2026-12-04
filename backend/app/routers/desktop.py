@@ -7,7 +7,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -16,6 +16,7 @@ from app.core.errors import AppError, ErrorCode
 from app.core.quota import quota_guard
 from app.core.redis_client import enforce_rate_limit, get_redis_queue
 from app.core.security import generate_opaque_token, sha256_hex
+from app.core.security_guard import resolve_client_ip
 from app.models.auth import User
 from app.models.desktop import DesktopDevice
 from app.routers.auth import get_current_user
@@ -28,6 +29,7 @@ from app.schemas.desktop import (
     PairExchangeRequest,
     PairExchangeResponse,
 )
+from app.services.activity_log import log_activity
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.tunnel_hub import TunnelHub, get_tunnel_hub
 
@@ -99,10 +101,20 @@ async def create_pair_code(
 @router.post("/pair/exchange", response_model=PairExchangeResponse)
 async def exchange_pair_code(
     payload: PairExchangeRequest,
+    request: Request,
     session: AsyncSession = Depends(get_db_session),
 ) -> PairExchangeResponse:
     settings = get_settings()
     redis_q = get_redis_queue(settings)
+    ip = resolve_client_ip(request, settings)
+    await enforce_rate_limit(
+        key=f"desktop_pair_exchange:ip:{ip}",
+        limit=30,
+        window_seconds=60,
+        message="Quá nhiều lần thử mã ghép nối từ địa chỉ IP này. Vui lòng thử lại sau 1 phút.",
+        redis_client=redis_q,
+        settings=settings,
+    )
 
     normalized_code = payload.pair_code.strip().upper()
     code_hash = sha256_hex(normalized_code)
@@ -145,6 +157,10 @@ async def exchange_pair_code(
     now = datetime.now(UTC)
 
     async with with_tenant_tx(session, user.id):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended('plan_cap:desktop_device:' || :uid, 0))"),
+            {"uid": str(user.id)},
+        )
         existing = (
             await session.execute(
                 select(DesktopDevice).where(
@@ -155,6 +171,13 @@ async def exchange_pair_code(
         ).scalar_one_or_none()
 
         if existing is None:
+            if effective_plan.hard_expired:
+                raise AppError(
+                    status_code=403,
+                    code=ErrorCode.PLAN_EXPIRED,
+                    message="Gói dịch vụ của bạn đã hết hạn sử dụng. Vui lòng liên hệ quản trị viên để gia hạn.",
+                    details={"plan_code": effective_plan.plan_code, "plan_expired": True},
+                )
             current_count = int(
                 (
                     await session.execute(
@@ -164,6 +187,17 @@ async def exchange_pair_code(
                 or 0
             )
             if current_count >= effective_plan.max_desktop_devices:
+                await log_activity(
+                    user.id,
+                    area="system",
+                    level="WARNING",
+                    action_status="WARNING",
+                    message=(
+                        f"Bị chặn ghép nối máy tính {hostname or machine_id}: "
+                        f"đã đạt giới hạn {effective_plan.max_desktop_devices} máy tính."
+                    ),
+                    response_code=429,
+                )
                 raise AppError(
                     status_code=429,
                     code=ErrorCode.DEVICE_LIMIT_REACHED,
@@ -203,6 +237,14 @@ async def exchange_pair_code(
 
     if session.in_transaction():
         await session.commit()
+
+    await log_activity(
+        user.id,
+        area="system",
+        level="SUCCESS",
+        action_status="DEVICE_PAIRED",
+        message=f"Đã ghép nối App máy tính ShopeeVideo.exe ({hostname or machine_id}).",
+    )
 
     return PairExchangeResponse(
         device_token=device_token,
@@ -266,8 +308,7 @@ async def delete_desktop_device(
     tunnel_hub = _resolve_tunnel_hub(request)
     realtime_hub = _resolve_realtime_hub(request)
 
-    await tunnel_hub.disconnect_machine(current_user.id, machine_id)
-
+    # Delete and commit DB record BEFORE closing socket so auto-reconnect cannot re-authenticate a deleted row
     async with with_tenant_tx(session, current_user.id):
         res = await session.execute(
             delete(DesktopDevice)
@@ -289,10 +330,20 @@ async def delete_desktop_device(
             message="Không tìm thấy máy tính này trong tài khoản của bạn.",
         )
 
+    await tunnel_hub.disconnect_machine(current_user.id, machine_id)
+
     await realtime_hub.emit(
         current_user.id,
         "desktop.status",
         {"machine_id": machine_id, "online": False, "removed": True},
+    )
+    await log_activity(
+        current_user.id,
+        area="system",
+        level="INFO",
+        action_status="DEVICE_REMOVED",
+        message=f"Đã gỡ kết nối App máy tính ({machine_id}) khỏi tài khoản.",
+        realtime=realtime_hub,
     )
 
     return DesktopDeviceDeleteResponse(ok=True, machine_id=machine_id)

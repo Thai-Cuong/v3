@@ -22,6 +22,9 @@
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' https: http://127.0.0.1:* http://localhost:* data: blob:; media-src 'self' http://127.0.0.1:* http://localhost:* blob:; frame-src 'self' https://www.tiktok.com; connect-src 'self' wss: https: http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
 		-Server
 	}
 
@@ -34,6 +37,9 @@
 	# Backend REST API & Healthcheck
 	@api path /api/v3/* /healthz
 	handle @api {
+		request_body {
+			max_size 16MB
+		}
 		reverse_proxy api:8000 {
 			header_up X-Real-IP {remote_host}
 			header_up X-Forwarded-For {remote_host}

@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react'
-import { Boxes, Film, Laptop, ShoppingBag, X } from 'lucide-react'
+import { Boxes, ExternalLink, Film, Laptop, ShoppingBag, X } from 'lucide-react'
 import { cn, fmtDuration, fmtVndFull } from '@/shared/format'
 import { useStudio } from '@/shared/context'
+import { buildLocalMediaUrl } from '@/shared/localPreview'
 import type { SemanticTone } from '@/shared/types'
+import { safeExternalHttpUrl } from '@/shared/url'
 import { Button } from './primitives'
 
 export function PageHeader({
@@ -31,7 +33,7 @@ export function PageHeader({
         </div>
         {subtitle && <p className="mt-1 text-[13px] text-ink-muted leading-snug">{subtitle}</p>}
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      {actions && <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>}
     </div>
   )
 }
@@ -68,7 +70,7 @@ export function SectionPanel({
             {title && <h2 className="text-[14.5px] font-semibold text-ink">{title}</h2>}
             {subtitle && <p className="mt-0.5 text-[12.5px] text-ink-muted">{subtitle}</p>}
           </div>
-          {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+          {actions && <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>}
         </div>
       )}
 
@@ -235,7 +237,7 @@ export function KeyValueGrid({
           <div className="text-[12px] text-ink-muted">{item.label}</div>
           <div
             className={cn(
-              'mt-1 break-words text-[13.5px] font-semibold text-ink',
+              'mt-1 text-[13.5px] font-semibold text-ink break-words',
               item.mono && 'font-mono text-[12.5px] tabular-nums'
             )}
           >
@@ -253,14 +255,14 @@ export function DesktopNoticeBanner({ contextText }: { contextText: string }) {
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/75 px-4 py-3 text-[13px] text-amber-950">
-      <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex items-center gap-2.5 min-w-0">
         <Laptop className="h-4 w-4 shrink-0 text-amber-700" />
         <span className="min-w-0">
-          <strong>ShopeeVideo.exe chưa kết nối trên máy tính.</strong> {contextText}
+          <strong>App máy tính chưa kết nối.</strong> {contextText}
         </span>
       </div>
       <Button size="sm" variant="secondary" onClick={openDesktopModal}>
-        Quản lý kết nối PC
+        Kết nối máy tính
       </Button>
     </div>
   )
@@ -302,19 +304,19 @@ export function MediaThumb({
       decoding="async"
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
-      className={cn('bg-slate-900 object-cover', className)}
+      className={cn('object-cover bg-slate-900', className)}
     />
   )
 }
 
 /**
  * 9:16 Video Preview Modal:
- * - Plays the real local MP4 stream from `ShopeeVideo.exe` (`127.0.0.1:17890/media/{localAssetId}`)
- *   when `localAssetId && desktopOnline && previewToken`.
- * - Falls back smoothly to the 9:16 cover image inspector if video hasn't been downloaded or fails to load.
+ * - Plays the real local MP4 stream from `ShopeeVideo.exe` when `localAssetId && desktopOnline && previewToken`.
+ * - For undownloaded (`REMOTE`) videos, embeds the official TikTok player iframe (`https://www.tiktok.com/player/v1/{video_id}`)
+ *   with a clean link to open the original TikTok page (0 VPS bandwidth, 0 raw MP4 URL exposed).
  */
 export function VideoPreviewModal() {
-  const { videoPreview, closeVideoPreview, desktopOnline, previewToken, localMediaUrl } = useStudio()
+  const { videoPreview, closeVideoPreview, desktopOnline, desktopDevices, previewToken, localMediaUrl } = useStudio()
   const [videoFailed, setVideoFailed] = useState(false)
 
   useEffect(() => {
@@ -329,11 +331,37 @@ export function VideoPreviewModal() {
 
   if (!videoPreview) return null
 
-  const canPlayLocalVideo =
-    Boolean(videoPreview.localAssetId && desktopOnline && previewToken) && !videoFailed
-  const streamUrl = canPlayLocalVideo && videoPreview.localAssetId
-    ? localMediaUrl(videoPreview.localAssetId)
+  const targetMachineId = (videoPreview.deviceMachineId || '').trim()
+  let streamUrl = ''
+  if (videoPreview.localAssetId && !videoFailed) {
+    if (targetMachineId && desktopDevices.length > 0) {
+      const exactDev = desktopDevices.find((d) => d.online && d.machine_id === targetMachineId)
+      if (exactDev && exactDev.preview_token) {
+        streamUrl = buildLocalMediaUrl(
+          videoPreview.localAssetId,
+          exactDev.preview_token,
+          exactDev.preview_addr || undefined
+        )
+      }
+    } else if (desktopOnline && previewToken) {
+      streamUrl = localMediaUrl(videoPreview.localAssetId)
+    }
+  }
+  const canPlayLocalVideo = Boolean(streamUrl)
+
+  const cleanVideoId = String(videoPreview.videoId || '').trim()
+  const cleanHandle = String(videoPreview.handle || '').replace(/^@+/, '').trim()
+  const isValidTikTokVideoId = /^[0-9A-Za-z_-]{5,64}$/.test(cleanVideoId)
+  const canEmbedTikTok = !canPlayLocalVideo && isValidTikTokVideoId
+  const tiktokEmbedUrl = canEmbedTikTok
+    ? `https://www.tiktok.com/player/v1/${encodeURIComponent(cleanVideoId)}`
     : ''
+  const rawTiktokOriginUrl = isValidTikTokVideoId
+    ? cleanHandle
+      ? `https://www.tiktok.com/@${encodeURIComponent(cleanHandle)}/video/${encodeURIComponent(cleanVideoId)}`
+      : `https://www.tiktok.com/video/${encodeURIComponent(cleanVideoId)}`
+    : ''
+  const safeTikTokOriginUrl = safeExternalHttpUrl(rawTiktokOriginUrl)
 
   return (
     <div
@@ -348,6 +376,7 @@ export function VideoPreviewModal() {
           {canPlayLocalVideo && streamUrl ? (
             <video
               key={streamUrl}
+              data-testid="preview-local-video"
               controls
               autoPlay
               playsInline
@@ -355,6 +384,16 @@ export function VideoPreviewModal() {
               src={streamUrl}
               onError={() => setVideoFailed(true)}
               className="h-full w-full bg-black object-contain"
+            />
+          ) : canEmbedTikTok && tiktokEmbedUrl ? (
+            <iframe
+              key={tiktokEmbedUrl}
+              data-testid="tiktok-embed-iframe"
+              src={tiktokEmbedUrl}
+              title={`Xem trước TikTok ${cleanVideoId}`}
+              allow="fullscreen"
+              referrerPolicy="no-referrer"
+              className="h-full w-full border-0 bg-black"
             />
           ) : (
             <>
@@ -382,9 +421,9 @@ export function VideoPreviewModal() {
               <div className="relative z-10 mx-auto rounded-lg bg-black/60 px-3 py-1.5 text-center text-[11.5px] text-white/90 backdrop-blur-xs">
                 {videoPreview.localAssetId
                   ? !desktopOnline
-                    ? 'Kết nối ShopeeVideo.exe để phát MP4 cục bộ'
-                    : 'Không phát được tệp MP4 — đang hiển thị ảnh bìa'
-                  : 'Ảnh bìa 9:16 · Tải video về PC để phát MP4'}
+                    ? 'Kết nối App máy tính để phát file MP4'
+                    : 'Không phát được video — đang hiển thị ảnh bìa'
+                  : 'Tải video về máy để xem trực tiếp'}
               </div>
 
               <div className="relative z-10 flex flex-col gap-2 px-3.5 pb-3.5 text-white">
@@ -405,7 +444,7 @@ export function VideoPreviewModal() {
           <div className="flex flex-col gap-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-[16px] font-semibold text-ink">Xem trước khung hình 9:16</h3>
+                <h3 className="text-[16px] font-semibold text-ink">Xem trước video</h3>
                 <p className="mt-0.5 font-mono text-[12px] text-ink-muted">Video ID: {videoPreview.videoId}</p>
               </div>
               <button
@@ -422,9 +461,9 @@ export function VideoPreviewModal() {
 
             <KeyValueGrid
               items={[
-                { label: 'Kênh nguồn', value: `@${videoPreview.handle}` },
+                { label: 'Kênh TikTok', value: `@${videoPreview.handle}` },
                 { label: 'Thời lượng', value: fmtDuration(videoPreview.durationSeconds), mono: true },
-                { label: 'Preset áp dụng', value: videoPreview.presetName || 'Bản gốc TikTok' },
+                { label: 'Mẫu Mix', value: videoPreview.presetName || 'Video gốc' },
                 {
                   label: 'Hoa hồng dự kiến',
                   value:
@@ -437,15 +476,30 @@ export function VideoPreviewModal() {
             />
           </div>
 
-          <div className="mt-6 flex items-center justify-between border-t border-line pt-4">
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-4">
             <span className="text-[12px] text-ink-muted">
               {canPlayLocalVideo
-                ? 'Đang phát trực tiếp từ máy tính qua ShopeeVideo.exe'
-                : 'Khung xem trước vùng hiển thị an toàn Shopee Video'}
+                ? 'Đang phát từ máy tính'
+                : canEmbedTikTok
+                  ? 'Xem trực tiếp từ TikTok'
+                  : ''}
             </span>
-            <Button variant="secondary" onClick={closeVideoPreview}>
-              Đóng
-            </Button>
+            <div className="flex items-center gap-2">
+              {safeTikTokOriginUrl && (
+                <a
+                  href={safeTikTokOriginUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="open-tiktok-origin-btn"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-[12.5px] font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> Mở trên TikTok
+                </a>
+              )}
+              <Button variant="secondary" onClick={closeVideoPreview}>
+                Đóng
+              </Button>
+            </div>
           </div>
         </div>
       </div>

@@ -35,6 +35,7 @@ export interface ApiRequestOptions extends Omit<RequestInit, 'body'> {
 }
 
 let accessToken = ''
+let authGeneration = 0
 let onSessionExpiredCallback: (() => void) | null = null
 let refreshInFlight: Promise<string | null> | null = null
 let lastBootstrapRefreshFailAt = 0
@@ -42,7 +43,12 @@ let lastBootstrapRefreshFailAt = 0
 export const BOOTSTRAP_REFRESH_COOLDOWN_MS = 1500
 
 export function setAccessToken(token: string): void {
-  accessToken = token || ''
+  const next = token || ''
+  authGeneration += 1
+  if (!next) {
+    refreshInFlight = null
+  }
+  accessToken = next
   if (accessToken) {
     lastBootstrapRefreshFailAt = 0
   }
@@ -61,6 +67,7 @@ export function clearBootstrapRefreshCooldown(): void {
 }
 
 export function resetApiClientState(): void {
+  authGeneration += 1
   accessToken = ''
   onSessionExpiredCallback = null
   refreshInFlight = null
@@ -119,7 +126,9 @@ export async function refreshSession(): Promise<string | null> {
     return refreshInFlight
   }
 
-  refreshInFlight = (async () => {
+  const startGen = authGeneration
+  let current: Promise<string | null> | null = null
+  current = (async () => {
     try {
       const resp = await fetch(`${API_BASE}/auth/refresh`, {
         method: 'POST',
@@ -128,6 +137,9 @@ export async function refreshSession(): Promise<string | null> {
           Accept: 'application/json',
         },
       })
+      if (authGeneration !== startGen) {
+        return null
+      }
       if (!resp.ok) {
         if (resp.status === 401 || resp.status === 403) {
           accessToken = ''
@@ -136,6 +148,9 @@ export async function refreshSession(): Promise<string | null> {
         return null
       }
       const data = (await parseJsonSafe(resp)) as Record<string, unknown> | null
+      if (authGeneration !== startGen) {
+        return null
+      }
       const nextToken = data && typeof data.access_token === 'string' ? data.access_token : ''
       if (!nextToken) {
         accessToken = ''
@@ -149,11 +164,14 @@ export async function refreshSession(): Promise<string | null> {
       // preserve existing accessToken and session state so callers (e.g. useRealtime) retry with backoff.
       return null
     } finally {
-      refreshInFlight = null
+      if (refreshInFlight === current) {
+        refreshInFlight = null
+      }
     }
   })()
+  refreshInFlight = current
 
-  return refreshInFlight
+  return current
 }
 
 /**
@@ -178,18 +196,37 @@ export async function bootstrapRefreshSession(
   return token
 }
 
+const WRITE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+export function generateRequestId(): string {
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`
+}
+
 export async function apiRequest<T = unknown>(
   path: string,
   options: ApiRequestOptions = {}
 ): Promise<T> {
   const { body, skipAuthRefresh = false, headers: rawHeaders, ...rest } = options
   const url = buildUrl(path)
+  const method = String(rest.method || 'GET').toUpperCase()
   const isRefreshEndpoint = url.endsWith('/auth/refresh') || url.endsWith('/auth/login')
+  const isWriteMethod = WRITE_HTTP_METHODS.has(method)
 
-  const execute = async (tokenOverride?: string): Promise<Response> => {
+  const execute = async (tokenOverride?: string, isRetry = false): Promise<Response> => {
     const headers = new Headers(rawHeaders)
     if (!headers.has('Accept')) {
       headers.set('Accept', 'application/json')
+    }
+    if (isWriteMethod) {
+      if (isRetry || !headers.has('X-Request-Id')) {
+        headers.set('X-Request-Id', generateRequestId())
+      }
+      if (isRetry || !headers.has('X-Request-Timestamp')) {
+        headers.set('X-Request-Timestamp', String(Math.floor(Date.now() / 1000)))
+      }
     }
     const token = tokenOverride !== undefined ? tokenOverride : accessToken
     if (token && !headers.has('Authorization')) {
@@ -226,7 +263,7 @@ export async function apiRequest<T = unknown>(
   if (resp.status === 401 && !skipAuthRefresh && !isRefreshEndpoint) {
     const newToken = await refreshSession()
     if (newToken) {
-      resp = await execute(newToken)
+      resp = await execute(newToken, true)
     }
   }
 

@@ -118,8 +118,12 @@ func main() {
 	}
 	explicitServer := strings.TrimRight(strings.TrimSpace(*serverFlag), "/")
 	if explicitServer != "" {
-		st.ServerURL = explicitServer
-		_ = st.Save()
+		if norm, ok := config.NormalizeHTTPURL(explicitServer); ok && config.IsTrustedServerURL(norm, st.ServerURL) {
+			explicitServer = norm
+		} else {
+			log.Printf("[ShopeeVideo] Từ chối địa chỉ -server không hợp lệ/không tin cậy: %s", explicitServer)
+			explicitServer = ""
+		}
 	}
 	if *registerURI {
 		if err := pairing.RegisterURIScheme(); err != nil {
@@ -128,22 +132,18 @@ func main() {
 	}
 
 	deepLinkServer := ""
+	deepLinkProvided := false
 	for _, arg := range flag.Args() {
 		if code, srv, ok := pairing.ParseDeepLink(arg); ok {
 			*pairCode = code
-			if srv != "" {
-				if config.IsTrustedServerURL(srv, st.ServerURL) {
-					deepLinkServer = srv
-					st.ServerURL = srv
-				} else {
-					log.Printf("[ShopeeVideo] Từ chối địa chỉ server không tin cậy từ deep link: %s", srv)
-				}
-			}
+			deepLinkServer = srv
+			deepLinkProvided = true
 		}
 	}
 
-	// Single-instance handoff: if ShopeeVideo.exe is already running and user clicked
-	// a shopeevideo://pair link, forward the code securely using ipc.json (secret + dynamic port) and exit.
+	// Single-instance handoff FIRST: if ShopeeVideo.exe is already running (e.g. Local Dev launched
+	// with SVS_DEV_MODE=true), forward securely via ipc.json so the running instance validates
+	// server trust using its own IsDevMode() and st.ServerURL inside onPair.
 	if *pairCode != "" {
 		fwdSrv := explicitServer
 		if fwdSrv == "" {
@@ -153,6 +153,14 @@ func main() {
 			log.Printf("[ShopeeVideo] Đã chuyển mã ghép nối sang tiến trình ShopeeVideo.exe đang chạy.")
 			return
 		}
+	}
+
+	// Cold-start validation: when no running instance accepted the handoff, enforce server trust locally
+	// and abort the entire deep link if `server=` is untrusted.
+	if deepLinkProvided && deepLinkServer != "" && !config.IsTrustedServerURL(deepLinkServer, st.ServerURL) {
+		log.Printf("[ShopeeVideo] Từ chối toàn bộ deep link có server không tin cậy: %s", deepLinkServer)
+		*pairCode = ""
+		deepLinkServer = ""
 	}
 
 	releaseLock, alreadyRunning, lockErr := acquireSingleInstanceLock()
@@ -165,12 +173,24 @@ func main() {
 		defer releaseLock()
 	}
 
+	if explicitServer != "" {
+		st.ServerURL = explicitServer
+		_ = st.Save()
+	}
+	if deepLinkServer != "" {
+		st.ServerURL = deepLinkServer
+	}
+
 	if *pairCode != "" {
-		log.Printf("[ShopeeVideo] Đang ghép nối với Server %s...", st.ServerURL)
-		if err := pairing.ExchangeCode(st, *pairCode); err != nil {
-			log.Printf("[ShopeeVideo] Ghép nối thất bại: %v (ứng dụng tiếp tục chạy ở khay hệ thống để chờ ghép nối lại)", err)
+		if strings.TrimSpace(st.DeviceToken) != "" && !confirmRePair(st.ServerURL) {
+			log.Printf("[ShopeeVideo] Người dùng đã hủy yêu cầu ghép nối lại qua deep link.")
 		} else {
-			log.Printf("[ShopeeVideo] Ghép nối thành công! (MachineID: %s)", st.MachineID)
+			log.Printf("[ShopeeVideo] Đang ghép nối với Server %s...", st.ServerURL)
+			if err := pairing.ExchangeCode(st, *pairCode); err != nil {
+				log.Printf("[ShopeeVideo] Ghép nối thất bại: %v (ứng dụng tiếp tục chạy ở khay hệ thống để chờ ghép nối lại)", err)
+			} else {
+				log.Printf("[ShopeeVideo] Ghép nối thành công! (MachineID: %s)", st.MachineID)
+			}
 		}
 	}
 
@@ -343,20 +363,6 @@ func main() {
 	}
 
 	startTunnel := func() {
-		stateMu.RLock()
-		srvURL := st.ServerURL
-		devTok := st.DeviceToken
-		pTok := previewToken
-		store := currentStore
-		stateMu.RUnlock()
-
-		if strings.TrimSpace(devTok) == "" {
-			if trayMgr != nil {
-				trayMgr.SetStatus(tray.StatusUnpaired)
-			}
-			return
-		}
-
 		tunnelMu.Lock()
 		prevCancel := tunnelCancel
 		prevDone := tunnelDone
@@ -368,6 +374,22 @@ func main() {
 		if prevDone != nil {
 			// Wait for old RunLoop + taskJournal to finish cleanly before starting new one.
 			<-prevDone
+		}
+
+		// Snapshot latest config & AssetStore after stopping any previous tunnel to avoid stale state races.
+		stateMu.RLock()
+		srvURL := st.ServerURL
+		devTok := st.DeviceToken
+		pTok := previewToken
+		store := currentStore
+		stateMu.RUnlock()
+
+		if strings.TrimSpace(devTok) == "" {
+			tunnelMu.Unlock()
+			if trayMgr != nil {
+				trayMgr.SetStatus(tray.StatusUnpaired)
+			}
+			return
 		}
 
 		tCtx, cancel := context.WithCancel(ctx)
@@ -388,7 +410,7 @@ func main() {
 				PreviewAddr:  "http://" + actualPreviewAddr,
 				OnWebURL: func(webURL string) {
 					norm, ok := config.NormalizeHTTPURL(webURL)
-					if !ok {
+					if !ok || !config.IsTrustedWebURL(norm, srvURL) {
 						return
 					}
 					stateMu.Lock()
@@ -508,6 +530,7 @@ func main() {
 	onPair := func(code, srvURL string) error {
 		stateMu.Lock()
 		targetSrv := st.ServerURL
+		alreadyPaired := strings.TrimSpace(st.DeviceToken) != ""
 		if srvURL != "" {
 			if !config.IsTrustedServerURL(srvURL, st.ServerURL) {
 				stateMu.Unlock()
@@ -519,6 +542,10 @@ func main() {
 		tmpStore.ServerURL = targetSrv
 		stateMu.Unlock()
 
+		if alreadyPaired && !confirmRePair(targetSrv) {
+			return fmt.Errorf("pair_cancelled_by_user")
+		}
+
 		if err := pairing.ExchangeCode(&tmpStore, code); err != nil {
 			return fmt.Errorf("exchange pair code: %w", err)
 		}
@@ -528,8 +555,8 @@ func main() {
 		*st = tmpStore
 		if curDataDir != tmpStore.DataDir {
 			st.DataDir = curDataDir
-			_ = st.Save()
 		}
+		_ = st.Save()
 		previewToken = uuid.NewString()
 		stateMu.Unlock()
 
@@ -546,6 +573,7 @@ func main() {
 			OriginFunc:  getAllowedOrigin,
 			OriginsFunc: getAllowedOrigins,
 			IPCSecret:   ipcSecret,
+			MachineID:   st.MachineID,
 			OnPair:      onPair,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,

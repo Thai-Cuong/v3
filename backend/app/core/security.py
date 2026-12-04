@@ -98,6 +98,7 @@ def create_access_token(
         "role": role,
         "typ": "access",
         "iat": int(now.timestamp()),
+        "iat_ms": int(now.timestamp() * 1000),
         "exp": int((now + timedelta(minutes=ttl)).timestamp()),
         "jti": uuid.uuid4().hex,
     }

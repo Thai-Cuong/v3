@@ -84,6 +84,9 @@ func TestExchangeCodeSendsPairCodeAndParsesV3ErrorEnvelope(t *testing.T) {
 	if seen["os_label"] == "" {
 		t.Fatalf("expected non-empty os_label in payload, got %+v", seen)
 	}
+	if config.AppVersion != "3.0.0" || seen["app_version"] != config.AppVersion {
+		t.Fatalf("expected app_version=3.0.0 (%q), got %+v", config.AppVersion, seen)
+	}
 	if !strings.Contains(err.Error(), "DEVICE_LIMIT_REACHED") || !strings.Contains(err.Error(), "tối đa 1 máy tính") {
 		t.Fatalf("expected V3 error code & message in error string, got %q", err.Error())
 	}

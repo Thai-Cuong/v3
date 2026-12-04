@@ -21,7 +21,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import React from 'react'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getAccessToken, resetApiClientState } from '@/api/client'
@@ -104,8 +104,11 @@ const R1_QUOTA_VIP2: QuotaSnapshot = {
   tiktok_requests_used: 120,
   shopee_requests_used: 180,
   shopee_signs_used: 45,
-  total_api_units_used: 300,
+  total_api_units_used: 180,
   daily_api_units_limit: 500,
+  max_new_channels_per_day: 25,
+  tiktok_crawl_cooldown_sec: 120,
+  tiktok_crawls_per_hour: 40,
   publish_total_used: 14,
   reset_at: '2026-12-03T00:00:00+07:00',
 }
@@ -126,8 +129,11 @@ const R1_QUOTA_EXPIRED_FALLBACK: QuotaSnapshot = {
   tiktok_requests_used: 9,
   shopee_requests_used: 18,
   shopee_signs_used: 5,
-  total_api_units_used: 27,
+  total_api_units_used: 18,
   daily_api_units_limit: 30,
+  max_new_channels_per_day: 3,
+  tiktok_crawl_cooldown_sec: 180,
+  tiktok_crawls_per_hour: 10,
   publish_total_used: 2,
   reset_at: '2026-12-03T00:00:00+07:00',
 }
@@ -215,19 +221,19 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
       </QueryClientProvider>
     )
 
-    const quotaBtn = await screen.findByTestId('topbar-quota-button')
-    expect(quotaBtn).toHaveTextContent('300/500')
+    const userMenuBtn = await screen.findByRole('button', { name: /Lê Sáng Tạo/i })
     expect(refreshCalls).toBe(1)
     expect(meCalls).toBe(1)
 
-    // Opening QuotaPlanModal & navigating pages must reuse cached AUTH_ME_QUERY_KEY (0 extra /auth/me requests)
-    fireEvent.click(quotaBtn)
+    // Opening QuotaPlanModal via user menu & navigating pages must reuse cached AUTH_ME_QUERY_KEY (0 extra /auth/me requests)
+    fireEvent.click(userMenuBtn)
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Gói dịch vụ/i }))
     const modal = await screen.findByTestId('quota-modal')
     expect(within(modal).getByTestId('quota-plan-name')).toHaveTextContent('VIP 2')
     expect(within(modal).queryByTestId('quota-plan-expired-banner')).toBeNull()
     expect(within(modal).getByTestId('quota-tiktok-value')).toHaveTextContent('120')
     expect(within(modal).getByTestId('quota-shopee-value')).toHaveTextContent('180')
-    expect(within(modal).getByTestId('quota-total-value')).toHaveTextContent('300 / 500')
+    expect(within(modal).getByTestId('quota-total-value')).toHaveTextContent('180 / 500')
     expect(within(modal).getByTestId('quota-limit-accounts')).toHaveTextContent('3 / 5')
     expect(within(modal).getByTestId('quota-limit-publish')).toHaveTextContent('10')
     expect(within(modal).getByTestId('quota-limit-channels')).toHaveTextContent('9 / 25')
@@ -238,11 +244,11 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
     const totalFill = within(modal).getByTestId('quota-total-bar').firstElementChild as HTMLElement
     expect(tiktokFill.style.width).toBe('24%')
     expect(shopeeFill.style.width).toBe('36%')
-    expect(totalFill.style.width).toBe('60%')
+    expect(totalFill.style.width).toBe('36%')
 
     fireEvent.keyDown(window, { key: 'Escape' })
     fireEvent.click(within(screen.getByLabelText('Điều hướng chính')).getByText('Cài đặt'))
-    await screen.findByRole('heading', { name: 'Cài đặt' })
+    await screen.findByRole('heading', { level: 1, name: 'Cài đặt' })
     expect(meCalls).toBe(1)
   })
 
@@ -423,27 +429,36 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
     expect(await screen.findByTestId('auth-error-banner')).toHaveTextContent(/ít nhất 8 ký tự/i)
     expect(registerCalls).toBe(0)
 
-    // Valid Register -> switches to Verify mode with prefilled email
-    fireEvent.change(screen.getByTestId('register-password'), { target: { value: 'StrongPass88!' } })
-    fireEvent.click(screen.getByTestId('register-submit'))
-    const verifyEmail = await screen.findByTestId('verify-email')
-    expect((verifyEmail as HTMLInputElement).value).toBe('creator@svs.local')
-    expect(registerCalls).toBe(1)
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      // Valid Register -> switches to Verify mode with prefilled email & 60s countdown
+      fireEvent.change(screen.getByTestId('register-password'), { target: { value: 'StrongPass88!' } })
+      fireEvent.click(screen.getByTestId('register-submit'))
+      const verifyEmail = await screen.findByTestId('verify-email')
+      expect((verifyEmail as HTMLInputElement).value).toBe('creator@svs.local')
+      expect(registerCalls).toBe(1)
+      expect(screen.getByTestId('verify-resend-countdown')).toHaveTextContent('60s')
 
-    // 5-fail OTP invalidation message
-    fireEvent.change(screen.getByTestId('verify-code'), { target: { value: '999999' } })
-    fireEvent.click(screen.getByTestId('verify-submit'))
-    expect(await screen.findByTestId('auth-error-banner')).toHaveTextContent(/hủy sau 5 lần/i)
+      // 5-fail OTP invalidation message
+      fireEvent.change(screen.getByTestId('verify-code'), { target: { value: '999999' } })
+      fireEvent.click(screen.getByTestId('verify-submit'))
+      expect(await screen.findByTestId('auth-error-banner')).toHaveTextContent(/hủy sau 5 lần/i)
 
-    // Resend within 60s -> 429 error banner
-    fireEvent.click(screen.getByTestId('verify-resend'))
-    await waitFor(() => {
-      expect(screen.getByTestId('auth-error-banner')).toHaveTextContent(/60 giây/i)
-    })
+      // Advance 60s -> resend button appears -> server 429 error banner
+      act(() => {
+        vi.advanceTimersByTime(60_000)
+      })
+      fireEvent.click(screen.getByTestId('verify-resend'))
+      await waitFor(() => {
+        expect(screen.getByTestId('auth-error-banner')).toHaveTextContent(/60 giây/i)
+      })
 
-    // Resend after cooldown -> 200 success banner
-    fireEvent.click(screen.getByTestId('verify-resend'))
-    expect(await screen.findByTestId('auth-success-banner')).toHaveTextContent(/mã OTP mới/i)
+      // Resend after cooldown -> 200 success banner
+      fireEvent.click(screen.getByTestId('verify-resend'))
+      expect(await screen.findByTestId('auth-success-banner')).toHaveTextContent(/mã OTP mới/i)
+    } finally {
+      vi.useRealTimers()
+    }
 
     // Valid 6-digit OTP -> switches to Login
     fireEvent.change(screen.getByTestId('verify-code'), { target: { value: '246810' } })
@@ -454,13 +469,14 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
     fireEvent.change(screen.getByTestId('login-password'), { target: { value: 'StrongPass88!' } })
     fireEvent.click(screen.getByTestId('login-submit'))
 
-    const quotaBtn = await screen.findByTestId('topbar-quota-button')
+    const userMenuBtn2 = await screen.findByRole('button', { name: /Lê Sáng Tạo/i })
     expect(meCalls).toBe(0)
     expect(getAccessToken()).toBe('tok-r1-fresh-session')
     expect(qc.getQueryData(AUTH_ME_QUERY_KEY)).toBeDefined()
 
     // Check expired VIP banner in QuotaPlanModal
-    fireEvent.click(quotaBtn)
+    fireEvent.click(userMenuBtn2)
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Gói dịch vụ/i }))
     const qModal = await screen.findByTestId('quota-modal')
     expect(within(qModal).getByTestId('quota-plan-expired-banner')).toBeInTheDocument()
     expect(within(qModal).getByTestId('quota-plan-name')).toHaveTextContent('Dùng thử')
@@ -684,6 +700,21 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
         return jsonResp({
           items: [
             {
+              code: 'free',
+              display_name: 'Dùng thử',
+              max_shopee_accounts: 1,
+              daily_publish_per_account: 2,
+              daily_api_units_limit: 30,
+              max_tiktok_channels: 3,
+              max_desktop_devices: 1,
+              price_vnd_monthly: 0,
+              is_active: true,
+              max_new_channels_per_day: 3,
+              tiktok_crawl_cooldown_sec: 180,
+              tiktok_crawls_per_hour: 10,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            {
               code: 'vip1',
               display_name: 'VIP 1',
               max_shopee_accounts: 2,
@@ -693,6 +724,24 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
               max_desktop_devices: 2,
               price_vnd_monthly: 199000,
               is_active: true,
+              max_new_channels_per_day: 10,
+              tiktok_crawl_cooldown_sec: 180,
+              tiktok_crawls_per_hour: 20,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            {
+              code: 'vip3',
+              display_name: 'VIP 3',
+              max_shopee_accounts: 10,
+              daily_publish_per_account: 50,
+              daily_api_units_limit: 5000,
+              max_tiktok_channels: 100,
+              max_desktop_devices: 5,
+              price_vnd_monthly: 999000,
+              is_active: true,
+              max_new_channels_per_day: 50,
+              tiktok_crawl_cooldown_sec: 60,
+              tiktok_crawls_per_hour: 60,
               created_at: '2026-12-01T00:00:00Z',
             },
           ],
@@ -810,11 +859,13 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
       plan_expires_at: null,
       clear_plan_expiry: true,
       is_suspended: true,
+      clear_custom_limits: false,
     })
 
-    // Tab 2: Usage (filter by date range & render top_actions)
+    // Tab 2: Usage (filter by date range & render clean Vietnamese top_actions without raw provider:action)
     fireEvent.click(screen.getByTestId('admin-tab-usage'))
-    await screen.findByText(/shopee:publish_create \(6\)/i)
+    await screen.findByText(/publish create \(6\)/i)
+    expect(screen.queryByText(/shopee:publish_create/i)).toBeNull()
     fireEvent.change(screen.getByTestId('admin-usage-date-from'), { target: { value: '2026-12-01' } })
     fireEvent.change(screen.getByTestId('admin-usage-date-to'), { target: { value: '2026-12-02' } })
     await waitFor(() => {

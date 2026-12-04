@@ -186,7 +186,6 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     let storedAccount: ShopeeAccountRow = {
       id: 'acc-r1-masked-1',
       name: 'Shop Thời Trang Nữ',
-      group_name: 'Miền Nam',
       spc_u: '900112233',
       username: 'thoitrang_nu_vn',
       nickname: 'Shop Thời Trang',
@@ -262,7 +261,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     fireEvent.click(await screen.findByRole('button', { name: /Chỉnh sửa/i }))
 
     const modal1 = await screen.findByRole('dialog')
-    expect(within(modal1).getByText('Proxy riêng (HTTP/HTTPS)')).toBeInTheDocument()
+    expect(within(modal1).getByText('Dùng Proxy riêng')).toBeInTheDocument()
     expect(modal1.textContent || '').not.toMatch(/socks5/i)
     expect((within(modal1).getByTestId('account-proxy-input') as HTMLInputElement).value).toBe(
       'http://***:***@203.0.113.50:8080'
@@ -271,7 +270,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     fireEvent.change(within(modal1).getByTestId('account-name-input'), {
       target: { value: 'Shop Thời Trang Nữ VIP' },
     })
-    fireEvent.click(within(modal1).getByRole('button', { name: /Lưu thay đổi/i }))
+    fireEvent.click(within(modal1).getByTestId('account-form-submit'))
 
     await waitFor(() => {
       expect(patchPayloads.length).toBe(1)
@@ -291,7 +290,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     fireEvent.change(within(modal2).getByTestId('account-proxy-input'), {
       target: { value: 'https://newuser:newsecret@proxy-secure.vn:8443' },
     })
-    fireEvent.click(within(modal2).getByRole('button', { name: /Lưu thay đổi/i }))
+    fireEvent.click(within(modal2).getByTestId('account-form-submit'))
 
     await waitFor(() => {
       expect(patchPayloads.length).toBe(2)
@@ -306,9 +305,9 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     fireEvent.click(await screen.findByRole('button', { name: /Chỉnh sửa/i }))
 
     const modal3 = await screen.findByRole('dialog')
-    const egressSelect = within(modal3).getByDisplayValue('Proxy riêng (HTTP/HTTPS)')
+    const egressSelect = within(modal3).getByDisplayValue('Dùng Proxy riêng')
     fireEvent.change(egressSelect, { target: { value: 'pc_tunnel' } })
-    fireEvent.click(within(modal3).getByRole('button', { name: /Lưu thay đổi/i }))
+    fireEvent.click(within(modal3).getByTestId('account-form-submit'))
 
     await waitFor(() => {
       expect(patchPayloads.length).toBe(3)
@@ -331,7 +330,8 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     }
     expect(rawHrefMatches).toEqual(
       expect.arrayContaining([
-        'pages/LibraryPage.tsx:safePlayUrl',
+        'components/ui/layout.tsx:safeTikTokOriginUrl',
+        'pages/LibraryPage.tsx:safeOriginUrl',
         'pages/matching/MatchingCompareModal.tsx:safeOfferLink',
         'pages/publishing/PublishJobDetailSheet.tsx:safePostUrl',
       ])
@@ -340,8 +340,10 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     for (const item of rawHrefMatches) {
       const allowed =
         item.startsWith('components/ShellModals.tsx:') ||
-        item === 'pages/LibraryPage.tsx:safePlayUrl' ||
+        item === 'components/ui/layout.tsx:safeTikTokOriginUrl' ||
+        item === 'pages/LibraryPage.tsx:safeOriginUrl' ||
         item === 'pages/matching/MatchingCompareModal.tsx:safeOfferLink' ||
+        item === 'pages/matching/MatchingSearchModal.tsx:safeShopeeLink' ||
         item === 'pages/publishing/PublishJobDetailSheet.tsx:safePostUrl'
       expect(allowed).toBe(true)
     }
@@ -486,11 +488,11 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     )
 
     fireEvent.click(await screen.findByText('Clip độc hại XSS'))
-    await screen.findByRole('button', { name: /Làm mới link & ảnh bìa/i })
+    await screen.findByRole('button', { name: /Làm mới link & ảnh/i })
     expect(screen.queryByRole('link', { name: /Mở link nguồn/i })).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByText('Clip hợp lệ HTTPS'))
-    const goodPlayLink = await screen.findByRole('link', { name: /Mở link nguồn/i })
+    const goodPlayLink = await screen.findByRole('link', { name: /Mở trên TikTok/i })
     expect(goodPlayLink).toHaveAttribute(
       'href',
       'https://www.tiktok.com/@kenhsach/video/7400000000000000102'
@@ -799,8 +801,8 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
 
     const sidebar = await screen.findByLabelText('Điều hướng chính')
 
-    // Navigate to Đăng & Lịch -> fetches /publishing/overview (1) & /settings (1)
-    fireEvent.click(within(sidebar).getByRole('button', { name: 'Đăng & Lịch' }))
+    // Navigate to Lịch đăng -> fetches /publishing/overview (1) & /settings (1)
+    fireEvent.click(within(sidebar).getByRole('button', { name: 'Lịch đăng' }))
     expect(await screen.findByText('Shop Gia Dụng R1')).toBeInTheDocument()
 
     // Open Create Job Modal while Desktop Companion is OFFLINE
@@ -829,7 +831,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     expect(localImportCount).toBe(0)
 
     // Manual fallback `local_asset_id` still works cleanly!
-    const manualInput = within(offlineDialog).getByPlaceholderText('Mã tệp video...')
+    const manualInput = within(offlineDialog).getByPlaceholderText('Mã file video...')
     fireEvent.change(manualInput, { target: { value: 'local_manual_fallback_01' } })
     fireEvent.keyDown(window, { key: 'Escape' })
     await waitFor(() => {
@@ -842,17 +844,17 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     expect(getCounter.get('/api/v3/settings')).toBe(1)
 
     // Edit publish.default_hashtags & publish.caption_template in SettingsPage and save
-    const hashtagSettingInput = await screen.findByLabelText(/Hashtag mặc định cho bài đăng/i)
+    const hashtagSettingInput = await screen.findByLabelText(/Hashtag mặc định/i)
     fireEvent.change(hashtagSettingInput, { target: { value: '#dealxịn #hangchuanr1' } })
-    const tplSettingInput = screen.getByLabelText(/Mẫu mô tả \(Caption\) mặc định/i)
+    const tplSettingInput = screen.getByLabelText(/Mẫu mô tả/i)
     fireEvent.change(tplSettingInput, { target: { value: 'Review thật {product_title} {hashtags}' } })
     fireEvent.click(screen.getByRole('button', { name: /Lưu thay đổi \(2\)/i }))
     await waitFor(() => {
-      expect(screen.getByText(/Phiên bản cấu hình #5/i)).toBeInTheDocument()
+      expect(screen.getByText(/Bản lưu #5/i)).toBeInTheDocument()
     })
 
-    // Navigate back to Đăng & Lịch -> verify 0 duplicate GETs across the multi-page navigation tour!
-    fireEvent.click(within(sidebar).getByRole('button', { name: 'Đăng & Lịch' }))
+    // Navigate back to Lịch đăng -> verify 0 duplicate GETs across the multi-page navigation tour!
+    fireEvent.click(within(sidebar).getByRole('button', { name: 'Lịch đăng' }))
     expect(await screen.findByText('Shop Gia Dụng R1')).toBeInTheDocument()
     const dupGetsBeforeMut = Array.from(getCounter.entries()).filter(([, count]) => count > 1)
     expect(dupGetsBeforeMut).toEqual([])
@@ -865,7 +867,7 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     fireEvent.click(screen.getAllByRole('button', { name: /Tạo lịch tự động/i })[0])
     const campDialog = await screen.findByRole('dialog')
     expect(within(campDialog).getByText(/#dealxịn #hangchuanr1/i)).toBeInTheDocument()
-    fireEvent.change(within(campDialog).getByPlaceholderText(/Gia dụng 08:00-22:00/i), {
+    fireEvent.change(within(campDialog).getByPlaceholderText(/Gia dụng hằng ngày/i), {
       target: { value: 'Lịch tự động R1 W55' },
     })
     fireEvent.click(within(campDialog).getByRole('button', { name: /^Tạo lịch tự động$/i }))

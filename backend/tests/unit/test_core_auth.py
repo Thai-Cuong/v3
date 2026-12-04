@@ -271,9 +271,18 @@ async def test_tc_1_3_multitab_refresh_logout_lockout_and_password_reset(
     c_after_chg = kept_sess1.cookies.get(REFRESH_COOKIE_NAME)
     assert c_after_chg is not None
 
-    # 8. Forgot password -> reset password revokes 100% of sessions and preserves workspace data
+    # 8. Forgot password -> non-existent email returns 404; valid email sends reset code -> revokes 100% of sessions
+    forgot_missing = await async_client.post("/api/v3/auth/forgot-password", json={"email": "nobody@test.local"})
+    assert forgot_missing.status_code == 404
+    assert "chưa được đăng ký" in forgot_missing.json()["error"]["message"]
+
+    resend_missing = await async_client.post("/api/v3/auth/resend-verification", json={"email": "nobody@test.local"})
+    assert resend_missing.status_code == 404
+    assert "chưa được đăng ký" in resend_missing.json()["error"]["message"]
+
     forgot_resp = await async_client.post("/api/v3/auth/forgot-password", json={"email": u_a.email})
     assert forgot_resp.status_code == 200
+    assert "Mã xác nhận đã được gửi" in forgot_resp.json()["message"]
 
     reset_outbox = (
         await db_session.execute(

@@ -198,9 +198,9 @@ def parse_shopee_cookie(raw_cookie: str) -> ParsedCookie:
 
     warnings: list[str] = []
     if not pairs.get("SPC_U"):
-        warnings.append("Thiếu SPC_U (Shopee User ID)")
+        warnings.append("Thiếu SPC_U")
     if not pairs.get("SPC_ST"):
-        warnings.append("Thiếu SPC_ST (không thể ký Mobile APK để đăng video)")
+        warnings.append("Thiếu SPC_ST (không thể đăng video)")
     if not pairs.get("csrftoken"):
         warnings.append("Thiếu csrftoken (một số thao tác web/affiliate có thể bị hạn chế)")
 

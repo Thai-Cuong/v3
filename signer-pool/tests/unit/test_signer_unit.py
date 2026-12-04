@@ -547,3 +547,40 @@ def test_real_qiling_provision_76b_and_sign_request_ephemeral_port(tmp_path: Pat
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_hotfix_pool_holder_no_rebuild_on_worker_runtime_error_and_default_seed(tmp_path: Path) -> None:
+    pool = _load_pool_server({"SVS_PROFILES_DIR": str(tmp_path / "profiles")})
+    assert pool._validate_seed_id(None) == (1001, None)
+    assert pool._validate_seed_id("") == (1001, None)
+    assert pool._validate_seed_id("   ") == (1001, None)
+
+    rebuilds: list[str] = []
+
+    class _FakeExecutor:
+        _broken = False
+        _shutdown_thread = False
+
+        def submit(self, fn, *args, **kwargs):
+            raise RuntimeError("hook_aes_3layer_failed: simulated worker error")
+
+    holder = object.__new__(pool.PoolHolder)
+    holder.name = "provision"
+    holder.max_workers = 1
+    holder.executor = _FakeExecutor()
+    holder._slots = asyncio.Semaphore(1)
+    holder._max_inflight = 4
+    holder._inflight = 0
+    holder._lock = asyncio.Lock()
+
+    async def _fake_rebuild(_ex: Any, reason: str) -> None:
+        rebuilds.append(reason)
+
+    holder.rebuild = _fake_rebuild  # type: ignore[method-assign]
+
+    async def _run_case() -> None:
+        with pytest.raises(RuntimeError, match="hook_aes_3layer_failed"):
+            await holder.run(lambda: None, timeout=5.0)
+
+    asyncio.run(_run_case())
+    assert rebuilds == [], f"Normal worker RuntimeError must not SIGKILL/rebuild pool: {rebuilds}"

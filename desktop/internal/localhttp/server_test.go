@@ -54,6 +54,9 @@ func TestLocalPreviewAuthRangePNAAndPair(t *testing.T) {
 	if recEvil.Header().Get("Access-Control-Allow-Origin") != "" || recEvil.Header().Get("Access-Control-Allow-Private-Network") != "" {
 		t.Fatalf("untrusted origin must not get CORS/PNA headers")
 	}
+	if config.AppVersion != "3.0.0" || !bytes.Contains(recEvil.Body.Bytes(), []byte(`"version":"`+config.AppVersion+`"`)) {
+		t.Fatalf("expected /health version %q, got body %q", config.AppVersion, recEvil.Body.String())
+	}
 
 	// Production mode MUST NOT allow localhost:5174 dev origin by default
 	reqDevProd := httptest.NewRequest(http.MethodGet, "/health", nil)

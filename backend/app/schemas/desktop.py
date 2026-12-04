@@ -4,8 +4,36 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+
+
+def sanitize_loopback_preview_addr(raw: str) -> str:
+    """Allow ONLY clean loopback preview origins `http://(127.0.0.1|localhost):<port>` (or empty)."""
+    cleaned = str(raw or "").strip()[:256]
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return ""
+    if (parsed.scheme or "").lower() != "http":
+        return ""
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost"):
+        return ""
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is None or not (1 <= port <= 65535):
+        return ""
+    return f"http://{host}:{port}"
 
 
 class DesktopDownloadInfoResponse(BaseModel):
@@ -36,6 +64,19 @@ class PairExchangeRequest(BaseModel):
     os_label: str = Field(default="", max_length=128)
     app_version: str = Field(default="", max_length=64)
     preview_addr: str = Field(default="", max_length=256)
+
+    @field_validator("preview_addr", mode="before")
+    @classmethod
+    def _validate_loopback_preview_addr(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        raw = str(value).strip()
+        if not raw:
+            return ""
+        sanitized = sanitize_loopback_preview_addr(raw)
+        if not sanitized:
+            raise ValueError("preview_addr phải là địa chỉ loopback http://127.0.0.1:<port> hoặc http://localhost:<port>")
+        return sanitized
 
 
 class PairExchangeResponse(BaseModel):

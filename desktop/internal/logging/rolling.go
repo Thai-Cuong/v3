@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -34,13 +35,15 @@ func DefaultLogDir() string {
 
 // RollingWriter writes logs to a size-bounded file with backup rotation (`.1` .. `.N`).
 type RollingWriter struct {
-	mu         sync.Mutex
-	path       string
-	maxBytes   int64
-	maxBackups int
-	file       *os.File
-	size       int64
-	tee        io.Writer
+	mu                 sync.Mutex
+	path               string
+	maxBytes           int64
+	maxBackups         int
+	file               *os.File
+	size               int64
+	tee                io.Writer
+	closed             bool
+	rotateBackoffUntil time.Time
 }
 
 // NewRollingWriter opens or creates the rolling log file at `path`.
@@ -93,7 +96,12 @@ func (w *RollingWriter) rotateLocked() error {
 		dst := fmt.Sprintf("%s.%d", w.path, i+1)
 		_ = os.Rename(src, dst)
 	}
-	_ = os.Rename(w.path, fmt.Sprintf("%s.1", w.path))
+	if err := os.Rename(w.path, fmt.Sprintf("%s.1", w.path)); err != nil && !os.IsNotExist(err) {
+		// On Windows, AV or log viewers can briefly lock shopeevideo.log; back off rotation instead of thrashing.
+		w.rotateBackoffUntil = time.Now().Add(30 * time.Second)
+	} else {
+		w.rotateBackoffUntil = time.Time{}
+	}
 	return w.openLocked()
 }
 
@@ -101,12 +109,18 @@ func (w *RollingWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.closed {
+		if w.tee != nil {
+			_, _ = w.tee.Write(p)
+		}
+		return 0, os.ErrClosed
+	}
 	if w.file == nil {
 		if err := w.openLocked(); err != nil {
 			return 0, err
 		}
 	}
-	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes {
+	if w.size > 0 && w.size+int64(len(p)) > w.maxBytes && time.Now().After(w.rotateBackoffUntil) {
 		if err := w.rotateLocked(); err != nil {
 			return 0, err
 		}
@@ -168,6 +182,7 @@ func (w *RollingWriter) SwitchPath(newPath string) error {
 func (w *RollingWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file != nil {
 		err := w.file.Close()
 		w.file = nil

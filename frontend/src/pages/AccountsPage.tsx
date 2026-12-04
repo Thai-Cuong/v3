@@ -1,30 +1,27 @@
-import React, { useMemo, useState } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  CheckCircle2,
+  AlertCircle,
+  Bell,
   Edit3,
-  Eye,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
-  ShieldCheck,
   Trash2,
   Upload,
-  XCircle,
+  Users,
 } from 'lucide-react'
 import {
-  ACCOUNTS_QUERY_KEYS,
   useAccounts,
   useBulkCheckAccounts,
   useBulkDeleteAccounts,
-  useCheckLiveAccount,
   useDeleteAccount,
   useSyncAccount,
-  useUpdateAccount,
   type ShopeeAccountRow,
 } from '@/api/queries/accounts'
+import { useSettingsValues } from '@/api/queries/system'
 import { useAuth } from '@/shared/authContext'
-import { cn, fmtInt, fmtVnd } from '@/shared/format'
+import { cn, fmtInt, fmtRelativeTime, fmtVnd } from '@/shared/format'
 import { readLocationQuery } from '@/shared/router'
 import { normalizeQuota } from '@/shared/types'
 import {
@@ -32,15 +29,12 @@ import {
   ConfirmDialog,
   DataTable,
   Input,
-  KpiStrip,
   PageHeader,
   RowActionMenu,
   SectionPanel,
-  SegmentedControl,
   Select,
   SelectionToolbar,
   StatusText,
-  Switch,
   type ColumnSpec,
 } from '@/components/ui'
 import AccountDetailDrawer from './accounts/AccountDetailDrawer'
@@ -48,64 +42,72 @@ import AccountFormModal, { formatAccountApiError } from './accounts/AccountFormM
 
 type AccountFilter = 'ALL' | 'LIVE' | 'EXPIRED' | 'NO_CART'
 
-function cookieBadge(status: ShopeeAccountRow['cookie_status']) {
-  switch (status) {
-    case 'LIVE':
-      return { label: 'Sống', tone: 'success' as const }
-    case 'EXPIRED':
-      return { label: 'Hết hạn', tone: 'danger' as const }
-    case 'NO_SPC_ST':
-      return { label: 'Thiếu SPC_ST', tone: 'danger' as const }
-    case 'ERROR':
-      return { label: 'Lỗi', tone: 'danger' as const }
-    case 'UNVERIFIED':
-      return { label: 'Chưa kiểm tra', tone: 'warning' as const }
-    default:
-      return { label: 'Chưa kiểm tra', tone: 'neutral' as const }
-  }
-}
-
 export default function AccountsPage() {
-  const qc = useQueryClient()
   const { pushToast, quota, privacyMode } = useAuth()
   const normQuota = normalizeQuota(quota)
 
   const accountsQuery = useAccounts(true)
-  const updateAccountMutation = useUpdateAccount()
+  const settingsQuery = useSettingsValues(true)
   const deleteAccountMutation = useDeleteAccount()
   const bulkDeleteMutation = useBulkDeleteAccounts()
-  const checkLiveMutation = useCheckLiveAccount()
   const syncMutation = useSyncAccount()
   const bulkCheckMutation = useBulkCheckAccounts()
 
-  const [filter, setFilter] = useState<AccountFilter>('ALL')
-  const [egressFilter, setEgressFilter] = useState<'ALL' | 'pc_tunnel' | 'proxy'>('ALL')
-  const [search, setSearch] = useState(
-    () => readLocationQuery(window.location.search, window.location.hash).q || ''
-  )
-  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const initialQuery = readLocationQuery(window.location.search, window.location.hash)
 
-  // Modals & Detail Drawer
+  const [filter, setFilter] = useState<AccountFilter>(() =>
+    initialQuery.status === 'EXPIRED' ? 'EXPIRED' : 'ALL'
+  )
+  const [egressFilter, setEgressFilter] = useState<'ALL' | 'pc_tunnel' | 'proxy'>('ALL')
+  const [search, setSearch] = useState(() => initialQuery.q || initialQuery.query || '')
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({})
+
+  // Modals & Detail Sheet
   const [formOpen, setFormOpen] = useState(false)
   const [formInitialMode, setFormInitialMode] = useState<'single' | 'bulk'>('single')
   const [editing, setEditing] = useState<ShopeeAccountRow | null>(null)
   const [detailId, setDetailId] = useState<string | null>(null)
-  const [deleteTargets, setDeleteTargets] = useState<ShopeeAccountRow[] | null>(null)
+  const [deleteTargetIds, setDeleteTargetIds] = useState<string[] | null>(null)
+
+  useEffect(() => {
+    const q = readLocationQuery(window.location.search, window.location.hash)
+    if (q.status === 'EXPIRED') setFilter('EXPIRED')
+    if (q.q || q.query) setSearch(q.q || q.query || '')
+  }, [])
 
   const accounts = accountsQuery.data?.items ?? []
+
+  const defaultDailyQuota = useMemo(() => {
+    const v = settingsQuery.data?.values?.['publish.default_daily_quota']
+    if (typeof v === 'number' && v > 0) return v
+    return normQuota.dailyPublishPerAccount || 50
+  }, [settingsQuery.data?.values, normQuota.dailyPublishPerAccount])
+
+  const defaultPerfRange = useMemo<'2d' | '7d' | '30d'>(() => {
+    const v = settingsQuery.data?.values?.['accounts.default_perf_range']
+    if (v === '2d' || v === '7d' || v === '30d') return v
+    if (v === 'yesterday') return '2d'
+    return '7d'
+  }, [settingsQuery.data?.values])
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return accounts.filter((a) => {
       if (filter === 'LIVE' && a.cookie_status !== 'LIVE') return false
-      if (filter === 'EXPIRED' && a.cookie_status !== 'EXPIRED' && a.cookie_status !== 'NO_SPC_ST') {
+      if (
+        filter === 'EXPIRED' &&
+        a.cookie_status !== 'EXPIRED' &&
+        a.cookie_status !== 'NO_SPC_ST' &&
+        a.cookie_status !== 'ERROR'
+      ) {
         return false
       }
       if (filter === 'NO_CART' && a.can_attach_cart !== false) return false
       if (egressFilter !== 'ALL' && a.egress_mode !== egressFilter) return false
       if (
         q &&
-        !`${a.name} ${a.username} ${a.spc_u} ${a.group_name} ${a.affiliate_id}`
+        !`${a.name} ${a.username} ${a.spc_u} ${a.affiliate_id}`
           .toLowerCase()
           .includes(q)
       ) {
@@ -118,13 +120,24 @@ export default function AccountsPage() {
   const stats = useMemo(() => {
     const live = accounts.filter((a) => a.cookie_status === 'LIVE').length
     const expired = accounts.filter(
-      (a) => a.cookie_status === 'EXPIRED' || a.cookie_status === 'NO_SPC_ST'
+      (a) =>
+        a.cookie_status === 'EXPIRED' ||
+        a.cookie_status === 'NO_SPC_ST' ||
+        a.cookie_status === 'ERROR'
     ).length
-    const canCart = accounts.filter((a) => a.can_attach_cart === true).length
     const noCart = accounts.filter((a) => a.can_attach_cart === false).length
     const comm30 = accounts.reduce((sum, a) => sum + (a.net_commission_30d || 0), 0)
-    return { total: accounts.length, live, expired, canCart, noCart, comm30 }
+    return { total: accounts.length, live, expired, noCart, comm30 }
   }, [accounts])
+
+  const hasActiveFilters =
+    filter !== 'ALL' || egressFilter !== 'ALL' || search.trim() !== ''
+
+  const resetFilters = () => {
+    setFilter('ALL')
+    setEgressFilter('ALL')
+    setSearch('')
+  }
 
   const openCreate = (mode: 'single' | 'bulk' = 'single') => {
     setEditing(null)
@@ -132,55 +145,41 @@ export default function AccountsPage() {
     setFormOpen(true)
   }
 
-  const openEdit = (acc: ShopeeAccountRow) => {
+  const openEdit = useCallback((acc: ShopeeAccountRow) => {
     setEditing(acc)
     setFormInitialMode('single')
     setFormOpen(true)
-  }
+  }, [])
 
-  const handleToggleEnabled = async (acc: ShopeeAccountRow, nextEnabled: boolean) => {
-    try {
-      await updateAccountMutation.mutateAsync({
-        accountId: acc.id,
-        body: { enabled: nextEnabled },
-      })
-      pushToast('success', `${nextEnabled ? 'Đã bật' : 'Đã tắt'} tài khoản "${acc.name}"`)
-    } catch (err) {
-      pushToast('error', formatAccountApiError(err))
-    }
-  }
-
-  const handleCheckLive = async (acc: ShopeeAccountRow) => {
-    try {
-      const res = await checkLiveMutation.mutateAsync(acc.id)
-      const info = cookieBadge(res.cookie_status)
-      pushToast(
-        res.cookie_status === 'LIVE' ? 'success' : 'warning',
-        `Kiểm tra "${acc.name}": ${info.label}`
-      )
-    } catch (err) {
-      pushToast('error', formatAccountApiError(err))
-    }
-  }
-
-  const handleSync = async (acc: ShopeeAccountRow) => {
-    try {
-      const res = await syncMutation.mutateAsync(acc.id)
-      const info = cookieBadge(res.cookie_status)
-      pushToast(
-        res.cookie_status === 'LIVE' ? 'success' : 'warning',
-        `Đã đồng bộ "${acc.name}" (${info.label})`
-      )
-    } catch (err) {
-      pushToast('error', formatAccountApiError(err))
-    }
-  }
+  const handleSyncOne = useCallback(
+    async (acc: ShopeeAccountRow) => {
+      setSyncingIds((prev) => ({ ...prev, [acc.id]: true }))
+      try {
+        const res = await syncMutation.mutateAsync(acc.id)
+        pushToast(
+          res.cookie_status === 'LIVE' ? 'success' : 'warning',
+          res.cookie_status === 'LIVE'
+            ? `Đã đồng bộ "${acc.name || acc.username}"`
+            : `Kiểm tra "${acc.name || acc.username}": Cookie đã hết hạn`
+        )
+      } catch (err) {
+        pushToast('error', formatAccountApiError(err))
+      } finally {
+        setSyncingIds((prev) => {
+          const next = { ...prev }
+          delete next[acc.id]
+          return next
+        })
+      }
+    },
+    [syncMutation, pushToast]
+  )
 
   const handleBulkCheck = async () => {
     if (selectedIds.length === 0) return
     try {
       const res = await bulkCheckMutation.mutateAsync({ account_ids: selectedIds })
-      pushToast('success', `Đã kiểm tra hàng loạt ${res.checked_count} tài khoản Shopee.`)
+      pushToast('success', `Đã đồng bộ ${fmtInt(res.checked_count)} tài khoản Shopee.`)
       setSelectedIds([])
     } catch (err) {
       pushToast('error', formatAccountApiError(err))
@@ -188,334 +187,364 @@ export default function AccountsPage() {
   }
 
   const handleConfirmDelete = async () => {
-    if (!deleteTargets || deleteTargets.length === 0) return
+    if (!deleteTargetIds || deleteTargetIds.length === 0) return
     try {
-      if (deleteTargets.length === 1) {
-        const res = await deleteAccountMutation.mutateAsync(deleteTargets[0].id)
+      if (deleteTargetIds.length === 1) {
+        const targetAcc = accounts.find((a) => a.id === deleteTargetIds[0])
+        const res = await deleteAccountMutation.mutateAsync(deleteTargetIds[0])
         pushToast(
           'success',
-          `Đã xóa "${deleteTargets[0].name}"${res.jobs_cancelled > 0 ? ` (hủy ${res.jobs_cancelled} lịch đăng đang chờ)` : ''}.`
+          `Đã xóa tài khoản "${targetAcc?.name || targetAcc?.username || 'Shopee'}"${res.jobs_cancelled > 0 ? ` (hủy ${res.jobs_cancelled} lịch đăng đang chờ)` : ''}.`
         )
       } else {
-        const ids = deleteTargets.map((a) => a.id)
-        const res = await bulkDeleteMutation.mutateAsync({ account_ids: ids })
+        const res = await bulkDeleteMutation.mutateAsync({ account_ids: deleteTargetIds })
         pushToast(
           'success',
-          `Đã xóa ${res.deleted_count} tài khoản${res.jobs_cancelled > 0 ? ` (hủy ${res.jobs_cancelled} lịch đăng đang chờ)` : ''}.`
+          `Đã xóa ${fmtInt(res.deleted_count)} tài khoản khỏi hệ thống.`
         )
       }
-      setSelectedIds((prev) => prev.filter((id) => !deleteTargets.some((t) => t.id === id)))
-      setDeleteTargets(null)
+      setSelectedIds((prev) => prev.filter((id) => !deleteTargetIds.includes(id)))
+      if (detailId && deleteTargetIds.includes(detailId)) {
+        setDetailId(null)
+      }
+      setDeleteTargetIds(null)
     } catch (err) {
       pushToast('error', formatAccountApiError(err))
     }
   }
 
-  const columns: ColumnSpec<ShopeeAccountRow>[] = [
-    {
-      id: 'account',
-      header: 'Tài khoản Shopee',
-      cell: (row) => (
-        <button
-          type="button"
-          data-testid={`account-row-open-${row.id}`}
-          onClick={() => setDetailId(row.id)}
-          className="flex min-w-0 flex-col text-left group"
-        >
-          <span className="truncate font-semibold text-ink group-hover:text-brand">
-            {row.name || row.username || `UID ${row.spc_u}`}
-          </span>
-          <span className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[11.5px] text-ink-muted">
-            <span>UID: {row.spc_u}</span>
-            {row.username && <span>· @{row.username}</span>}
-            {row.group_name && (
-              <span className="rounded bg-surface-subtle px-1.5 py-0.2 font-sans text-[11px] text-ink-secondary">
-                {row.group_name}
+  const columns = useMemo<ColumnSpec<ShopeeAccountRow>[]>(
+    () => [
+      {
+        id: 'name',
+        header: 'Tài khoản',
+        width: privacyMode ? '30%' : '23%',
+        sortValue: (a) => a.name || a.username,
+        cell: (a) => (
+          <div className="min-w-0" data-testid={`account-row-open-${a.id}`}>
+            <div className="flex items-center gap-1.5">
+              <span className="truncate font-semibold text-ink">
+                {a.name || a.username || 'Tài khoản Shopee'}
               </span>
-            )}
-          </span>
-        </button>
-      ),
-    },
-    {
-      id: 'cookie',
-      header: 'Cookie',
-      cell: (row) => {
-        const info = cookieBadge(row.cookie_status)
-        return (
-          <StatusText tone={info.tone}>
-            <span data-testid={`account-cookie-status-${row.id}`}>{info.label}</span>
-          </StatusText>
-        )
+              {a.unread_notifications > 0 && (
+                <span
+                  title={`${a.unread_notifications} thông báo chưa đọc`}
+                  className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] font-semibold text-brand tabular-nums"
+                >
+                  <Bell className="h-3 w-3" />
+                  {a.unread_notifications}
+                </span>
+              )}
+            </div>
+            <div className="mt-0.5 truncate text-[12px] text-ink-muted">
+              {a.username ? `@${a.username}` : 'Chưa đồng bộ'}
+            </div>
+          </div>
+        ),
       },
-    },
-    {
-      id: 'cart',
-      header: 'Giỏ hàng',
-      cell: (row) => {
-        if (row.can_attach_cart === true) {
+      {
+        id: 'status',
+        header: 'Cookie',
+        width: privacyMode ? '20%' : '14%',
+        sortValue: (a) => a.cookie_status,
+        cell: (a) => {
+          const isSyncing = Boolean(syncingIds[a.id])
+          if (isSyncing) {
+            return (
+              <div className="min-w-0">
+                <StatusText tone="info">Đang đồng bộ...</StatusText>
+              </div>
+            )
+          }
+          const isLive = a.cookie_status === 'LIVE'
+          const isUnverified = a.cookie_status === 'UNVERIFIED' || a.cookie_status === 'UNKNOWN'
           return (
-            <span
-              data-testid={`account-cart-badge-${row.id}`}
-              className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[12px] font-semibold text-emerald-700"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              Giỏ hàng
-            </span>
+            <div className="min-w-0">
+              <StatusText tone={isLive ? 'success' : isUnverified ? 'warning' : 'danger'}>
+                <span data-testid={`account-cookie-status-${a.id}`}>
+                  {isLive ? 'Hoạt động' : isUnverified ? 'Chưa kiểm tra' : 'Hết hạn'}
+                </span>
+              </StatusText>
+              <div className="mt-0.5 truncate text-[11.5px] text-ink-muted">
+                {isLive
+                  ? fmtRelativeTime(a.last_synced_at || a.last_checked_at)
+                  : isUnverified
+                    ? 'Chưa kiểm tra'
+                    : 'Cần cập nhật'}
+              </div>
+            </div>
           )
-        }
-        if (row.can_attach_cart === false) {
-          return (
-            <span
-              data-testid={`account-cart-badge-${row.id}`}
-              className="inline-flex items-center gap-1 rounded-md bg-red-50 px-2 py-0.5 text-[12px] font-semibold text-red-600"
-            >
-              <XCircle className="h-3.5 w-3.5" />
-              Khóa giỏ
-            </span>
-          )
-        }
-        return <span className="text-[12px] text-ink-muted">Chưa kiểm tra</span>
+        },
       },
-    },
-    {
-      id: 'perf',
-      header: 'Đơn 30d / Hoa hồng',
-      align: 'right',
-      cell: (row) => (
-        <div className="font-mono text-[12.5px] tabular-nums" data-testid={`account-perf-${row.id}`}>
-          {privacyMode ? (
-            <>
-              <div className="font-semibold text-ink-muted">•••</div>
-              <div className="text-[11.5px] text-ink-faint">Đã ẩn</div>
-            </>
-          ) : (
-            <>
-              <div className="font-semibold text-ink">{fmtInt(row.orders_30d)} đơn</div>
-              <div className="text-[11.5px] text-emerald-700">{fmtVnd(row.net_commission_30d)}</div>
-            </>
-          )}
-        </div>
-      ),
-    },
-    {
-      id: 'quota',
-      header: 'Đăng hôm nay',
-      align: 'right',
-      cell: (row) => (
-        <span className="font-mono text-[12.5px] font-medium text-ink tabular-nums">
-          {fmtInt(row.published_today)} / {fmtInt(row.daily_quota)}
-        </span>
-      ),
-    },
-    {
-      id: 'egress',
-      header: 'Chế độ mạng',
-      cell: (row) => (
-        <span
-          className={cn(
-            'inline-flex rounded-md px-2 py-0.5 text-[11.5px] font-medium',
-            row.egress_mode === 'proxy'
-              ? 'bg-amber-50 text-amber-800'
-              : 'bg-surface-subtle text-ink-secondary'
-          )}
-        >
-          {row.egress_mode === 'proxy' ? 'Proxy' : 'PC Tunnel'}
-        </span>
-      ),
-    },
-    {
-      id: 'enabled',
-      header: 'Bật/Tắt',
-      align: 'center',
-      cell: (row) => (
-        <Switch
-          checked={row.enabled}
-          onChange={(next) => void handleToggleEnabled(row, next)}
-          label={`Bật tài khoản ${row.name}`}
-        />
-      ),
-    },
-    {
-      id: 'actions',
-      header: '',
-      align: 'right',
-      width: '52px',
-      cell: (row) => (
-        <RowActionMenu
-          items={[
+      {
+        id: 'permissions',
+        header: 'Quyền',
+        width: privacyMode ? '20%' : '14%',
+        cell: (a) => (
+          <div className="flex min-w-0 flex-col gap-0.5 text-[12px]" data-testid={`account-cart-badge-${a.id}`}>
+            <span
+              className={cn(
+                'truncate font-medium',
+                a.can_post_video ? 'text-emerald-700' : 'text-red-600'
+              )}
+            >
+              {a.can_post_video ? '✓ Đăng video' : '✕ Đăng video'}
+            </span>
+            <span
+              className={cn(
+                'truncate font-medium',
+                a.can_attach_cart === true ? 'text-emerald-700' : 'text-red-600'
+              )}
+            >
+              {a.can_attach_cart === true ? '✓ Giỏ hàng' : '✕ Giỏ hàng'}
+            </span>
+          </div>
+        ),
+      },
+      {
+        id: 'network',
+        header: 'Proxy / IP',
+        width: privacyMode ? '20%' : '14%',
+        cell: (a) => (
+          <div
+            className="min-w-0 text-[12px]"
+            title={
+              a.egress_mode === 'proxy' && a.proxy_url
+                ? `${a.proxy_url}${a.proxy_ip ? ` · IP ${a.proxy_ip}` : ''}`
+                : a.proxy_ip || 'No proxy'
+            }
+          >
+            <div className="truncate font-medium text-ink-secondary">
+              {a.egress_mode === 'proxy' ? 'Proxy' : 'No proxy'}
+            </div>
+            <div className="truncate font-mono text-[11.5px] text-ink-muted tabular-nums">
+              {a.proxy_ip || '—'}
+            </div>
+          </div>
+        ),
+      },
+      ...(!privacyMode
+        ? [
             {
-              label: 'Xem chi tiết (5 tab)',
-              icon: <Eye className="h-3.5 w-3.5" />,
-              onClick: () => setDetailId(row.id),
+              id: 'videos',
+              header: 'Đơn / Video',
+              width: '12%',
+              sortValue: (a: ShopeeAccountRow) => a.orders_30d,
+              cell: (a: ShopeeAccountRow) => (
+                <div className="font-mono tabular-nums" data-testid={`account-perf-${a.id}`}>
+                  <div className="font-semibold text-ink">{fmtInt(a.orders_30d)} đơn</div>
+                  <div className="text-[11.5px] text-ink-muted">{fmtInt(a.channel_video_count)} video</div>
+                </div>
+              ),
             },
             {
-              label: 'Kiểm tra sống',
-              icon: <ShieldCheck className="h-3.5 w-3.5" />,
-              onClick: () => void handleCheckLive(row),
+              id: 'commission',
+              header: 'Hoa hồng',
+              width: '13%',
+              sortValue: (a: ShopeeAccountRow) => a.net_commission_30d,
+              cell: (a: ShopeeAccountRow) => (
+                <div className="font-mono tabular-nums">
+                  <div className="font-semibold text-emerald-700">{fmtVnd(a.net_commission_30d)}</div>
+                  <div className="text-[11.5px] text-ink-muted">GMV {fmtVnd(a.gmv_30d)}</div>
+                </div>
+              ),
             },
-            {
-              label: 'Đồng bộ tài khoản',
-              icon: <RefreshCw className="h-3.5 w-3.5" />,
-              onClick: () => void handleSync(row),
-            },
-            {
-              label: 'Chỉnh sửa',
-              icon: <Edit3 className="h-3.5 w-3.5" />,
-              onClick: () => openEdit(row),
-            },
-            {
-              label: 'Xóa tài khoản',
-              icon: <Trash2 className="h-3.5 w-3.5" />,
-              danger: true,
-              onClick: () => setDeleteTargets([row]),
-            },
-          ]}
-        />
-      ),
-    },
-  ]
+          ]
+        : []),
+      {
+        id: 'actions',
+        header: 'Thao tác',
+        align: 'center',
+        width: '92px',
+        cell: (a) => {
+          const isSyncing = Boolean(syncingIds[a.id])
+          return (
+            <div
+              className="flex items-center justify-center gap-1"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <Button
+                size="sm"
+                variant="ghost"
+                loading={isSyncing}
+                disabled={isSyncing}
+                title="Đồng bộ trạng thái & hiệu suất"
+                aria-label={`Đồng bộ ${a.name || a.username}`}
+                data-testid={`account-sync-btn-${a.id}`}
+                onClick={() => void handleSyncOne(a)}
+                className="w-8 px-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </Button>
+              <RowActionMenu
+                items={[
+                  {
+                    label: 'Chỉnh sửa',
+                    icon: <Edit3 className="h-3.5 w-3.5" />,
+                    onClick: () => openEdit(a),
+                  },
+                  {
+                    label: 'Xóa tài khoản',
+                    icon: <Trash2 className="h-3.5 w-3.5" />,
+                    danger: true,
+                    onClick: () => setDeleteTargetIds([a.id]),
+                  },
+                ]}
+              />
+            </div>
+          )
+        },
+      },
+    ],
+    [privacyMode, syncingIds, handleSyncOne, openEdit]
+  )
 
   return (
-    <div className="flex flex-col gap-4" data-testid="accounts-page">
+    <div className="flex flex-col gap-5 pb-10">
       <PageHeader
         title="Tài khoản Shopee"
-        subtitle={`Quản lý Cookie Mobile (SPC_ST), quyền Giỏ hàng / Khóa giỏ và hồ sơ thiết bị 3-Layer 76B cố định (${stats.total}/${normQuota.maxShopeeAccounts} acc).`}
+        count={accounts.length}
+        subtitle="Quản lý tài khoản Shopee, Cookie, Proxy và hiệu suất bán hàng."
         actions={
-          <div className="flex flex-wrap items-center gap-2">
+          <>
+            {!privacyMode && (
+              <div className="flex items-center gap-2 rounded-lg border border-line bg-surface px-3 py-1.5 text-[12.5px]">
+                <span className="text-ink-muted">Hoa hồng 30 ngày:</span>
+                <span className="font-mono font-semibold text-emerald-700 tabular-nums">
+                  {fmtVnd(stats.comm30)}
+                </span>
+              </div>
+            )}
             <Button
               variant="secondary"
-              size="sm"
-              data-testid="bulk-import"
+              data-testid="accounts-bulk-import-btn"
               onClick={() => openCreate('bulk')}
             >
-              <Upload className="h-3.5 w-3.5" />
-              Nhập hàng loạt
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              loading={accountsQuery.isFetching}
-              onClick={() => void qc.invalidateQueries({ queryKey: ACCOUNTS_QUERY_KEYS.list })}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Làm mới
+              <Upload className="h-3.5 w-3.5" /> Nhập hàng loạt
             </Button>
             <Button
               variant="primary"
-              size="sm"
               data-testid="accounts-add-btn"
               onClick={() => openCreate('single')}
             >
-              <Plus className="h-3.5 w-3.5" />
-              Thêm tài khoản
+              <Plus className="h-3.5 w-3.5" /> Thêm tài khoản
             </Button>
-          </div>
+          </>
         }
       />
 
-      <KpiStrip
-        items={[
-          {
-            label: 'Tổng tài khoản',
-            value: `${fmtInt(stats.total)} / ${fmtInt(normQuota.maxShopeeAccounts)}`,
-            sub: `Gói ${normQuota.displayName}`,
-          },
-          {
-            label: 'Cookie đang sống',
-            value: fmtInt(stats.live),
-            sub: stats.expired > 0 ? `${stats.expired} hết hạn` : 'Ổn định',
-            tone: stats.expired > 0 ? 'warning' : 'success',
-          },
-          {
-            label: 'Giỏ hàng / Khóa giỏ',
-            value: `${fmtInt(stats.canCart)} / ${fmtInt(stats.noCart)}`,
-            sub: 'Quyền gắn sản phẩm',
-            tone: stats.noCart > 0 ? 'warning' : 'neutral',
-          },
-          {
-            label: 'Hoa hồng thực nhận 30d',
-            value: privacyMode ? '•••' : fmtVnd(stats.comm30),
-            sub: privacyMode ? 'Chế độ riêng tư đang bật' : 'Tổng toàn bộ kênh',
-            tone: privacyMode ? 'neutral' : 'success',
-          },
-        ]}
-      />
+      {accountsQuery.isError && (
+        <div
+          data-testid="accounts-load-error"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-[13px] text-red-700"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>
+              Không thể tải danh sách tài khoản Shopee ({formatAccountApiError(accountsQuery.error)}).
+            </span>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => void accountsQuery.refetch()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Thử lại
+          </Button>
+        </div>
+      )}
 
       <SectionPanel
-        title="Danh sách tài khoản Shopee"
-        subtitle={`Hiển thị ${fmtInt(filtered.length)} / ${fmtInt(accounts.length)} tài khoản`}
-        toolbar={
-          <div className="flex flex-wrap items-center gap-2">
-            <SegmentedControl
-              value={filter}
-              onChange={(v) => setFilter(v)}
-              options={[
-                { value: 'ALL', label: `Tất cả (${stats.total})` },
-                { value: 'LIVE', label: `Sống (${stats.live})` },
-                { value: 'EXPIRED', label: `Hết hạn (${stats.expired})` },
-                { value: 'NO_CART', label: `Khóa giỏ (${stats.noCart})` },
-              ]}
-            />
-            <Select
-              aria-label="Lọc chế độ mạng"
-              value={egressFilter}
-              onChange={(e) => setEgressFilter(e.target.value as 'ALL' | 'pc_tunnel' | 'proxy')}
-              className="w-36"
+        selectionBar={
+          selectedIds.length > 0 ? (
+            <SelectionToolbar
+              count={selectedIds.length}
+              label="tài khoản"
+              onClear={() => setSelectedIds([])}
             >
-              <option value="ALL">Mọi mạng</option>
-              <option value="pc_tunnel">PC Tunnel</option>
-              <option value="proxy">Proxy</option>
-            </Select>
-            <div className="relative w-56">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-faint" />
+              <Button
+                size="sm"
+                variant="primary"
+                loading={bulkCheckMutation.isPending}
+                onClick={() => void handleBulkCheck()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Đồng bộ
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() => setDeleteTargetIds(selectedIds)}
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Xóa đã chọn
+              </Button>
+            </SelectionToolbar>
+          ) : undefined
+        }
+        toolbar={
+          <div className="flex w-full flex-wrap items-center gap-2 lg:flex-nowrap">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
               <Input
-                type="text"
                 data-testid="accounts-search-input"
-                placeholder="Tìm tên, UID, nhóm..."
-                className="pl-9"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
+                placeholder="Tìm tên tài khoản, @username, UID..."
+                className="pl-9"
               />
             </div>
+
+            <Select
+              data-testid="accounts-status-filter"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value as AccountFilter)}
+              className="w-44 shrink-0"
+            >
+              <option value="ALL">Tất cả ({accounts.length})</option>
+              <option value="LIVE">Hoạt động ({stats.live})</option>
+              <option value="EXPIRED">Hết hạn ({stats.expired})</option>
+              <option value="NO_CART">Không có giỏ ({stats.noCart})</option>
+            </Select>
+
+            <Select
+              data-testid="accounts-egress-filter"
+              value={egressFilter}
+              onChange={(e) => setEgressFilter(e.target.value as 'ALL' | 'pc_tunnel' | 'proxy')}
+              className="w-36 shrink-0"
+            >
+              <option value="ALL">Mạng / Proxy</option>
+              <option value="pc_tunnel">No proxy</option>
+              <option value="proxy">Có Proxy</option>
+            </Select>
+
+            <Button
+              variant="secondary"
+              disabled={!hasActiveFilters}
+              onClick={resetFilters}
+              className="shrink-0"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Đặt lại
+            </Button>
           </div>
         }
       >
-        <SelectionToolbar count={selectedIds.length} onClear={() => setSelectedIds([])}>
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="secondary"
-              data-testid="bulk-check"
-              loading={bulkCheckMutation.isPending}
-              onClick={() => void handleBulkCheck()}
-            >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Kiểm tra hàng loạt
-            </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              data-testid="bulk-delete"
-              onClick={() =>
-                setDeleteTargets(accounts.filter((a) => selectedIds.includes(a.id)))
-              }
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Xóa hàng loạt
-            </Button>
-          </div>
-        </SelectionToolbar>
-
         <DataTable
           columns={columns}
           data={filtered}
-          getRowId={(r) => r.id}
+          getRowId={(a) => a.id}
+          loading={accountsQuery.isPending}
           selectable
           selectedIds={selectedIds}
           onSelectedChange={setSelectedIds}
-          loading={accountsQuery.isPending}
-          emptyTitle="Chưa có tài khoản Shopee nào"
+          onRowClick={(a) => setDetailId(a.id)}
+          minWidth="920px"
+          emptyIcon={<Users className="h-5 w-5" />}
+          emptyTitle="Không tìm thấy tài khoản phù hợp"
+          emptyDetail="Thử xóa bộ lọc tìm kiếm hoặc thêm tài khoản Shopee mới để bắt đầu đăng tự động."
+          emptyAction={
+            <Button variant="primary" size="sm" onClick={() => openCreate('single')}>
+              <Plus className="h-3.5 w-3.5" /> Thêm tài khoản đầu tiên
+            </Button>
+          }
         />
       </SectionPanel>
 
@@ -524,7 +553,8 @@ export default function AccountsPage() {
         onOpenChange={setFormOpen}
         editing={editing}
         initialMode={formInitialMode}
-        defaultDailyQuota={normQuota.dailyPublishPerAccount}
+        defaultDailyQuota={defaultDailyQuota}
+        defaultPerfRange={defaultPerfRange}
       />
 
       <AccountDetailDrawer
@@ -536,18 +566,13 @@ export default function AccountsPage() {
       />
 
       <ConfirmDialog
-        open={Boolean(deleteTargets && deleteTargets.length > 0)}
+        open={Boolean(deleteTargetIds?.length)}
         onOpenChange={(open) => {
-          if (!open) setDeleteTargets(null)
+          if (!open) setDeleteTargetIds(null)
         }}
-        title={
-          deleteTargets && deleteTargets.length > 1
-            ? `Xóa ${deleteTargets.length} tài khoản Shopee?`
-            : `Xóa tài khoản "${deleteTargets?.[0]?.name || ''}"?`
-        }
-        description="Hành động này sẽ hủy toàn bộ lịch đăng bài đang chờ (QUEUED/SCHEDULED) của tài khoản và kích hoạt thời gian chờ (cooldown) 24 giờ trước khi người dùng khác có thể gắn lại UID Shopee này."
-        confirmLabel="Xác nhận xóa"
-        danger
+        title={`Xóa ${deleteTargetIds?.length || 0} tài khoản Shopee?`}
+        description="Xóa tài khoản khỏi phần mềm. Các video đã đăng trên Shopee vẫn được giữ nguyên."
+        confirmLabel="Xóa tài khoản"
         loading={deleteAccountMutation.isPending || bulkDeleteMutation.isPending}
         onConfirm={handleConfirmDelete}
       />

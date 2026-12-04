@@ -43,6 +43,7 @@ from app.schemas.library import (
     RefreshVideoUrlRequest,
     RefreshVideoUrlResponse,
 )
+from app.services.activity_log import log_activity, log_activity_batch
 from app.services.egress_client import TunnelHubProtocol
 from app.services.media_gc import (
     is_missing_local_asset_error,
@@ -50,6 +51,7 @@ from app.services.media_gc import (
     trigger_missing_asset_sync,
 )
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
+from app.services.task_tracker import enqueue_task, finish_task, upsert_task
 from app.services.tiktok_crawler import (
     MAX_PRODUCT_IMAGES,
     PLACEHOLDER_SHOP_ICON_SUBSTR,
@@ -467,6 +469,7 @@ async def _execute_desktop_download(
     realtime: RealtimeHub,
     target_machine_id: str | None = None,
     refresh_url: bool = False,
+    suppress_progress: bool = False,
 ) -> DownloadJob:
     """Dispatch `download` RPC to ShopeeVideo.exe (0 bytes MP4 on VPS) with 1-time `cdn_expired` auto-refresh retry."""
     play_url = video.play_url.strip()
@@ -498,11 +501,29 @@ async def _execute_desktop_download(
             await session.flush()
     await session.commit()
 
-    await realtime.emit(
-        user.id,
-        "download.progress",
-        {"job_id": str(job.id), "video_id": video.video_id, "status": "DOWNLOADING"},
-    )
+    if not suppress_progress:
+        vid_label = f"Tải MP4 #{str(video.video_id)[-6:]}"
+        await upsert_task(
+            user.id,
+            task_id=f"download_{video.video_id}",
+            kind="download",
+            label=vid_label,
+            status="running",
+            detail="Đang tải video MP4 về máy tính...",
+            progress=35,
+            realtime=realtime,
+        )
+        await realtime.emit(
+            user.id,
+            "download.progress",
+            {
+                "job_id": str(job.id),
+                "video_id": video.video_id,
+                "status": "DOWNLOADING",
+                "progress": 35,
+                "message": "Đang tải video MP4 về máy tính...",
+            },
+        )
 
     asset_id = _sanitize_asset_id(f"src_{video.video_id}")
     rpc_payload: dict[str, Any] = {
@@ -526,17 +547,30 @@ async def _execute_desktop_download(
         first_err = str(exc)
         if not refresh_url and _is_cdn_expired_error(first_err):
             # M3: Auto-refresh 2-tier (Tier 1 first, escalate Tier 2 if needed) and retry download ONCE with new message_id
-            await realtime.emit(
-                user.id,
-                "download.progress",
-                {
-                    "job_id": str(job.id),
-                    "video_id": video.video_id,
-                    "status": "DOWNLOADING",
-                    "stage": "refreshing_url",
-                    "message": "Link tải MP4 đã hết hạn (~6 giờ) — đang tự động đổi link mới và tải lại...",
-                },
-            )
+            if not suppress_progress:
+                refresh_msg = "Link tải MP4 đã hết hạn (~6 giờ) — đang tự động đổi link mới và tải lại..."
+                await upsert_task(
+                    user.id,
+                    task_id=f"download_{video.video_id}",
+                    kind="download",
+                    label=f"Tải MP4 #{str(video.video_id)[-6:]}",
+                    status="running",
+                    detail=refresh_msg,
+                    progress=45,
+                    realtime=realtime,
+                )
+                await realtime.emit(
+                    user.id,
+                    "download.progress",
+                    {
+                        "job_id": str(job.id),
+                        "video_id": video.video_id,
+                        "status": "DOWNLOADING",
+                        "progress": 45,
+                        "stage": "refreshing_url",
+                        "message": refresh_msg,
+                    },
+                )
             try:
                 new_play_url, _, new_tt_chain, _, _, _ = await _refresh_video_play_url(
                     session,
@@ -578,11 +612,28 @@ async def _execute_desktop_download(
                         await session.flush()
                         job = db_job
                 await session.commit()
-                await realtime.emit(
-                    user.id,
-                    "download.progress",
-                    {"job_id": str(job.id), "video_id": video.video_id, "status": "FAILED", "error": err_msg},
-                )
+                if not suppress_progress:
+                    await finish_task(
+                        user.id,
+                        task_id=f"download_{video.video_id}",
+                        kind="download",
+                        label=f"Tải MP4 #{str(video.video_id)[-6:]}",
+                        status="error",
+                        detail=err_msg,
+                        realtime=realtime,
+                    )
+                    await realtime.emit(
+                        user.id,
+                        "download.progress",
+                        {
+                            "job_id": str(job.id),
+                            "video_id": video.video_id,
+                            "status": "FAILED",
+                            "progress": 100,
+                            "error": err_msg,
+                            "message": err_msg,
+                        },
+                    )
                 return job
         else:
             err_msg = first_err[:500]
@@ -595,11 +646,28 @@ async def _execute_desktop_download(
                     await session.flush()
                     job = db_job
             await session.commit()
-            await realtime.emit(
-                user.id,
-                "download.progress",
-                {"job_id": str(job.id), "video_id": video.video_id, "status": "FAILED", "error": err_msg},
-            )
+            if not suppress_progress:
+                await finish_task(
+                    user.id,
+                    task_id=f"download_{video.video_id}",
+                    kind="download",
+                    label=f"Tải MP4 #{str(video.video_id)[-6:]}",
+                    status="error",
+                    detail=err_msg,
+                    realtime=realtime,
+                )
+                await realtime.emit(
+                    user.id,
+                    "download.progress",
+                    {
+                        "job_id": str(job.id),
+                        "video_id": video.video_id,
+                        "status": "FAILED",
+                        "progress": 100,
+                        "error": err_msg,
+                        "message": err_msg,
+                    },
+                )
             return job
 
     raw_data = rpc_res.get("data")
@@ -676,18 +744,30 @@ async def _execute_desktop_download(
             job = db_job
     await session.commit()
 
-    await realtime.emit(
-        user.id,
-        "download.progress",
-        {
-            "job_id": str(job.id),
-            "video_id": video.video_id,
-            "status": "COMPLETED",
-            "asset_id": out_asset_id,
-            "device_machine_id": machine_id,
-            "byte_size": byte_size,
-        },
-    )
+    if not suppress_progress:
+        await finish_task(
+            user.id,
+            task_id=f"download_{video.video_id}",
+            kind="download",
+            label=f"Tải MP4 #{str(video.video_id)[-6:]}",
+            status="done",
+            detail="Đã tải xong video MP4 về máy tính.",
+            realtime=realtime,
+        )
+        await realtime.emit(
+            user.id,
+            "download.progress",
+            {
+                "job_id": str(job.id),
+                "video_id": video.video_id,
+                "status": "COMPLETED",
+                "progress": 100,
+                "message": "Đã tải xong video MP4 về máy tính.",
+                "asset_id": out_asset_id,
+                "device_machine_id": machine_id,
+                "byte_size": byte_size,
+            },
+        )
     return job
 
 
@@ -764,6 +844,8 @@ async def list_library_videos(
                 .where(TiktokVideoProduct.user_id == user.id)
             )
             stmt = stmt.where(TiktokVideo.has_shop_product.is_(True), ~TiktokVideo.video_id.in_(mapped_vids))
+        elif map_filter == "no_products":
+            stmt = stmt.where(TiktokVideo.has_shop_product.is_(False))
 
         if search.strip():
             q = f"%{search.strip().lower()}%"
@@ -874,7 +956,7 @@ async def list_library_videos(
             description=v.description,
             duration_sec=int(v.duration_sec),
             cover_url=v.cover_url,
-            play_url=v.play_url,
+            has_playable_url=bool((v.play_url or "").strip() or (v.play_api_url or "").strip()),
             views=int(v.views),
             likes=int(v.likes),
             comments=int(v.comments),
@@ -903,6 +985,7 @@ async def list_library_videos(
 
 
 @router.post("/library/videos/{video_id}/refresh", response_model=RefreshVideoUrlResponse)
+@router.post("/library/videos/{video_id}/refresh-url", response_model=RefreshVideoUrlResponse)
 async def refresh_library_video_url(
     video_id: str,
     body: RefreshVideoUrlRequest | None = None,
@@ -926,19 +1009,31 @@ async def refresh_library_video_url(
                 ch_handle = ch.handle
     await session.commit()
 
-    outcome = await _refresh_video_play_url_detailed(
-        session,
-        user,
-        video,
-        channel_handle=ch_handle,
-        crawler=crawler,
-        target_machine_id=req.target_machine_id,
-        force_page_refetch=req.force_page_refetch,
-    )
+    uid = user.id
+    vid_str = str(video.video_id)
+    try:
+        outcome = await _refresh_video_play_url_detailed(
+            session,
+            user,
+            video,
+            channel_handle=ch_handle,
+            crawler=crawler,
+            target_machine_id=req.target_machine_id,
+            force_page_refetch=req.force_page_refetch,
+        )
+    except Exception as exc:
+        await log_activity(
+            uid,
+            area="download",
+            level="ERROR",
+            action_status="DOWNLOAD_FAILED",
+            message=f"Làm mới link tải video thất bại: {exc}",
+            video_id=vid_str,
+        )
+        raise
     return RefreshVideoUrlResponse(
         video_id=str(video.video_id),
-        play_url=outcome.play_url,
-        play_api_url=outcome.play_api_url,
+        has_playable_url=bool((outcome.play_url or "").strip()),
         http_status=outcome.http_status,
         followed_redirects=False,
         cover_url=outcome.cover_url,
@@ -1025,10 +1120,12 @@ async def create_downloads(
         dl_conc = await _load_download_max_concurrency(session, user.id)
     await session.commit()
 
-    async def _process_one(work_session: AsyncSession, vid_id: str) -> DownloadJobItem:
-        async with with_tenant_tx(work_session, user.id):
+    # Pre-validate & pre-enqueue all DownloadJobs as QUEUED so the Progress Tray shows real waiting items
+    prepared: list[tuple[uuid.UUID, str, str]] = []
+    async with with_tenant_tx(session, user.id):
+        for vid_id in vid_ids:
             video = (
-                await work_session.execute(
+                await session.execute(
                     select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == vid_id)
                 )
             ).scalar_one_or_none()
@@ -1041,7 +1138,7 @@ async def create_downloads(
                 )
             ch_handle = ""
             if video.channel_id is not None:
-                ch = await work_session.get(TiktokChannel, video.channel_id)
+                ch = await session.get(TiktokChannel, video.channel_id)
                 if ch is not None:
                     ch_handle = ch.handle
             job = DownloadJob(
@@ -1050,9 +1147,52 @@ async def create_downloads(
                 device_machine_id=body.target_machine_id or "",
                 status="QUEUED",
             )
-            work_session.add(job)
-            await work_session.flush()
-            await work_session.refresh(job)
+            session.add(job)
+            await session.flush()
+            prepared.append((job.id, str(video.video_id), ch_handle))
+    await session.commit()
+
+    uid = user.id
+    if len(prepared) > 1:
+        q_msg = f"Đang xếp hàng chờ luồng tải (tối đa {dl_conc} cùng lúc)..."
+        for job_id_val, vid_str, _ in prepared:
+            await enqueue_task(
+                uid,
+                task_id=f"download_{vid_str}",
+                kind="download",
+                label=f"Tải MP4 #{vid_str[-6:]}",
+                detail=q_msg,
+                realtime=realtime,
+            )
+            await realtime.emit(
+                uid,
+                "download.progress",
+                {
+                    "job_id": str(job_id_val),
+                    "video_id": vid_str,
+                    "status": "QUEUED",
+                    "progress": 0,
+                    "message": q_msg,
+                },
+            )
+
+    finished_jids: set[uuid.UUID] = set()
+
+    async def _process_one(work_session: AsyncSession, job_id_val: uuid.UUID, vid_id: str, ch_handle: str) -> DownloadJobItem:
+        async with with_tenant_tx(work_session, uid):
+            job = await work_session.get(DownloadJob, job_id_val)
+            video = (
+                await work_session.execute(
+                    select(TiktokVideo).where(TiktokVideo.user_id == uid, TiktokVideo.video_id == vid_id)
+                )
+            ).scalar_one_or_none()
+            if job is None or video is None:
+                raise AppError(
+                    status_code=404,
+                    code=ErrorCode.NOT_FOUND,
+                    message=f"Không tìm thấy video {vid_id}.",
+                    details={"video_id": vid_id},
+                )
         await work_session.commit()
 
         final_job = await _execute_desktop_download(
@@ -1067,22 +1207,96 @@ async def create_downloads(
             target_machine_id=body.target_machine_id,
             refresh_url=body.refresh_url,
         )
+        finished_jids.add(job_id_val)
         return _serialize_download_job(final_job)
 
-    if len(vid_ids) <= 1 or dl_conc <= 1:
-        jobs_out = [await _process_one(session, vid_id) for vid_id in vid_ids]
-    else:
-        sem = asyncio.Semaphore(dl_conc)
-        factory = get_session_factory()
+    try:
+        if len(prepared) <= 1 or dl_conc <= 1:
+            jobs_out = [await _process_one(session, jid, vid_id, ch_h) for jid, vid_id, ch_h in prepared]
+        else:
+            sem = asyncio.Semaphore(dl_conc)
+            factory = get_session_factory()
 
-        async def _worker(vid_id: str) -> DownloadJobItem:
-            async with sem, factory() as worker_session:
-                return await _process_one(worker_session, vid_id)
+            async def _worker(jid: uuid.UUID, vid_id: str, ch_h: str) -> DownloadJobItem:
+                async with sem, factory() as worker_session:
+                    return await _process_one(worker_session, jid, vid_id, ch_h)
 
-        jobs_out = list(await asyncio.gather(*(_worker(v) for v in vid_ids)))
+            jobs_out = list(await asyncio.gather(*(_worker(jid, vid_id, ch_h) for jid, vid_id, ch_h in prepared)))
+    finally:
+        # Ensure no pre-created QUEUED DownloadJob is ever stranded in DB or TaskTracker on early abort
+        orphans = [(jid, vid_str) for jid, vid_str, _ in prepared if jid not in finished_jids]
+        if orphans:
+            cleanup_factory = get_session_factory()
+            now_abort = datetime.now(UTC)
+            with contextlib.suppress(Exception):
+                async with cleanup_factory() as cleanup_session:
+                    async with with_tenant_tx(cleanup_session, uid):
+                        for ojid, _ in orphans:
+                            db_orphan = await cleanup_session.get(DownloadJob, ojid)
+                            if db_orphan is not None and db_orphan.status in ("QUEUED", "DOWNLOADING"):
+                                db_orphan.status = "FAILED"
+                                db_orphan.error = "DOWNLOAD_ABORTED"
+                                db_orphan.updated_at = now_abort
+                        await cleanup_session.flush()
+                    if cleanup_session.in_transaction():
+                        await cleanup_session.commit()
+            for _, ovid in orphans:
+                await finish_task(
+                    uid,
+                    task_id=f"download_{ovid}",
+                    kind="download",
+                    label=f"Tải MP4 #{ovid[-6:]}",
+                    status="error",
+                    detail="Tải video MP4 bị gián đoạn trước khi hoàn tất.",
+                    realtime=realtime,
+                )
 
     completed = sum(1 for j in jobs_out if j.status == "COMPLETED")
     failed = len(jobs_out) - completed
+    is_batch = len(jobs_out) > 1
+    if is_batch:
+        lvl = "SUCCESS" if failed == 0 else ("ERROR" if completed == 0 else "WARNING")
+        item_errs = [
+            {
+                "action_status": "DOWNLOAD_FAILED",
+                "message": f"Tải video MP4 thất bại: {item.error or 'Không xác định.'}",
+                "video_id": item.video_id,
+                "job_id": item.id,
+            }
+            for item in jobs_out
+            if item.status != "COMPLETED"
+        ]
+        await log_activity_batch(
+            uid,
+            area="download",
+            summary_level=lvl,
+            summary_action_status="DOWNLOADED" if completed > 0 else "DOWNLOAD_FAILED",
+            summary_message=f"Tải hàng loạt {len(jobs_out)} video MP4: {completed} thành công, {failed} lỗi.",
+            item_errors=item_errs,
+            realtime=realtime,
+        )
+    elif completed == 1:
+        await log_activity(
+            uid,
+            area="download",
+            level="SUCCESS",
+            action_status="DOWNLOADED",
+            message="Đã tải video MP4 về máy tính thành công.",
+            video_id=jobs_out[0].video_id,
+            job_id=uuid.UUID(jobs_out[0].id),
+            realtime=realtime,
+        )
+    elif len(jobs_out) == 1:
+        await log_activity(
+            uid,
+            area="download",
+            level="ERROR",
+            action_status="DOWNLOAD_FAILED",
+            message=f"Tải video MP4 thất bại: {jobs_out[0].error or 'Không xác định.'}",
+            video_id=jobs_out[0].video_id,
+            job_id=uuid.UUID(jobs_out[0].id),
+            realtime=realtime,
+        )
     return CreateDownloadsResponse(jobs=jobs_out, completed=completed, failed=failed)
 
 
@@ -1130,6 +1344,28 @@ async def retry_download(
         target_machine_id=job.device_machine_id or None,
         refresh_url=True,
     )
+    if final_job.status == "COMPLETED":
+        await log_activity(
+            user.id,
+            area="download",
+            level="SUCCESS",
+            action_status="DOWNLOADED",
+            message="Tải lại video MP4 về máy tính thành công.",
+            video_id=str(final_job.video_id),
+            job_id=final_job.id,
+            realtime=realtime,
+        )
+    else:
+        await log_activity(
+            user.id,
+            area="download",
+            level="ERROR",
+            action_status="DOWNLOAD_FAILED",
+            message=f"Tải lại video MP4 thất bại: {final_job.error or 'Không xác định.'}",
+            video_id=str(final_job.video_id),
+            job_id=final_job.id,
+            realtime=realtime,
+        )
     return _serialize_download_job(final_job)
 
 
@@ -1164,340 +1400,434 @@ async def pipeline_quick_run(
                 ch_handle = ch.handle
     await session.commit()
 
+    uid = user.id
+    vid_str = str(video.video_id)
     await realtime.emit(
-        user.id,
+        uid,
         "pipeline.progress",
-        {"video_id": video.video_id, "step": "START", "status": "RUNNING"},
+        {
+            "video_id": vid_str,
+            "step": "START",
+            "stage": "downloading" if (video.local_status == "REMOTE" or not video.asset_id) else "mixing",
+            "status": "RUNNING",
+            "progress": 15,
+            "message": "Đang bắt đầu chạy nhanh quy trình video...",
+        },
     )
-
-    # Step 1: Download if REMOTE
-    if video.local_status == "REMOTE" or not video.asset_id:
-        async with with_tenant_tx(session, user.id):
-            dl_job = DownloadJob(
-                user_id=user.id,
-                video_id=video.video_id,
-                device_machine_id=body.target_machine_id or "",
-                status="QUEUED",
-            )
-            session.add(dl_job)
-            await session.flush()
-            await session.refresh(dl_job)
-        await session.commit()
-
-        done_dl = await _execute_desktop_download(
-            session,
-            user,
-            dl_job,
-            video,
-            channel_handle=ch_handle,
-            crawler=crawler,
-            tunnel=tunnel,
-            realtime=realtime,
-            target_machine_id=body.target_machine_id,
-        )
-        download_job_id = str(done_dl.id)
-        if done_dl.status != "COMPLETED":
-            raise AppError(
-                status_code=502,
-                code="DOWNLOAD_FAILED",
-                message=f"Tải video về PC thất bại: {done_dl.error}",
-                details={"download_job_id": download_job_id},
-            )
-        steps_completed.append("download")
-
-    # Reload video
-    async with with_tenant_tx(session, user.id):
-        video = (
-            await session.execute(
-                select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == body.video_id)
-            )
-        ).scalar_one()
-    await session.commit()
-
-    # Step 2: Mix if preset_id provided
-    if body.preset_id:
-        pid = _parse_uuid(body.preset_id, "preset_id")
-        async with with_tenant_tx(session, user.id):
-            preset = (
-                await session.execute(
-                    select(MixPreset).where(MixPreset.id == pid, MixPreset.user_id == user.id)
-                )
-            ).scalar_one_or_none()
-            if preset is None:
-                raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy preset mix.")
-            source_asset = (
-                await session.execute(
-                    select(MediaAsset)
-                    .where(
-                        MediaAsset.user_id == user.id,
-                        MediaAsset.asset_id == video.asset_id,
-                        MediaAsset.kind == "SOURCE",
-                    )
-                    .order_by(MediaAsset.created_at.desc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if source_asset is None:
-                raise AppError(
-                    status_code=409,
-                    code=ErrorCode.ASSET_NOT_DOWNLOADED,
-                    message="Video chưa được tải về máy tính (không có SOURCE asset).",
-                    details={"video_id": video.video_id},
-                )
-            target_mid = source_asset.device_machine_id
-            rjob = RenderJob(
-                user_id=user.id,
-                video_id=video.video_id,
-                preset_id=preset.id,
-                device_machine_id=target_mid,
-                status="RUNNING",
-            )
-            session.add(rjob)
-            await session.flush()
-            await session.refresh(rjob)
-        await session.commit()
-
-        dst_asset_id = _sanitize_asset_id(f"rnd_{rjob.id.hex[:16]}")
-        try:
-            rpc_res = await tunnel.dispatch(
-                user_id=user.id,
-                action="mix",
-                payload={
-                    "src_asset_id": source_asset.asset_id,
-                    "dst_asset_id": dst_asset_id,
-                    "options": to_go_mix_options(preset.params_json),
-                },
-                target_machine_id=target_mid,
-                timeout_sec=300.0,
-            )
-        except Exception as exc:
-            err_msg = str(exc)[:500]
+    current_area = "download"
+    await upsert_task(
+        uid,
+        task_id=f"pipeline_{vid_str}",
+        kind="pipeline",
+        label=f"Chạy nhanh #{vid_str[-6:]}",
+        status="running",
+        detail="Đang bắt đầu chạy nhanh quy trình video...",
+        progress=15,
+        realtime=realtime,
+    )
+    try:
+        # Step 1: Download if REMOTE
+        if video.local_status == "REMOTE" or not video.asset_id:
+            current_area = "download"
             async with with_tenant_tx(session, user.id):
+                dl_job = DownloadJob(
+                    user_id=user.id,
+                    video_id=video.video_id,
+                    device_machine_id=body.target_machine_id or "",
+                    status="QUEUED",
+                )
+                session.add(dl_job)
+                await session.flush()
+                await session.refresh(dl_job)
+            await session.commit()
+
+            done_dl = await _execute_desktop_download(
+                session,
+                user,
+                dl_job,
+                video,
+                channel_handle=ch_handle,
+                crawler=crawler,
+                tunnel=tunnel,
+                realtime=realtime,
+                target_machine_id=body.target_machine_id,
+                suppress_progress=True,
+            )
+            download_job_id = str(done_dl.id)
+            if done_dl.status != "COMPLETED":
+                raise AppError(
+                    status_code=502,
+                    code="DOWNLOAD_FAILED",
+                    message=f"Tải video về PC thất bại: {done_dl.error}",
+                    details={"download_job_id": download_job_id},
+                )
+            steps_completed.append("download")
+
+        # Reload video
+        async with with_tenant_tx(session, user.id):
+            video = (
+                await session.execute(
+                    select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == body.video_id)
+                )
+            ).scalar_one()
+        await session.commit()
+
+        # Step 2: Mix if preset_id provided
+        if body.preset_id:
+            current_area = "mix"
+            pid = _parse_uuid(body.preset_id, "preset_id")
+            async with with_tenant_tx(session, user.id):
+                preset = (
+                    await session.execute(
+                        select(MixPreset).where(MixPreset.id == pid, MixPreset.user_id == user.id)
+                    )
+                ).scalar_one_or_none()
+                if preset is None:
+                    raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy preset mix.")
+                source_asset = (
+                    await session.execute(
+                        select(MediaAsset)
+                        .where(
+                            MediaAsset.user_id == user.id,
+                            MediaAsset.asset_id == video.asset_id,
+                            MediaAsset.kind == "SOURCE",
+                        )
+                        .order_by(MediaAsset.created_at.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if source_asset is None:
+                    raise AppError(
+                        status_code=409,
+                        code=ErrorCode.ASSET_NOT_DOWNLOADED,
+                        message="Video chưa được tải về máy tính (không có SOURCE asset).",
+                        details={"video_id": video.video_id},
+                    )
+                target_mid = source_asset.device_machine_id
+                rjob = RenderJob(
+                    user_id=user.id,
+                    video_id=video.video_id,
+                    preset_id=preset.id,
+                    device_machine_id=target_mid,
+                    status="RUNNING",
+                )
+                session.add(rjob)
+                await session.flush()
+                await session.refresh(rjob)
+            await session.commit()
+
+            await realtime.emit(
+                user.id,
+                "pipeline.progress",
+                {
+                    "video_id": video.video_id,
+                    "step": "MIX",
+                    "stage": "mixing",
+                    "status": "RUNNING",
+                    "progress": 60,
+                    "message": f"Đang Mix video bằng mẫu {preset.name}...",
+                },
+            )
+
+            dst_asset_id = _sanitize_asset_id(f"rnd_{rjob.id.hex[:16]}")
+            try:
+                rpc_res = await tunnel.dispatch(
+                    user_id=user.id,
+                    action="mix",
+                    payload={
+                        "src_asset_id": source_asset.asset_id,
+                        "dst_asset_id": dst_asset_id,
+                        "options": to_go_mix_options(preset.params_json),
+                    },
+                    target_machine_id=target_mid,
+                    timeout_sec=300.0,
+                )
+            except Exception as exc:
+                err_msg = str(exc)[:500]
+                async with with_tenant_tx(session, user.id):
+                    db_rjob = await session.get(RenderJob, rjob.id)
+                    if db_rjob is not None:
+                        db_rjob.status = "FAILED"
+                        db_rjob.error = err_msg
+                        db_rjob.updated_at = datetime.now(UTC)
+                    db_vid = (
+                        await session.execute(
+                            select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == video.video_id)
+                        )
+                    ).scalar_one_or_none()
+                    if db_vid is not None:
+                        db_vid.mix_status = "FAILED"
+                        db_vid.updated_at = datetime.now(UTC)
+                    await session.flush()
+                await session.commit()
+                if is_missing_local_asset_error(err_msg):
+                    await trigger_missing_asset_sync(
+                        tunnel,
+                        user_id=user.id,
+                        machine_id=target_mid,
+                        realtime_hub=realtime,
+                    )
+                    raise AppError(
+                        status_code=409,
+                        code="LOCAL_ASSET_MISSING",
+                        message=f"Tệp nguồn cục bộ trên PC không còn tồn tại ({err_msg}). Đã đồng bộ lại trạng thái thư viện.",
+                        details={"render_job_id": str(rjob.id)},
+                    ) from exc
+                raise AppError(
+                    status_code=502,
+                    code="MIX_FAILED",
+                    message=f"Mix video trên PC thất bại: {err_msg}",
+                    details={"render_job_id": str(rjob.id)},
+                ) from exc
+
+            raw_mix_data = rpc_res.get("data")
+            data: dict[str, Any] = raw_mix_data if isinstance(raw_mix_data, dict) else rpc_res
+            out_asset_id = str(data.get("asset_id") or data.get("output_asset_id") or dst_asset_id).strip()
+            mix_byte_size = int(data.get("file_size") or data.get("byte_size") or 0)
+            done_at = datetime.now(UTC)
+
+            async with with_tenant_tx(session, user.id):
+                await session.execute(
+                    pg_insert(MediaAsset)
+                    .values(
+                        user_id=user.id,
+                        asset_id=out_asset_id,
+                        kind="RENDER",
+                        device_machine_id=target_mid,
+                        byte_size=mix_byte_size,
+                        md5=str(data.get("md5") or ""),
+                        sha256=str(data.get("sha256") or ""),
+                        duration_ms=int(data.get("duration_ms") or 0),
+                        width=int(data.get("width") or 0),
+                        height=int(data.get("height") or 0),
+                        created_at=done_at,
+                    )
+                    .on_conflict_do_update(
+                        index_elements=["user_id", "device_machine_id", "asset_id"],
+                        set_={"kind": "RENDER", "byte_size": mix_byte_size},
+                    )
+                )
                 db_rjob = await session.get(RenderJob, rjob.id)
                 if db_rjob is not None:
-                    db_rjob.status = "FAILED"
-                    db_rjob.error = err_msg
-                    db_rjob.updated_at = datetime.now(UTC)
+                    db_rjob.status = "COMPLETED"
+                    db_rjob.output_asset_id = out_asset_id
+                    db_rjob.byte_size = mix_byte_size
+                    db_rjob.duration_ms = int(data.get("duration_ms") or 0)
+                    db_rjob.updated_at = done_at
                 db_vid = (
                     await session.execute(
                         select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == video.video_id)
                     )
-                ).scalar_one_or_none()
-                if db_vid is not None:
-                    db_vid.mix_status = "FAILED"
-                    db_vid.updated_at = datetime.now(UTC)
+                ).scalar_one()
+                db_vid.local_status = "MIXED"
+                db_vid.mix_status = "MIXED"
+                db_vid.latest_render_id = rjob.id
+                db_vid.latest_render_asset_id = out_asset_id
+                db_vid.last_preset_name = preset.name
+                db_vid.updated_at = done_at
+                video = db_vid
                 await session.flush()
             await session.commit()
-            if is_missing_local_asset_error(err_msg):
-                await trigger_missing_asset_sync(
-                    tunnel,
-                    user_id=user.id,
-                    machine_id=target_mid,
-                    realtime_hub=realtime,
+            with contextlib.suppress(Exception):
+                await prune_superseded_renders(
+                    session,
+                    user.id,
+                    video_id=video.video_id,
+                    keep_asset_id=out_asset_id,
+                    tunnel=tunnel,
                 )
-                raise AppError(
-                    status_code=409,
-                    code="LOCAL_ASSET_MISSING",
-                    message=f"Tệp nguồn cục bộ trên PC không còn tồn tại ({err_msg}). Đã đồng bộ lại trạng thái thư viện.",
-                    details={"render_job_id": str(rjob.id)},
-                ) from exc
-            raise AppError(
-                status_code=502,
-                code="MIX_FAILED",
-                message=f"Mix video trên PC thất bại: {err_msg}",
-                details={"render_job_id": str(rjob.id)},
-            ) from exc
+            render_job_id = str(rjob.id)
+            steps_completed.append("mix")
 
-        raw_mix_data = rpc_res.get("data")
-        data: dict[str, Any] = raw_mix_data if isinstance(raw_mix_data, dict) else rpc_res
-        out_asset_id = str(data.get("asset_id") or data.get("output_asset_id") or dst_asset_id).strip()
-        mix_byte_size = int(data.get("file_size") or data.get("byte_size") or 0)
-        done_at = datetime.now(UTC)
+        # Step 3: Create / Schedule PublishJob if account_id provided
+        if body.account_id:
+            current_area = "publish"
+            acc_id = _parse_uuid(body.account_id, "account_id")
+            now_utc = datetime.now(UTC)
+            sched_at = body.scheduled_at or now_utc
+            target_date = vn_date_of(sched_at) if body.scheduled_at else vn_today()
+            enqueue_immediate = body.scheduled_at is None
 
-        async with with_tenant_tx(session, user.id):
-            await session.execute(
-                pg_insert(MediaAsset)
-                .values(
-                    user_id=user.id,
-                    asset_id=out_asset_id,
-                    kind="RENDER",
-                    device_machine_id=target_mid,
-                    byte_size=mix_byte_size,
-                    md5=str(data.get("md5") or ""),
-                    sha256=str(data.get("sha256") or ""),
-                    duration_ms=int(data.get("duration_ms") or 0),
-                    width=int(data.get("width") or 0),
-                    height=int(data.get("height") or 0),
-                    created_at=done_at,
+            if session.in_transaction():
+                await session.commit()
+
+            async with with_tenant_tx(session, user.id):
+                acc = (
+                    await session.execute(
+                        select(ShopeeAccount).where(
+                            ShopeeAccount.id == acc_id,
+                            ShopeeAccount.user_id == user.id,
+                            ShopeeAccount.archived_at.is_(None),
+                        )
+                    )
+                ).scalar_one_or_none()
+                if acc is None:
+                    raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy tài khoản Shopee.")
+
+                setting_quota_raw = (
+                    await session.execute(
+                        select(UserSetting.value_json).where(
+                            UserSetting.user_id == user.id,
+                            UserSetting.key == "publish.default_daily_quota",
+                        )
+                    )
+                ).scalar_one_or_none()
+                user_setting_quota = (
+                    int(setting_quota_raw) if isinstance(setting_quota_raw, int) and setting_quota_raw > 0 else None
                 )
-                .on_conflict_do_update(
-                    index_elements=["user_id", "device_machine_id", "asset_id"],
-                    set_={"kind": "RENDER", "byte_size": mix_byte_size},
-                )
-            )
-            db_rjob = await session.get(RenderJob, rjob.id)
-            if db_rjob is not None:
-                db_rjob.status = "COMPLETED"
-                db_rjob.output_asset_id = out_asset_id
-                db_rjob.byte_size = mix_byte_size
-                db_rjob.duration_ms = int(data.get("duration_ms") or 0)
-                db_rjob.updated_at = done_at
-            db_vid = (
+
                 await session.execute(
-                    select(TiktokVideo).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == video.video_id)
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                    {"lock_key": f"pub_quota:{acc.id}:{target_date.isoformat()}"},
                 )
-            ).scalar_one()
-            db_vid.local_status = "MIXED"
-            db_vid.mix_status = "MIXED"
-            db_vid.latest_render_id = rjob.id
-            db_vid.latest_render_asset_id = out_asset_id
-            db_vid.last_preset_name = preset.name
-            db_vid.updated_at = done_at
-            video = db_vid
-            await session.flush()
-        await session.commit()
-        with contextlib.suppress(Exception):
-            await prune_superseded_renders(
-                session,
-                user.id,
-                video_id=video.video_id,
-                keep_asset_id=out_asset_id,
-                tunnel=tunnel,
-            )
-        render_job_id = str(rjob.id)
-        steps_completed.append("mix")
+                _, _, target_date = await quota_guard.check_publish_quota_for_date(
+                    session,
+                    user,
+                    acc.id,
+                    sched_at,
+                    account_daily_quota=acc.daily_quota,
+                    user_setting_daily_quota=user_setting_quota,
+                )
 
-    # Step 3: Create / Schedule PublishJob if account_id provided
-    if body.account_id:
-        acc_id = _parse_uuid(body.account_id, "account_id")
-        now_utc = datetime.now(UTC)
-        sched_at = body.scheduled_at or now_utc
-        target_date = vn_date_of(sched_at) if body.scheduled_at else vn_today()
-        enqueue_immediate = body.scheduled_at is None
+                # Gather confirmed matched Shopee products for this video
+                matched_rows = (
+                    await session.execute(
+                        select(ShopeeProduct)
+                        .join(ProductMatch, ProductMatch.shopee_product_id == ShopeeProduct.id)
+                        .join(TiktokProduct, TiktokProduct.id == ProductMatch.tiktok_product_id)
+                        .join(
+                            TiktokVideoProduct,
+                            (TiktokVideoProduct.user_id == TiktokProduct.user_id)
+                            & (TiktokVideoProduct.product_id == TiktokProduct.product_id),
+                        )
+                        .where(
+                            TiktokVideoProduct.user_id == user.id,
+                            TiktokVideoProduct.video_id == video.video_id,
+                            ProductMatch.status == "CONFIRMED",
+                        )
+                        .limit(5)
+                    )
+                ).scalars().all()
+                products_json: list[dict[str, Any]] = [
+                    {
+                        "item_id": str(sp.item_id),
+                        "shop_id": str(sp.shop_id),
+                        "title": sp.title,
+                        "price_vnd": int(sp.price_vnd),
+                        "comm_rate": float(sp.comm_rate),
+                    }
+                    for sp in matched_rows
+                ]
 
-        if session.in_transaction():
+                pjob = PublishJob(
+                    user_id=user.id,
+                    idempotency_key=f"quickrun:{video.video_id}:{acc.id}:{uuid.uuid4().hex[:8]}",
+                    account_id=acc.id,
+                    tiktok_video_id=video.video_id,
+                    local_asset_id=video.latest_render_asset_id or video.asset_id,
+                    caption=(body.caption.strip() or video.description[:150]),
+                    shopee_products_json=products_json,
+                    status="SCHEDULED",
+                    checkpoint="QUEUED",
+                    target_date=target_date,
+                    scheduled_at=sched_at,
+                )
+                session.add(pjob)
+                await session.flush()
+                session.add(
+                    PublishJobTransition(
+                        user_id=user.id,
+                        job_id=pjob.id,
+                        from_status="",
+                        to_status="SCHEDULED",
+                        checkpoint="QUEUED",
+                        note=f"Created via pipeline/quick-run (target_date={target_date.isoformat()})",
+                    )
+                )
+                await session.flush()
+                await session.refresh(pjob)
+                publish_job_id = str(pjob.id)
             await session.commit()
 
-        async with with_tenant_tx(session, user.id):
-            acc = (
-                await session.execute(
-                    select(ShopeeAccount).where(
-                        ShopeeAccount.id == acc_id,
-                        ShopeeAccount.user_id == user.id,
-                        ShopeeAccount.archived_at.is_(None),
-                    )
-                )
-            ).scalar_one_or_none()
-            if acc is None:
-                raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy tài khoản Shopee.")
+            if enqueue_immediate and publish_job_id:
+                arq_pool = getattr(request.app.state, "arq_pool", None)
+                enqueue_fn = getattr(arq_pool, "enqueue_job", None)
+                if arq_pool is not None and callable(enqueue_fn):
+                    with contextlib.suppress(Exception):
+                        await enqueue_fn(
+                            "execute_publish_job",
+                            publish_job_id,
+                            str(user.id),
+                            _job_id=f"pub:{publish_job_id}",
+                        )
+            steps_completed.append("publish")
+    except BaseException as exc:
+        err_msg = exc.message if isinstance(exc, AppError) else (str(exc) or type(exc).__name__)
+        await finish_task(
+            uid,
+            task_id=f"pipeline_{vid_str}",
+            kind="pipeline",
+            label=f"Chạy nhanh #{vid_str[-6:]}",
+            status="error",
+            detail=f"Chạy nhanh gặp lỗi: {err_msg[:300]}",
+            realtime=realtime,
+        )
+        await realtime.emit(
+            uid,
+            "pipeline.progress",
+            {
+                "video_id": vid_str,
+                "step": "ERROR",
+                "stage": "error",
+                "status": "FAILED",
+                "progress": 0,
+                "error": err_msg[:300],
+                "message": f"Chạy nhanh gặp lỗi: {err_msg[:300]}",
+            },
+        )
+        await log_activity(
+            uid,
+            area=current_area,
+            level="ERROR",
+            action_status="FAILED",
+            message=f"Chạy nhanh quy trình video gặp lỗi: {err_msg[:300]}",
+            video_id=vid_str,
+            realtime=realtime,
+        )
+        raise
 
-            setting_quota_raw = (
-                await session.execute(
-                    select(UserSetting.value_json).where(
-                        UserSetting.user_id == user.id,
-                        UserSetting.key == "publish.default_daily_quota",
-                    )
-                )
-            ).scalar_one_or_none()
-            user_setting_quota = (
-                int(setting_quota_raw) if isinstance(setting_quota_raw, int) and setting_quota_raw > 0 else None
-            )
-
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
-                {"lock_key": f"pub_quota:{acc.id}:{target_date.isoformat()}"},
-            )
-            _, _, target_date = await quota_guard.check_publish_quota_for_date(
-                session,
-                user,
-                acc.id,
-                sched_at,
-                account_daily_quota=acc.daily_quota,
-                user_setting_daily_quota=user_setting_quota,
-            )
-
-            # Gather confirmed matched Shopee products for this video
-            matched_rows = (
-                await session.execute(
-                    select(ShopeeProduct)
-                    .join(ProductMatch, ProductMatch.shopee_product_id == ShopeeProduct.id)
-                    .join(TiktokProduct, TiktokProduct.id == ProductMatch.tiktok_product_id)
-                    .join(
-                        TiktokVideoProduct,
-                        (TiktokVideoProduct.user_id == TiktokProduct.user_id)
-                        & (TiktokVideoProduct.product_id == TiktokProduct.product_id),
-                    )
-                    .where(
-                        TiktokVideoProduct.user_id == user.id,
-                        TiktokVideoProduct.video_id == video.video_id,
-                        ProductMatch.status == "CONFIRMED",
-                    )
-                    .limit(5)
-                )
-            ).scalars().all()
-            products_json: list[dict[str, Any]] = [
-                {
-                    "item_id": str(sp.item_id),
-                    "shop_id": str(sp.shop_id),
-                    "title": sp.title,
-                    "price_vnd": int(sp.price_vnd),
-                    "comm_rate": float(sp.comm_rate),
-                }
-                for sp in matched_rows
-            ]
-
-            pjob = PublishJob(
-                user_id=user.id,
-                idempotency_key=f"quickrun:{video.video_id}:{acc.id}:{uuid.uuid4().hex[:8]}",
-                account_id=acc.id,
-                tiktok_video_id=video.video_id,
-                local_asset_id=video.latest_render_asset_id or video.asset_id,
-                caption=(body.caption.strip() or video.description[:150]),
-                shopee_products_json=products_json,
-                status="SCHEDULED",
-                checkpoint="QUEUED",
-                target_date=target_date,
-                scheduled_at=sched_at,
-            )
-            session.add(pjob)
-            await session.flush()
-            session.add(
-                PublishJobTransition(
-                    user_id=user.id,
-                    job_id=pjob.id,
-                    from_status="",
-                    to_status="SCHEDULED",
-                    checkpoint="QUEUED",
-                    note=f"Created via pipeline/quick-run (target_date={target_date.isoformat()})",
-                )
-            )
-            await session.flush()
-            await session.refresh(pjob)
-            publish_job_id = str(pjob.id)
-        await session.commit()
-
-        if enqueue_immediate and publish_job_id:
-            arq_pool = getattr(request.app.state, "arq_pool", None)
-            enqueue_fn = getattr(arq_pool, "enqueue_job", None)
-            if arq_pool is not None and callable(enqueue_fn):
-                with contextlib.suppress(Exception):
-                    await enqueue_fn(
-                        "execute_publish_job",
-                        publish_job_id,
-                        str(user.id),
-                        _job_id=f"pub:{publish_job_id}",
-                    )
-        steps_completed.append("publish")
-
+    step_label = ", ".join(steps_completed) if steps_completed else "kiểm tra"
+    await finish_task(
+        uid,
+        task_id=f"pipeline_{vid_str}",
+        kind="pipeline",
+        label=f"Chạy nhanh #{vid_str[-6:]}",
+        status="done",
+        detail=f"Chạy nhanh hoàn tất ({step_label}).",
+        realtime=realtime,
+    )
     await realtime.emit(
-        user.id,
+        uid,
         "pipeline.progress",
         {
-            "video_id": video.video_id,
+            "video_id": vid_str,
             "step": "DONE",
+            "stage": "done",
             "status": "COMPLETED",
+            "progress": 100,
+            "message": f"Chạy nhanh hoàn tất ({step_label}).",
             "steps_completed": steps_completed,
         },
+    )
+    await log_activity(
+        uid,
+        area=current_area,
+        level="SUCCESS",
+        action_status="COMPLETED",
+        message=f"Chạy nhanh quy trình video hoàn tất ({step_label}).",
+        video_id=vid_str,
+        job_id=uuid.UUID(publish_job_id) if publish_job_id else None,
+        realtime=realtime,
     )
     return QuickRunResponse(
         video_id=str(video.video_id),

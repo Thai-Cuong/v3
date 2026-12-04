@@ -280,3 +280,25 @@ func TestStoreEffectiveWebURLAndPersistence(t *testing.T) {
 		t.Fatalf("expected EffectiveWebURL http://127.0.0.1:5174, got %q", reloaded.EffectiveWebURL())
 	}
 }
+
+func TestTrustedServerHostsIncludesCustomDefaultAndExistingCustomPort(t *testing.T) {
+	oldAllow := AllowLocalDevOrigins
+	oldDefault := DefaultServerURL
+	AllowLocalDevOrigins = false
+	DefaultServerURL = "https://custom-svs.example.com"
+	defer func() {
+		AllowLocalDevOrigins = oldAllow
+		DefaultServerURL = oldDefault
+	}()
+	t.Setenv("SVS_DEV_MODE", "")
+
+	if !IsTrustedServerURL("https://custom-svs.example.com", "https://shopeevideo.duckdns.org") {
+		t.Fatal("expected IsTrustedServerURL to trust build-time DefaultServerURL even when existing config differs")
+	}
+	if !IsTrustedServerURL("https://ops.example.com:8443", "https://ops.example.com:8443") {
+		t.Fatal("expected IsTrustedServerURL to trust custom HTTPS port matching existingServerURL")
+	}
+	if IsTrustedServerURL("https://shopeevideo.duckdns.org:8443", "https://shopeevideo.duckdns.org") {
+		t.Fatal("expected IsTrustedServerURL to reject non-443 port when not matching existingServerURL")
+	}
+}

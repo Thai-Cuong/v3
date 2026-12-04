@@ -83,16 +83,25 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
 Button.displayName = 'Button'
 
 const fieldBase =
-  'rounded-lg border border-line bg-surface px-3 text-[13px] text-ink placeholder:text-ink-faint transition-colors hover:border-line-strong focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/15 disabled:cursor-not-allowed disabled:bg-surface-subtle disabled:opacity-60'
+  'rounded-lg border border-line bg-surface px-3 text-ink placeholder:text-ink-faint transition-colors hover:border-line-strong focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/15 disabled:cursor-not-allowed disabled:bg-surface-subtle disabled:opacity-60'
 
 const hasExplicitWidth = (className?: string) =>
   Boolean(className && /(?:^|\s)(?:[a-z0-9-]+:)?w-/.test(className))
+
+const hasExplicitTextSize = (className?: string) =>
+  Boolean(className && /(?:^|\s)(?:[a-z0-9-]+:)?text-(?:xs|sm|base|lg|xl|2xl|\[[0-9])/.test(className))
 
 export const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement>>(
   ({ className, ...props }, ref) => (
     <input
       ref={ref}
-      className={cn(!hasExplicitWidth(className) && 'w-full', fieldBase, 'h-9', className)}
+      className={cn(
+        !hasExplicitWidth(className) && 'w-full',
+        !hasExplicitTextSize(className) && 'text-[13px]',
+        fieldBase,
+        'h-9',
+        className
+      )}
       {...props}
     />
   )
@@ -105,6 +114,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
       ref={ref}
       className={cn(
         !hasExplicitWidth(className) && 'w-full',
+        !hasExplicitTextSize(className) && 'text-[13px]',
         fieldBase,
         'min-h-[84px] py-2 leading-relaxed resize-y',
         className
@@ -119,7 +129,13 @@ export const Select = React.forwardRef<HTMLSelectElement, React.SelectHTMLAttrib
   ({ className, children, ...props }, ref) => (
     <select
       ref={ref}
-      className={cn(!hasExplicitWidth(className) && 'w-full', fieldBase, 'h-9 pr-8 cursor-pointer whitespace-nowrap truncate', className)}
+      className={cn(
+        !hasExplicitWidth(className) && 'w-full',
+        !hasExplicitTextSize(className) && 'text-[13px]',
+        fieldBase,
+        'h-9 pr-8 cursor-pointer',
+        className
+      )}
       {...props}
     >
       {children}

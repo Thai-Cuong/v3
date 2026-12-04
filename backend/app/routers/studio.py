@@ -17,9 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db_session, get_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.models.auth import User
+from app.models.matching import ProductMatch, ShopeeProduct
 from app.models.publishing import UserSetting
 from app.models.studio import MediaAsset, MixPreset, RenderJob
-from app.models.tiktok import TiktokVideo
+from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
 from app.routers.auth import get_current_user
 from app.schemas.studio import (
     ApplyMixBulkRequest,
@@ -30,11 +31,14 @@ from app.schemas.studio import (
     MixPresetListResponse,
     RenderJobResultItem,
     StudioMixStatus,
+    StudioProductMatchStatus,
     StudioVideoItem,
     StudioVideoListResponse,
+    StudioVideoProductSummary,
     TestPresetRequest,
     UpdateMixPresetRequest,
 )
+from app.services.activity_log import log_activity, log_activity_batch
 from app.services.egress_client import TunnelHubProtocol
 from app.services.media_gc import (
     is_missing_local_asset_error,
@@ -42,6 +46,7 @@ from app.services.media_gc import (
     trigger_missing_asset_sync,
 )
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
+from app.services.task_tracker import enqueue_task, finish_task, upsert_task
 from app.services.tunnel_hub import get_tunnel_hub
 
 router = APIRouter(prefix="/api/v3/studio", tags=["studio"])
@@ -49,14 +54,11 @@ router = APIRouter(prefix="/api/v3/studio", tags=["studio"])
 # Standard Android-Clean FFmpeg presets matching Go `media.MixOptions` & api_docs_hub/signature/05
 DEFAULT_ANDROID_CLEAN_PRESETS: tuple[dict[str, Any], ...] = (
     {
-        "name": "Android Clean Standard",
-        "description": "Chuẩn FFmpeg giống MediaCodec Android (xóa metadata AI/Lavf + xóa NALU SEI x264, biến đổi nhẹ hình & tiếng).",
+        "name": "Mix chuẩn (Khuyên dùng)",
+        "description": "Xóa metadata gốc, chỉnh nhẹ hình ảnh và âm thanh chống trùng tự nhiên.",
         "is_default": True,
         "params": {
             "android_clean": True,
-            "encoder": "libx264",
-            "preset": "veryfast",
-            "fps": 30,
             "crop_zoom": 2.0,
             "speed": 1.02,
             "brightness": 0.02,
@@ -67,14 +69,11 @@ DEFAULT_ANDROID_CLEAN_PRESETS: tuple[dict[str, Any], ...] = (
         },
     },
     {
-        "name": "Android Clean Anti-Reup Strong",
-        "description": "Biến đổi mạnh Perceptual Hash & Audio Fingerprint (lật ngang, cắt viền 4%, tăng tốc 1.04x, 25fps chuẩn Android).",
+        "name": "Mix mạnh (Chống trùng cao)",
+        "description": "Lật ngang, phóng to viền 4%, tăng tốc 1.04x và làm sạch metadata gốc.",
         "is_default": False,
         "params": {
             "android_clean": True,
-            "encoder": "libx264",
-            "preset": "veryfast",
-            "fps": 25,
             "crop_zoom": 4.0,
             "speed": 1.04,
             "brightness": 0.03,
@@ -85,8 +84,8 @@ DEFAULT_ANDROID_CLEAN_PRESETS: tuple[dict[str, Any], ...] = (
         },
     },
     {
-        "name": "Android Clean Fast MD5",
-        "description": "Đổi MD5 nhanh bằng free box sạch + xóa metadata (không re-encode).",
+        "name": "Mix nhanh (Đổi mã file)",
+        "description": "Đổi mã file nhanh và xóa metadata gốc, không nén lại video.",
         "is_default": False,
         "params": {
             "android_clean": False,
@@ -127,6 +126,8 @@ _GO_MIX_OPTION_KEYS: frozenset[str] = frozenset(
         "crf",
         "preset",
         "encoder",
+        "hw_accel",
+        "threads",
     }
 )
 
@@ -180,6 +181,61 @@ def to_go_mix_options(params: dict[str, Any] | None) -> dict[str, Any]:
         else:
             out[target_key] = v
     return out
+
+
+async def _load_ffmpeg_settings(session: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
+    rows = (
+        await session.execute(
+            select(UserSetting.key, UserSetting.value_json).where(
+                UserSetting.user_id == user_id,
+                UserSetting.key.in_(
+                    (
+                        "ffmpeg.hw_accel",
+                        "ffmpeg.preset",
+                        "ffmpeg.threads",
+                        "studio.timeline_fps",
+                        "ffmpeg.crf",
+                    )
+                ),
+            )
+        )
+    ).all()
+    kv = {str(k): v for k, v in rows}
+
+    hw_accel = str(kv.get("ffmpeg.hw_accel") or "auto").strip().lower()
+    if hw_accel not in ("auto", "nvenc", "qsv", "amf", "cpu"):
+        hw_accel = "auto"
+
+    preset = str(kv.get("ffmpeg.preset") or "veryfast").strip().lower()
+    if preset not in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"):
+        preset = "veryfast"
+
+    raw_threads = kv.get("ffmpeg.threads", 0)
+    try:
+        threads = 0 if isinstance(raw_threads, bool) else max(0, min(16, int(raw_threads or 0)))
+    except (TypeError, ValueError):
+        threads = 0
+
+    raw_fps = kv.get("studio.timeline_fps", 30)
+    try:
+        fps = 30 if isinstance(raw_fps, bool) else max(12, min(60, int(raw_fps or 30)))
+    except (TypeError, ValueError):
+        fps = 30
+
+    raw_crf = kv.get("ffmpeg.crf", 23)
+    try:
+        crf = 23 if isinstance(raw_crf, bool) else max(16, min(35, int(raw_crf or 23)))
+    except (TypeError, ValueError):
+        crf = 23
+
+    return {
+        "hw_accel": hw_accel,
+        "preset": preset,
+        "threads": threads,
+        "fps": fps,
+        "crf": crf,
+        "encoder": "libx264",
+    }
 
 
 async def _load_mix_max_concurrency(session: AsyncSession, user_id: uuid.UUID) -> int:
@@ -338,6 +394,8 @@ async def _run_mix_for_video(
     params: dict[str, Any],
     tunnel: TunnelHubProtocol,
     realtime: RealtimeHub,
+    suppress_progress: bool = False,
+    existing_render_job_id: uuid.UUID | None = None,
 ) -> RenderJobResultItem:
     async with with_tenant_tx(session, user.id):
         video = (
@@ -353,30 +411,63 @@ async def _run_mix_for_video(
                 details={"video_id": video_id},
             )
         source_asset, target_machine_id = await _resolve_source_asset_machine(session, user.id, video, tunnel)
-        rjob = RenderJob(
-            user_id=user.id,
-            video_id=video.video_id,
-            preset_id=preset_id,
-            device_machine_id=target_machine_id,
-            status="RUNNING",
-        )
-        session.add(rjob)
+        ffmpeg_defaults = await _load_ffmpeg_settings(session, user.id)
+        rjob: RenderJob | None = None
+        if existing_render_job_id is not None:
+            rjob = await session.get(RenderJob, existing_render_job_id)
+        if rjob is not None:
+            rjob.device_machine_id = target_machine_id
+            rjob.status = "RUNNING"
+            rjob.error = ""
+            rjob.updated_at = datetime.now(UTC)
+        else:
+            rjob = RenderJob(
+                user_id=user.id,
+                video_id=video.video_id,
+                preset_id=preset_id,
+                device_machine_id=target_machine_id,
+                status="RUNNING",
+            )
+            session.add(rjob)
         await session.flush()
         await session.refresh(rjob)
     await session.commit()
 
-    await realtime.emit(
-        user.id,
-        "mix.progress",
-        {
-            "render_job_id": str(rjob.id),
-            "video_id": str(video.video_id),
-            "device_machine_id": target_machine_id,
-            "status": "RUNNING",
-        },
-    )
+    if not suppress_progress:
+        mix_msg = f"Đang Mix video bằng mẫu {preset_name}..."
+        await upsert_task(
+            user.id,
+            task_id=f"mix_{video.video_id}",
+            kind="mix",
+            label=f"Mix video #{str(video.video_id)[-6:]}",
+            status="running",
+            detail=mix_msg,
+            progress=45,
+            realtime=realtime,
+        )
+        await realtime.emit(
+            user.id,
+            "mix.progress",
+            {
+                "render_job_id": str(rjob.id),
+                "video_id": str(video.video_id),
+                "device_machine_id": target_machine_id,
+                "status": "RUNNING",
+                "progress": 45,
+                "message": mix_msg,
+            },
+        )
 
     dst_asset_id = f"rnd_{rjob.id.hex[:16]}"
+    go_options = to_go_mix_options(params)
+    # Global FFmpeg performance & encoding settings from Settings Tab 1 ALWAYS take precedence
+    # (Mix Presets only control creative/anti-dup edits, never hidden FFmpeg encoding params).
+    go_options["encoder"] = "libx264"
+    go_options["hw_accel"] = ffmpeg_defaults["hw_accel"]
+    go_options["preset"] = ffmpeg_defaults["preset"]
+    go_options["threads"] = ffmpeg_defaults["threads"]
+    go_options["fps"] = ffmpeg_defaults["fps"]
+    go_options["crf"] = ffmpeg_defaults["crf"]
     try:
         rpc_res = await tunnel.dispatch(
             user_id=user.id,
@@ -384,7 +475,7 @@ async def _run_mix_for_video(
             payload={
                 "src_asset_id": source_asset.asset_id,
                 "dst_asset_id": dst_asset_id,
-                "options": to_go_mix_options(params),
+                "options": go_options,
             },
             target_machine_id=target_machine_id,
             timeout_sec=300.0,
@@ -415,17 +506,29 @@ async def _run_mix_for_video(
                 machine_id=target_machine_id,
                 realtime_hub=realtime,
             )
-        await realtime.emit(
-            user.id,
-            "mix.progress",
-            {
-                "render_job_id": str(rjob.id),
-                "video_id": str(video.video_id),
-                "device_machine_id": target_machine_id,
-                "status": "FAILED",
-                "error": err_msg,
-            },
-        )
+        if not suppress_progress:
+            await finish_task(
+                user.id,
+                task_id=f"mix_{video.video_id}",
+                kind="mix",
+                label=f"Mix video #{str(video.video_id)[-6:]}",
+                status="error",
+                detail=err_msg,
+                realtime=realtime,
+            )
+            await realtime.emit(
+                user.id,
+                "mix.progress",
+                {
+                    "render_job_id": str(rjob.id),
+                    "video_id": str(video.video_id),
+                    "device_machine_id": target_machine_id,
+                    "status": "FAILED",
+                    "progress": 100,
+                    "error": err_msg,
+                    "message": err_msg,
+                },
+            )
         return RenderJobResultItem(
             render_job_id=str(rjob.id),
             video_id=str(video.video_id),
@@ -510,17 +613,30 @@ async def _run_mix_for_video(
             tunnel=tunnel,
         )
 
-    await realtime.emit(
-        user.id,
-        "mix.progress",
-        {
-            "render_job_id": str(rjob.id),
-            "video_id": str(video.video_id),
-            "device_machine_id": target_machine_id,
-            "status": "COMPLETED",
-            "output_asset_id": out_asset_id,
-        },
-    )
+    if not suppress_progress:
+        done_mix_msg = f"Đã Mix xong video ({preset_name})."
+        await finish_task(
+            user.id,
+            task_id=f"mix_{video.video_id}",
+            kind="mix",
+            label=f"Mix video #{str(video.video_id)[-6:]}",
+            status="done",
+            detail=done_mix_msg,
+            realtime=realtime,
+        )
+        await realtime.emit(
+            user.id,
+            "mix.progress",
+            {
+                "render_job_id": str(rjob.id),
+                "video_id": str(video.video_id),
+                "device_machine_id": target_machine_id,
+                "status": "COMPLETED",
+                "progress": 100,
+                "message": done_mix_msg,
+                "output_asset_id": out_asset_id,
+            },
+        )
     return RenderJobResultItem(
         render_job_id=str(rjob.id),
         video_id=str(video.video_id),
@@ -548,8 +664,14 @@ async def list_studio_videos(
         base_stmt = select(TiktokVideo).where(TiktokVideo.user_id == user.id)
         if search.strip():
             q = f"%{search.strip().lower()}%"
+            matching_ch_ids = select(TiktokChannel.id).where(
+                TiktokChannel.user_id == user.id,
+                func.lower(TiktokChannel.handle).like(q),
+            )
             base_stmt = base_stmt.where(
-                func.lower(TiktokVideo.description).like(q) | func.lower(TiktokVideo.video_id).like(q)
+                func.lower(TiktokVideo.description).like(q)
+                | func.lower(TiktokVideo.video_id).like(q)
+                | TiktokVideo.channel_id.in_(matching_ch_ids)
             )
 
         all_for_counts = list((await session.execute(base_stmt)).scalars().all())
@@ -605,12 +727,88 @@ async def list_studio_videos(
             ).all()
             for aid, mid in a_rows:
                 machine_map.setdefault(aid, mid)
+
+        ch_ids = {v.channel_id for v in videos if v.channel_id is not None}
+        ch_map: dict[uuid.UUID, str] = {}
+        if ch_ids:
+            ch_rows = (
+                await session.execute(
+                    select(TiktokChannel.id, TiktokChannel.handle).where(
+                        TiktokChannel.user_id == user.id,
+                        TiktokChannel.id.in_(ch_ids),
+                    )
+                )
+            ).all()
+            ch_map = {cid: h for cid, h in ch_rows}
+
+        vid_ids = [v.video_id for v in videos]
+        first_prod_map: dict[str, StudioVideoProductSummary] = {}
+        if vid_ids:
+            link_rows = (
+                await session.execute(
+                    select(TiktokVideoProduct.video_id, TiktokProduct)
+                    .join(
+                        TiktokProduct,
+                        (TiktokProduct.user_id == TiktokVideoProduct.user_id)
+                        & (TiktokProduct.product_id == TiktokVideoProduct.product_id),
+                    )
+                    .where(
+                        TiktokVideoProduct.user_id == user.id,
+                        TiktokVideoProduct.video_id.in_(vid_ids),
+                    )
+                    .order_by(TiktokVideoProduct.created_at.asc())
+                )
+            ).all()
+            first_tp_by_vid: dict[str, TiktokProduct] = {}
+            for vid_key, tp in link_rows:
+                first_tp_by_vid.setdefault(vid_key, tp)
+
+            tp_uuids = list({tp.id for tp in first_tp_by_vid.values()})
+            best_match_by_tp: dict[uuid.UUID, tuple[StudioProductMatchStatus, str]] = {}
+            if tp_uuids:
+                pm_rows = (
+                    await session.execute(
+                        select(
+                            ProductMatch.tiktok_product_id,
+                            ProductMatch.status,
+                            ShopeeProduct.title,
+                            ProductMatch.confidence,
+                        )
+                        .join(
+                            ShopeeProduct,
+                            (ShopeeProduct.user_id == ProductMatch.user_id)
+                            & (ShopeeProduct.id == ProductMatch.shopee_product_id),
+                        )
+                        .where(
+                            ProductMatch.user_id == user.id,
+                            ProductMatch.tiktok_product_id.in_(tp_uuids),
+                            ProductMatch.status.in_(("CONFIRMED", "REVIEW")),
+                        )
+                        .order_by(ProductMatch.confidence.desc())
+                    )
+                ).all()
+                for tp_uid, pm_status, sp_title, _ in pm_rows:
+                    cur = best_match_by_tp.get(tp_uid)
+                    if pm_status == "CONFIRMED":
+                        if cur is None or cur[0] != "CONFIRMED":
+                            best_match_by_tp[tp_uid] = ("CONFIRMED", sp_title or "")
+                    elif pm_status == "REVIEW" and cur is None:
+                        best_match_by_tp[tp_uid] = ("REVIEW", "")
+
+            for vid_key, tp in first_tp_by_vid.items():
+                m_status, sp_title = best_match_by_tp.get(tp.id, ("UNMATCHED", ""))
+                first_prod_map[vid_key] = StudioVideoProductSummary(
+                    title=tp.title or "",
+                    shopee_title=sp_title if m_status == "CONFIRMED" else "",
+                    match_status=m_status,
+                )
     await session.commit()
 
     items = [
         StudioVideoItem(
             id=str(v.id),
             video_id=str(v.video_id),
+            channel_handle=ch_map.get(v.channel_id, "") if v.channel_id else "",
             description=v.description,
             cover_url=v.cover_url,
             duration_sec=int(v.duration_sec),
@@ -621,6 +819,7 @@ async def list_studio_videos(
             latest_render_asset_id=v.latest_render_asset_id,
             last_preset_name=v.last_preset_name,
             device_machine_id=machine_map.get(v.asset_id) or machine_map.get(v.latest_render_asset_id, ""),
+            first_product=first_prod_map.get(v.video_id),
             updated_at=v.updated_at,
         )
         for v in videos
@@ -690,6 +889,13 @@ async def reset_default_presets(
             .all()
         )
     await session.commit()
+    await log_activity(
+        user.id,
+        area="mix",
+        level="INFO",
+        action_status="UPDATED",
+        message="Đã khôi phục bộ Mẫu Mix mặc định.",
+    )
     items = [_serialize_preset(p) for p in presets]
     return MixPresetListResponse(items=items, total=len(items))
 
@@ -735,6 +941,13 @@ async def create_preset(
         await session.flush()
         await session.refresh(p)
     await session.commit()
+    await log_activity(
+        user.id,
+        area="mix",
+        level="SUCCESS",
+        action_status="CREATED",
+        message=f"Đã tạo Mẫu Mix mới: {p.name}.",
+    )
     return _serialize_preset(p)
 
 
@@ -794,6 +1007,13 @@ async def update_preset(
         await session.flush()
         await session.refresh(p)
     await session.commit()
+    await log_activity(
+        user.id,
+        area="mix",
+        level="INFO",
+        action_status="UPDATED",
+        message=f"Đã cập nhật Mẫu Mix: {p.name}.",
+    )
     return _serialize_preset(p)
 
 
@@ -812,9 +1032,17 @@ async def delete_preset(
         ).scalar_one_or_none()
         if p is None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy preset mix.")
+        preset_del_name = p.name
         await session.delete(p)
         await session.flush()
     await session.commit()
+    await log_activity(
+        user.id,
+        area="mix",
+        level="INFO",
+        action_status="DELETED",
+        message=f"Đã xóa Mẫu Mix: {preset_del_name}.",
+    )
     return DeleteMixPresetResponse(deleted=True, preset_id=str(pid))
 
 
@@ -842,41 +1070,172 @@ async def apply_mix_bulk(
         preset_params = dict(preset.params_json) if isinstance(preset.params_json, dict) else {}
     await session.commit()
 
-    results: list[RenderJobResultItem] = []
-    if len(body.video_ids) <= 1 or max_conc <= 1:
-        for vid_id in body.video_ids:
-            res = await _run_mix_for_video(
-                session,
-                user,
-                video_id=vid_id.strip(),
-                preset_id=preset_id_val,
-                preset_name=preset_name_val,
-                params=preset_params,
-                tunnel=tunnel,
+    uid = user.id
+    clean_vids = list(dict.fromkeys(v.strip() for v in body.video_ids if v.strip()))
+    queued_rjob_map: dict[str, uuid.UUID] = {}
+    if len(clean_vids) > 1:
+        async with with_tenant_tx(session, uid):
+            for vid_id in clean_vids:
+                video = (
+                    await session.execute(
+                        select(TiktokVideo).where(TiktokVideo.user_id == uid, TiktokVideo.video_id == vid_id)
+                    )
+                ).scalar_one_or_none()
+                if video is None:
+                    raise AppError(
+                        status_code=404,
+                        code=ErrorCode.NOT_FOUND,
+                        message=f"Không tìm thấy video {vid_id}.",
+                        details={"video_id": vid_id},
+                    )
+                _, target_mid = await _resolve_source_asset_machine(session, uid, video, tunnel)
+                qjob = RenderJob(
+                    user_id=uid,
+                    video_id=video.video_id,
+                    preset_id=preset_id_val,
+                    device_machine_id=target_mid,
+                    status="QUEUED",
+                )
+                session.add(qjob)
+                await session.flush()
+                queued_rjob_map[vid_id] = qjob.id
+        await session.commit()
+        q_mix_msg = f"Đang xếp hàng chờ luồng Mix ({preset_name_val}, tối đa {max_conc} cùng lúc)..."
+        for vid_id, qjid in queued_rjob_map.items():
+            await enqueue_task(
+                uid,
+                task_id=f"mix_{vid_id}",
+                kind="mix",
+                label=f"Mix video #{vid_id[-6:]}",
+                detail=q_mix_msg,
                 realtime=realtime,
             )
-            results.append(res)
-    else:
-        sem = asyncio.Semaphore(max_conc)
-        factory = get_session_factory()
+            await realtime.emit(
+                uid,
+                "mix.progress",
+                {
+                    "render_job_id": str(qjid),
+                    "video_id": vid_id,
+                    "status": "QUEUED",
+                    "progress": 0,
+                    "message": q_mix_msg,
+                },
+            )
 
-        async def _worker(vid_id: str) -> RenderJobResultItem:
-            async with sem, factory() as worker_session:
-                return await _run_mix_for_video(
-                    worker_session,
+    results: list[RenderJobResultItem] = []
+    finished_vids: set[str] = set()
+    try:
+        if len(clean_vids) <= 1 or max_conc <= 1:
+            for vid_id in clean_vids:
+                res = await _run_mix_for_video(
+                    session,
                     user,
-                    video_id=vid_id.strip(),
+                    video_id=vid_id,
                     preset_id=preset_id_val,
                     preset_name=preset_name_val,
                     params=preset_params,
                     tunnel=tunnel,
                     realtime=realtime,
+                    existing_render_job_id=queued_rjob_map.get(vid_id),
                 )
+                finished_vids.add(vid_id)
+                results.append(res)
+        else:
+            sem = asyncio.Semaphore(max_conc)
+            factory = get_session_factory()
 
-        results = list(await asyncio.gather(*(_worker(v) for v in body.video_ids)))
+            async def _worker(vid_id: str) -> RenderJobResultItem:
+                async with sem, factory() as worker_session:
+                    res_item = await _run_mix_for_video(
+                        worker_session,
+                        user,
+                        video_id=vid_id,
+                        preset_id=preset_id_val,
+                        preset_name=preset_name_val,
+                        params=preset_params,
+                        tunnel=tunnel,
+                        realtime=realtime,
+                        existing_render_job_id=queued_rjob_map.get(vid_id),
+                    )
+                    finished_vids.add(vid_id)
+                    return res_item
+
+            results = list(await asyncio.gather(*(_worker(v) for v in clean_vids)))
+    finally:
+        # Clean up any pre-created QUEUED RenderJobs if the batch aborted early
+        orphans = [(vid_id, qjid) for vid_id, qjid in queued_rjob_map.items() if vid_id not in finished_vids]
+        if orphans:
+            cleanup_factory = get_session_factory()
+            now_abort = datetime.now(UTC)
+            with contextlib.suppress(Exception):
+                async with cleanup_factory() as cleanup_session:
+                    async with with_tenant_tx(cleanup_session, uid):
+                        for _ovid, ojid in orphans:
+                            db_orj = await cleanup_session.get(RenderJob, ojid)
+                            if db_orj is not None and db_orj.status in ("QUEUED", "RUNNING"):
+                                db_orj.status = "FAILED"
+                                db_orj.error = "MIX_ABORTED"
+                                db_orj.updated_at = now_abort
+                        await cleanup_session.flush()
+                    if cleanup_session.in_transaction():
+                        await cleanup_session.commit()
+            for ovid, _ojid in orphans:
+                await finish_task(
+                    uid,
+                    task_id=f"mix_{ovid}",
+                    kind="mix",
+                    label=f"Mix video #{ovid[-6:]}",
+                    status="error",
+                    detail="Mix video bị gián đoạn trước khi hoàn tất.",
+                    realtime=realtime,
+                )
 
     completed = sum(1 for r in results if r.status == "COMPLETED")
     failed = len(results) - completed
+    is_batch = len(results) > 1
+    if is_batch:
+        lvl = "SUCCESS" if failed == 0 else ("ERROR" if completed == 0 else "WARNING")
+        item_errs = [
+            {
+                "action_status": "MIX_FAILED",
+                "message": f"Mix video thất bại ({preset_name_val}): {r.error or 'Lỗi xử lý FFmpeg.'}",
+                "video_id": r.video_id,
+                "job_id": r.render_job_id,
+            }
+            for r in results
+            if r.status != "COMPLETED"
+        ]
+        await log_activity_batch(
+            uid,
+            area="mix",
+            summary_level=lvl,
+            summary_action_status="MIXED" if completed > 0 else "MIX_FAILED",
+            summary_message=f"Mix hàng loạt {len(results)} video ({preset_name_val}): {completed} thành công, {failed} lỗi.",
+            item_errors=item_errs,
+            realtime=realtime,
+        )
+    elif completed == 1:
+        await log_activity(
+            uid,
+            area="mix",
+            level="SUCCESS",
+            action_status="MIXED",
+            message=f"Đã Mix xong video bằng mẫu {preset_name_val}.",
+            video_id=results[0].video_id,
+            job_id=uuid.UUID(results[0].render_job_id),
+            realtime=realtime,
+        )
+    elif len(results) == 1:
+        await log_activity(
+            uid,
+            area="mix",
+            level="ERROR",
+            action_status="MIX_FAILED",
+            message=f"Mix video thất bại ({preset_name_val}): {results[0].error or 'Lỗi xử lý FFmpeg.'}",
+            video_id=results[0].video_id,
+            job_id=uuid.UUID(results[0].render_job_id),
+            realtime=realtime,
+        )
     return ApplyMixBulkResponse(completed=completed, failed=failed, results=results)
 
 
@@ -909,7 +1268,7 @@ async def test_mix_preset(
                 params = dict(preset.params_json)
         await session.commit()
 
-    return await _run_mix_for_video(
+    res = await _run_mix_for_video(
         session,
         user,
         video_id=body.video_id.strip(),
@@ -919,3 +1278,26 @@ async def test_mix_preset(
         tunnel=tunnel,
         realtime=realtime,
     )
+    if res.status == "COMPLETED":
+        await log_activity(
+            user.id,
+            area="mix",
+            level="SUCCESS",
+            action_status="MIXED",
+            message=f"Mix thử video thành công ({preset_name}).",
+            video_id=res.video_id,
+            job_id=uuid.UUID(res.render_job_id),
+            realtime=realtime,
+        )
+    else:
+        await log_activity(
+            user.id,
+            area="mix",
+            level="ERROR",
+            action_status="MIX_FAILED",
+            message=f"Mix thử video thất bại ({preset_name}): {res.error or 'Lỗi xử lý FFmpeg.'}",
+            video_id=res.video_id,
+            job_id=uuid.UUID(res.render_job_id),
+            realtime=realtime,
+        )
+    return res

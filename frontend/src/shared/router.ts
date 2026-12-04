@@ -43,7 +43,9 @@ const PATH_TO_ROUTE: Record<string, NavRoute> = {
   'Kênh TikTok': 'channels',
   'Thư viện video': 'library',
   'Ghép sản phẩm': 'matching',
+  'Mix video': 'studio',
   'Video Mix Studio': 'studio',
+  'Lịch đăng': 'publishing',
   'Đăng & Lịch': 'publishing',
   'Nhật ký': 'logs',
   'Cài đặt': 'settings',
@@ -53,6 +55,10 @@ const PATH_TO_ROUTE: Record<string, NavRoute> = {
 export interface RouteQueryParams {
   channel?: string
   q?: string
+  query?: string
+  status?: string
+  tab?: string
+  video?: string
   drawer?: string
 }
 
@@ -92,8 +98,18 @@ export function pathForRoute(route: NavRoute, query?: RouteQueryParams): string 
   if (query.channel && query.channel.trim()) {
     params.set('channel', query.channel.trim())
   }
-  if (query.q && query.q.trim()) {
-    params.set('q', query.q.trim())
+  const qVal = (query.q ?? query.query ?? '').trim()
+  if (qVal) {
+    params.set('q', qVal)
+  }
+  if (query.status && query.status.trim()) {
+    params.set('status', query.status.trim())
+  }
+  if (query.tab && query.tab.trim()) {
+    params.set('tab', query.tab.trim())
+  }
+  if (query.video && query.video.trim()) {
+    params.set('video', query.video.trim())
   }
   if (query.drawer && query.drawer.trim()) {
     params.set('drawer', query.drawer.trim())
@@ -114,9 +130,17 @@ export function readLocationQuery(search = '', hash = ''): RouteQueryParams {
   const out: RouteQueryParams = {}
   const channel = params.get('channel')
   const q = params.get('q')
+  const query = params.get('query')
+  const status = params.get('status')
+  const tab = params.get('tab')
+  const video = params.get('video')
   const drawer = params.get('drawer')
   if (channel) out.channel = channel
   if (q) out.q = q
+  if (query) out.query = query
+  if (status) out.status = status
+  if (tab) out.tab = tab
+  if (video) out.video = video
   if (drawer) out.drawer = drawer
   return out
 }

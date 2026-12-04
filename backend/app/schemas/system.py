@@ -33,7 +33,7 @@ class DashboardAccountDigest(BaseModel):
     avatar_url: str = ""
     cookie_status: str = "UNKNOWN"
     published_today: int = 0
-    daily_quota: int = 5
+    daily_quota: int = 50
     scheduled_pending: int = 0
 
 
@@ -112,7 +112,6 @@ class CommandSearchAccount(BaseModel):
     id: uuid.UUID
     name: str
     username: str = ""
-    group_name: str = ""
     cookie_status: str = "UNKNOWN"
     spc_u: str = ""
 
@@ -166,12 +165,53 @@ class EventsListResponse(BaseModel):
     page_size: int
 
 
+class LiveTaskItem(BaseModel):
+    id: str
+    kind: Literal["pipeline", "download", "mix", "publish", "crawl", "matching", "account", "system"]
+    label: str
+    detail: str
+    status: Literal["queued", "running"]
+    progress: int = 0
+    updated_at: datetime
+
+
+class TaskProgressItem(BaseModel):
+    id: str
+    kind: Literal["pipeline", "download", "mix", "publish", "crawl", "matching", "account", "system"]
+    label: str
+    detail: str
+    status: Literal["queued", "running", "done", "error"]
+    progress: int = 0
+    updated_at: datetime
+    updated_ms: int = 0
+
+
+class TasksListResponse(BaseModel):
+    items: list[TaskProgressItem] = Field(default_factory=list)
+    queued_count: int = 0
+    running_count: int = 0
+    finished_count: int = 0
+    error_count: int = 0
+
+
+class ClearFinishedTasksResponse(BaseModel):
+    ok: bool = True
+    cleared_count: int = 0
+
+
 class ActiveTasksSummary(BaseModel):
     downloads_active: int = 0
+    downloads_queued: int = 0
+    downloads_running: int = 0
     mix_active: int = 0
+    mix_queued: int = 0
+    mix_running: int = 0
     publish_running: int = 0
+    publish_queued: int = 0
     publish_scheduled: int = 0
     total_running: int = 0
+    total_queued: int = 0
+    live_tasks: list[LiveTaskItem] = Field(default_factory=list)
 
 
 class EventsSummaryResponse(BaseModel):
@@ -212,11 +252,35 @@ class SettingsPatchRequest(BaseModel):
 
 
 class StorageDiagnostics(BaseModel):
+    data_dir: str = ""
     media_bytes: int = 0
     renders_bytes: int = 0
     total_bytes: int = 0
     orphan_parts_count: int = 0
     events_count: int = 0
+
+
+class HardwareRecommendationSchema(BaseModel):
+    hw_accel: str = "cpu"
+    preset: str = "veryfast"
+    threads: int = 0
+    mix_concurrency: int = 2
+    download_concurrency: int = 3
+    reason: str = ""
+
+
+class HardwareDiagnostics(BaseModel):
+    os: str = ""
+    arch: str = ""
+    cpu_model: str = ""
+    cpu_cores: int = 0
+    ram_gb: float = 0.0
+    gpu_name: str = ""
+    gpu_vendor: str = "unknown"
+    gpus: list[str] = Field(default_factory=list)
+    ffmpeg_ok: bool = False
+    available_encoders: list[str] = Field(default_factory=list)
+    recommended: HardwareRecommendationSchema = Field(default_factory=HardwareRecommendationSchema)
 
 
 class SystemDiagnosticsResponse(BaseModel):
@@ -232,6 +296,7 @@ class SystemDiagnosticsResponse(BaseModel):
     ffmpeg_path: str = ""
     ffprobe_ok: bool = False
     storage: StorageDiagnostics
+    hardware: HardwareDiagnostics | None = None
     checked_at: datetime
 
 

@@ -20,8 +20,8 @@ export interface DetectedBoundingBox {
 }
 
 export interface DetectBoxesRequest {
-  image_url?: string
   tiktok_product_id?: string
+  video_id?: string
   image_index?: number
   account_id?: string | null
   target_machine_id?: string | null

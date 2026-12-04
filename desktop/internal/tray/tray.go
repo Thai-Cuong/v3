@@ -15,15 +15,15 @@ const (
 func StatusLabel(s Status) string {
 	switch s {
 	case StatusOnline:
-		return "● Trạng thái: Online"
+		return "● Đã kết nối"
 	case StatusOffline:
-		return "● Trạng thái: Offline"
+		return "● Mất kết nối"
 	case StatusConnecting:
-		return "● Trạng thái: Đang kết nối..."
+		return "● Đang kết nối..."
 	case StatusAuthRevoked:
-		return "● Trạng thái: Cần ghép nối lại (401)"
+		return "● Cần kết nối lại"
 	default:
-		return "● Trạng thái: Chưa ghép nối"
+		return "● Chưa kết nối"
 	}
 }
 
@@ -45,15 +45,15 @@ func StatusColorRGB(s Status) (r, g, b uint8) {
 func TooltipText(s Status) string {
 	switch s {
 	case StatusOnline:
-		return "Shopee Video Studio — Online"
+		return "Shopee Video Studio — Đã kết nối"
 	case StatusOffline:
-		return "Shopee Video Studio — Offline"
+		return "Shopee Video Studio — Mất kết nối"
 	case StatusConnecting:
 		return "Shopee Video Studio — Đang kết nối..."
 	case StatusAuthRevoked:
-		return "Shopee Video Studio — Cần ghép nối lại (401)"
+		return "Shopee Video Studio — Cần kết nối lại"
 	default:
-		return "Shopee Video Studio — Chưa ghép nối"
+		return "Shopee Video Studio — Chưa kết nối"
 	}
 }
 

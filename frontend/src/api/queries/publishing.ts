@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   API_BASE,
   apiRequest,
+  generateRequestId,
   getAccessToken,
   normalizeApiError,
   refreshSession,
@@ -74,7 +75,6 @@ export interface BatchCreatePublishJobsRequest {
   jitter_minutes?: number
   scheduled_slots?: string[]
   caption_template?: string
-  hashtags?: string
   auto_attach_product?: boolean
   no_cart_policy?: 'block' | 'post_without_cart'
   use_raw_video?: boolean
@@ -119,11 +119,18 @@ async function downloadAuthenticatedBlob(
   options: { method?: 'GET' | 'POST'; body?: unknown; filename: string }
 ): Promise<Blob> {
   const url = path.startsWith(API_BASE) ? path : `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`
+  const method = (options.method ?? 'GET').toUpperCase()
+  const isWriteMethod = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
   const execute = async (tokenOverride?: string): Promise<Response> => {
     const headers = new Headers()
     const token = tokenOverride !== undefined ? tokenOverride : getAccessToken()
     if (token) {
       headers.set('Authorization', `Bearer ${token}`)
+    }
+    if (isWriteMethod) {
+      // Fresh anti-replay headers on EVERY attempt (including 401 retry) to avoid 409 REPLAY_DETECTED
+      headers.set('X-Request-Id', generateRequestId())
+      headers.set('X-Request-Timestamp', String(Math.floor(Date.now() / 1000)))
     }
     let finalBody: BodyInit | undefined
     if (options.body !== undefined && options.body !== null) {
@@ -131,7 +138,7 @@ async function downloadAuthenticatedBlob(
       finalBody = JSON.stringify(options.body)
     }
     return fetch(url, {
-      method: options.method ?? 'GET',
+      method,
       headers,
       body: finalBody,
       credentials: 'include',
@@ -185,6 +192,7 @@ export function usePublishingOverview(targetDate?: string, enabled = true) {
 
 export type CreatePublishJobInput = Omit<CreatePublishJobRequest, 'idempotency_key'> & {
   idempotency_key?: string
+  target_machine_id?: string | null
 }
 
 export function useCreatePublishJob() {

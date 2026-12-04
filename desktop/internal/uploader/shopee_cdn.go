@@ -137,7 +137,7 @@ func isBlockedUploadIP(ip net.IP) bool {
 
 func validateCDNURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Hostname() == "" {
+	if err != nil || u.Hostname() == "" || u.User != nil {
 		return nil, fmt.Errorf("invalid upload URL")
 	}
 	if allowInsecureLocalhostForTests && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
@@ -145,6 +145,9 @@ func validateCDNURL(raw string) (*url.URL, error) {
 	}
 	if !strings.EqualFold(u.Scheme, "https") {
 		return nil, fmt.Errorf("CDN upload URL must use https")
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return nil, fmt.Errorf("CDN upload port %q not allowed", port)
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	allowed := false
@@ -411,7 +414,11 @@ func UploadS3SigV4WithOpts(ctx context.Context, endpointURL, accessKey, secretKe
 				return 0, "", nil, err
 			}
 			statusCode = resp.StatusCode
-			etag = strings.Trim(resp.Header.Get("ETag"), `"`)
+			rawETag := strings.TrimSpace(resp.Header.Get("ETag"))
+			if strings.HasPrefix(rawETag, "W/") || strings.HasPrefix(rawETag, "w/") {
+				rawETag = strings.TrimSpace(rawETag[2:])
+			}
+			etag = strings.Trim(rawETag, `"`)
 			respBody, _ = io.ReadAll(io.LimitReader(resp.Body, readLimit))
 			resp.Body.Close()
 			if statusCode < 300 {
@@ -497,7 +504,21 @@ func UploadS3SigV4WithOpts(ctx context.Context, endpointURL, accessKey, secretKe
 			abortUpload()
 			return fmt.Errorf("s3 part %d HTTP %d: %s", partNum, pCode, string(pBody))
 		}
-		fmt.Fprintf(&partsXML, `<Part><PartNumber>%d</PartNumber><ETag>"%s"</ETag></Part>`, partNum, etag)
+		cleanETag := strings.TrimSpace(etag)
+		if strings.HasPrefix(cleanETag, "W/") || strings.HasPrefix(cleanETag, "w/") {
+			cleanETag = strings.TrimSpace(cleanETag[2:])
+		}
+		cleanETag = strings.TrimSpace(strings.Trim(cleanETag, `"`))
+		if cleanETag == "" {
+			abortUpload()
+			return fmt.Errorf("s3 part %d missing ETag header", partNum)
+		}
+		var escapedETag bytes.Buffer
+		if err := xml.EscapeText(&escapedETag, []byte(cleanETag)); err != nil {
+			abortUpload()
+			return fmt.Errorf("s3 part %d invalid ETag: %w", partNum, err)
+		}
+		fmt.Fprintf(&partsXML, `<Part><PartNumber>%d</PartNumber><ETag>"%s"</ETag></Part>`, partNum, escapedETag.String())
 		if rErr == io.ErrUnexpectedEOF {
 			break
 		}
@@ -584,6 +605,8 @@ func UploadWangsuFallback(ctx context.Context, uploadURL, authToken, vid, filePa
 		return err
 	}
 	defer resp.Body.Close()
+	// Always close pipe reader before awaiting doneCh so early HTTP 4xx/5xx responses never deadlock the writer goroutine.
+	_ = pr.Close()
 	<-doneCh
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))

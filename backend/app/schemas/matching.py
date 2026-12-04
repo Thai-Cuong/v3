@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SearchMode = Literal["hybrid", "image", "text"]
 MatchStatus = Literal["CONFIRMED", "REVIEW", "REJECTED", "INVALIDATED"]
@@ -67,16 +67,28 @@ class MatchingTableResponse(BaseModel):
 
 
 class MatchingSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tiktok_product_id: str | None = Field(default=None, max_length=64)
     product_id: str | None = Field(default=None, max_length=64)
+    video_id: str | None = Field(default=None, max_length=64)
     mode: SearchMode = "hybrid"
     keyword: str = Field(default="", max_length=300)
-    image_url: str = Field(default="", max_length=1024)
-    image_b64: str = Field(default="", max_length=12_000_000)
     image_index: int = Field(default=0, ge=0, le=50)
     crop_box: CropBoxSchema | None = None
     account_id: str | None = Field(default=None, max_length=64)
-    limit: int = Field(default=20, ge=1, le=40)
+    limit: int = Field(default=30, ge=1, le=50)
     target_machine_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def require_owned_workflow_target(self) -> MatchingSearchRequest:
+        if not (
+            (self.tiktok_product_id or "").strip()
+            or (self.product_id or "").strip()
+            or (self.video_id or "").strip()
+        ):
+            raise ValueError("Bắt buộc phải cung cấp tiktok_product_id (hoặc product_id) hoặc video_id thuộc kho của bạn.")
+        return self
 
 
 class MatchingSearchResponse(BaseModel):
@@ -91,7 +103,7 @@ class MatchingSearchResponse(BaseModel):
 
 class BulkAutoMatchRequest(BaseModel):
     product_ids: list[str] = Field(default_factory=list, max_length=100)
-    mode: SearchMode = "text"
+    mode: SearchMode = "hybrid"
     account_id: str | None = Field(default=None, max_length=64)
     high_confidence_pct: int | None = Field(default=None, ge=1, le=100)
     target_machine_id: str | None = Field(default=None, max_length=128)
@@ -203,12 +215,19 @@ class DetectedBoundingBox(BaseModel):
 
 
 class DetectImageBoxesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     tiktok_product_id: str | None = Field(default=None, max_length=64)
     image_index: int = Field(default=0, ge=0, le=50)
-    image_url: str | None = Field(default=None, max_length=1024)
     video_id: str | None = Field(default=None, max_length=64)
     account_id: str | None = Field(default=None, max_length=64)
     target_machine_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="after")
+    def require_owned_workflow_target(self) -> DetectImageBoxesRequest:
+        if not ((self.tiktok_product_id or "").strip() or (self.video_id or "").strip()):
+            raise ValueError("Bắt buộc phải cung cấp tiktok_product_id hoặc video_id thuộc kho của bạn.")
+        return self
 
 
 class DetectImageBoxesResponse(BaseModel):

@@ -285,19 +285,24 @@ async def call_admin_update_plan(
     max_desktop_devices: int | None = None,
     price_vnd_monthly: int | None = None,
     is_active: bool | None = None,
+    extra_limits_json: dict[str, Any] | None = None,
+    create_if_missing: bool = False,
+    delete_plan: bool = False,
 ) -> dict[str, Any] | None:
+    extra_str = json.dumps(extra_limits_json) if extra_limits_json is not None else None
     res = await session.execute(
         text(
             """
             SELECT
                 code, display_name, max_shopee_accounts, daily_publish_per_account,
                 daily_api_units_limit, max_tiktok_channels, max_desktop_devices,
-                price_vnd_monthly, is_active, created_at
+                price_vnd_monthly, is_active, extra_limits_json, created_at
             FROM admin_update_plan(
                 :admin_user_id, :code, :display_name, :max_shopee_accounts,
                 :daily_publish_per_account, :daily_api_units_limit,
                 :max_tiktok_channels, :max_desktop_devices,
-                :price_vnd_monthly, :is_active
+                :price_vnd_monthly, :is_active,
+                CAST(:extra_limits_json AS jsonb), :create_if_missing, :delete_plan
             )
             """
         ),
@@ -312,7 +317,56 @@ async def call_admin_update_plan(
             "max_desktop_devices": max_desktop_devices,
             "price_vnd_monthly": price_vnd_monthly,
             "is_active": is_active,
+            "extra_limits_json": extra_str,
+            "create_if_missing": create_if_missing,
+            "delete_plan": delete_plan,
         },
     )
     row = res.mappings().first()
     return dict(row) if row is not None else None
+
+
+async def call_admin_delete_plan(
+    session: AsyncSession,
+    *,
+    admin_user_id: uuid.UUID,
+    code: str,
+) -> dict[str, Any] | None:
+    return await call_admin_update_plan(
+        session,
+        admin_user_id=admin_user_id,
+        code=code,
+        delete_plan=True,
+    )
+
+
+async def call_admin_create_plan(
+    session: AsyncSession,
+    *,
+    admin_user_id: uuid.UUID,
+    code: str,
+    display_name: str,
+    max_shopee_accounts: int,
+    daily_publish_per_account: int,
+    daily_api_units_limit: int,
+    max_tiktok_channels: int,
+    max_desktop_devices: int,
+    price_vnd_monthly: int = 0,
+    is_active: bool = True,
+    extra_limits_json: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    return await call_admin_update_plan(
+        session,
+        admin_user_id=admin_user_id,
+        code=code,
+        display_name=display_name,
+        max_shopee_accounts=max_shopee_accounts,
+        daily_publish_per_account=daily_publish_per_account,
+        daily_api_units_limit=daily_api_units_limit,
+        max_tiktok_channels=max_tiktok_channels,
+        max_desktop_devices=max_desktop_devices,
+        price_vnd_monthly=price_vnd_monthly,
+        is_active=is_active,
+        extra_limits_json=extra_limits_json or {},
+        create_if_missing=True,
+    )

@@ -7,6 +7,7 @@ import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
+from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import delete, func, select, text, update
@@ -28,6 +29,7 @@ from app.models.shopee import (
 )
 from app.routers.auth import get_current_user
 from app.schemas.accounts import (
+    AccountCheckIpResponse,
     AccountCheckResponse,
     AccountCookieResponse,
     AccountCustomOverrides,
@@ -71,9 +73,11 @@ from app.schemas.accounts import (
     TestProxyResponse,
     UpdateAccountRequest,
 )
+from app.services.activity_log import emit_realtime_safe, log_activity, log_activity_batch
 from app.services.egress_client import EgressClient, validate_proxy_url
 from app.services.shopee_gateway import ShopeeGateway, get_shopee_gateway, resolve_default_signer_client
 from app.services.shopee_headers import parse_shopee_cookie
+from app.services.task_tracker import finish_task, track_task
 from app.services.webhook_notifier import send_alert_webhook
 
 router = APIRouter(prefix="/api/v3/accounts", tags=["accounts"])
@@ -192,18 +196,39 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
-def _mask_proxy_display(proxy_url_enc: bytes | None) -> str:
+def _format_proxy_display(proxy_url_enc: bytes | None) -> str:
+    """Format stored proxy as `ip:port:user:pass` (or `ip:port` without auth) with visible password for owner copy."""
     if not proxy_url_enc:
         return ""
     try:
-        raw = decrypt_secret(proxy_url_enc)
+        raw = decrypt_secret(proxy_url_enc).strip()
     except Exception:
         return ""
-    if "@" in raw and "://" in raw:
-        scheme, rest = raw.split("://", 1)
-        _, host_part = rest.rsplit("@", 1)
-        return f"{scheme}://***:***@{host_part}"
-    return raw
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "http").lower()
+    if scheme != "http":
+        return raw
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return raw
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if (parsed.scheme or "").lower() == "https" else 80
+    user = unquote(parsed.username) if parsed.username is not None else ""
+    password = unquote(parsed.password) if parsed.password is not None else ""
+    if user or password:
+        return f"{host}:{port}:{user}:{password}"
+    return f"{host}:{port}"
+
+
+_mask_proxy_display = _format_proxy_display
 
 
 def _serialize_account_row(
@@ -228,7 +253,7 @@ def _serialize_account_row(
 
     eff_perf_range: AccountPerfRange = cast(
         AccountPerfRange,
-        acc.perf_range if acc.perf_range in ("yesterday", "7d", "30d") else user_default_perf_range,
+        acc.perf_range if acc.perf_range in ("2d", "yesterday", "7d", "30d") else user_default_perf_range,
     )
 
     cookie_status = cast(
@@ -280,7 +305,7 @@ def _serialize_account_row(
         email_masked=str(perms.get("email_masked") or ""),
         phone_masked=str(perms.get("phone_masked") or ""),
         egress_mode=egress_mode,
-        proxy_url=_mask_proxy_display(acc.proxy_url_enc),
+        proxy_url=_format_proxy_display(acc.proxy_url_enc) if egress_mode == "proxy" else "",
         proxy_status=proxy_status,
         proxy_ip=str(pmeta.get("proxy_ip") or ""),
         proxy_country=str(pmeta.get("proxy_country") or ""),
@@ -339,7 +364,6 @@ def _serialize_account_row(
         ),
         published_today=published_today,
         scheduled_pending=scheduled_pending,
-        group_name=acc.group_name,
     )
 
 
@@ -364,7 +388,7 @@ async def _load_user_account_defaults(
     ).all()
     kv: dict[str, Any] = {str(k): v for k, v in rows}
 
-    default_quota = 5
+    default_quota = 50
     for q_key in ("publish.default_daily_quota", "publishing.daily_quota"):
         if q_key in kv:
             q = _safe_int(kv[q_key], 0)
@@ -374,7 +398,7 @@ async def _load_user_account_defaults(
 
     default_range: AccountPerfRange = "7d"
     for r_key in ("accounts.default_perf_range", "accounts.perf_range"):
-        if r_key in kv and kv[r_key] in ("yesterday", "7d", "30d"):
+        if r_key in kv and kv[r_key] in ("2d", "yesterday", "7d", "30d"):
             default_range = cast(AccountPerfRange, kv[r_key])
             break
 
@@ -444,7 +468,7 @@ async def _create_single_account(
             raise AppError(
                 status_code=422,
                 code=ErrorCode.VALIDATION_ERROR,
-                message="Chế độ proxy yêu cầu cung cấp proxy_url hợp lệ.",
+                message="Vui lòng nhập Proxy hợp lệ.",
             )
         validated_proxy = await asyncio.to_thread(validate_proxy_url, payload.proxy_url)
 
@@ -452,13 +476,24 @@ async def _create_single_account(
     now = datetime.now(UTC)
 
     async with with_tenant_tx(session, user.id):
-        # 1. Serialize concurrent additions for the exact same SPC_U (even when no registry row exists yet)
+        # 1. Serialize per-user account cap checks AND concurrent additions for the same SPC_U
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended('plan_cap:shopee_account:' || :uid, 0))"),
+            {"uid": str(user.id)},
+        )
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended('spc_u:' || :spc_u, 0))"),
             {"spc_u": spc_u},
         )
 
-        # 2. Check max_shopee_accounts cap under effective plan
+        # 2. Check expired Free plan & max_shopee_accounts cap under effective plan
+        if effective_plan.hard_expired:
+            raise AppError(
+                status_code=403,
+                code=ErrorCode.PLAN_EXPIRED,
+                message="Gói dịch vụ của bạn đã hết hạn sử dụng. Vui lòng liên hệ quản trị viên để gia hạn.",
+                details={"plan_code": effective_plan.plan_code, "plan_expired": True},
+            )
         active_count = (
             await session.execute(
                 select(func.count(ShopeeAccount.id)).where(
@@ -496,7 +531,7 @@ async def _create_single_account(
             raise AppError(
                 status_code=409,
                 code=ErrorCode.SHOPEE_UID_DUPLICATE_IN_WORKSPACE,
-                message=f"Tài khoản Shopee (UID {spc_u}) đã tồn tại trong workspace của bạn.",
+                message=f"Tài khoản Shopee (UID {spc_u}) đã có trong danh sách của bạn.",
                 details={"spc_u": spc_u, "existing_account_id": str(existing_workspace_acc)},
             )
 
@@ -515,7 +550,7 @@ async def _create_single_account(
             raise AppError(
                 status_code=409,
                 code=ErrorCode.CONFLICT,
-                message=f"Tên tài khoản '{acc_name}' đã tồn tại trong workspace của bạn.",
+                message=f"Tên tài khoản '{acc_name}' đã có trong danh sách của bạn.",
                 details={"name": acc_name},
             )
 
@@ -535,7 +570,7 @@ async def _create_single_account(
                 raise AppError(
                     status_code=409,
                     code=ErrorCode.SHOPEE_UID_DUPLICATE_IN_WORKSPACE,
-                    message=f"Tài khoản Shopee (UID {spc_u}) đã được liên kết trong workspace của bạn.",
+                    message=f"Tài khoản Shopee (UID {spc_u}) đã có trong danh sách của bạn.",
                     details={"spc_u": spc_u},
                 )
             if reg.owner_user_id is not None and reg.owner_user_id != user.id:
@@ -708,7 +743,6 @@ async def _create_single_account(
             daily_quota=payload.daily_quota,
             perf_range=payload.perf_range,
             no_cart_policy=payload.no_cart_policy,
-            group_name=payload.group_name.strip(),
             enabled=payload.enabled,
             requires_approval=payload.requires_approval,
             min_interval_sec=payload.min_interval_sec,
@@ -899,8 +933,29 @@ async def create_account(
     session: AsyncSession = Depends(get_db_session),
     gateway: ShopeeGateway = Depends(get_gateway_dep),
 ) -> ShopeeAccountRow:
+    uid = current_user.id
     effective = await quota_guard.resolve_effective_plan(session, current_user)
-    acc, def_quota, def_range = await _create_single_account(session, current_user, payload, effective, gateway)
+    try:
+        acc, def_quota, def_range = await _create_single_account(session, current_user, payload, effective, gateway)
+    except AppError as exc:
+        await log_activity(
+            uid,
+            area="account",
+            level="ERROR",
+            action_status="FAILED",
+            message=f"Thêm tài khoản Shopee thất bại: {exc.message}",
+            account_name=payload.name.strip() if payload.name else "",
+            response_code=exc.status_code,
+        )
+        raise
+    await log_activity(
+        uid,
+        area="account",
+        level="SUCCESS",
+        action_status="CREATED",
+        message=f"Đã thêm tài khoản Shopee '{acc.name}' (UID {acc.spc_u}).",
+        account_name=acc.name,
+    )
     return _serialize_account_row(
         acc,
         effective_plan=effective,
@@ -916,34 +971,77 @@ async def bulk_import_accounts(
     session: AsyncSession = Depends(get_db_session),
     gateway: ShopeeGateway = Depends(get_gateway_dep),
 ) -> BulkImportAccountsResponse:
+    uid = current_user.id
     effective = await quota_guard.resolve_effective_plan(session, current_user)
     results: list[BulkImportAccountResultItem] = []
+    import_errors: list[dict[str, Any]] = []
     created = 0
     failed = 0
-    for idx, item in enumerate(payload.items):
-        parsed = parse_shopee_cookie(item.cookie)
-        try:
-            acc, _, _ = await _create_single_account(session, current_user, item, effective, gateway)
-            created += 1
-            results.append(
-                BulkImportAccountResultItem(
-                    index=idx,
-                    spc_u=acc.spc_u,
-                    ok=True,
-                    account_id=str(acc.id),
+    total_items = len(payload.items)
+    task_id = f"acc_import_{uuid.uuid4().hex[:8]}"
+    async with track_task(
+        uid,
+        task_id=task_id,
+        kind="account",
+        label=f"Nhập hàng loạt {total_items} tài khoản Shopee",
+        detail=f"Đang xử lý 0/{total_items} tài khoản...",
+        initial_progress=5,
+        timeout_sec=600,
+        enabled=total_items > 1,
+    ) as imp_task:
+        for idx, item in enumerate(payload.items):
+            parsed = parse_shopee_cookie(item.cookie)
+            try:
+                acc, _, _ = await _create_single_account(session, current_user, item, effective, gateway)
+                created += 1
+                results.append(
+                    BulkImportAccountResultItem(
+                        index=idx,
+                        spc_u=acc.spc_u,
+                        ok=True,
+                        account_id=str(acc.id),
+                    )
                 )
-            )
-        except AppError as exc:
-            failed += 1
-            results.append(
-                BulkImportAccountResultItem(
-                    index=idx,
-                    spc_u=parsed.spc_u,
-                    ok=False,
-                    error_code=exc.code,
-                    error_message=exc.message,
+            except AppError as exc:
+                failed += 1
+                results.append(
+                    BulkImportAccountResultItem(
+                        index=idx,
+                        spc_u=parsed.spc_u,
+                        ok=False,
+                        error_code=exc.code,
+                        error_message=exc.message,
+                    )
                 )
-            )
+                import_errors.append(
+                    {
+                        "action_status": "FAILED",
+                        "message": f"Nhập tài khoản Shopee #{idx + 1} (UID {parsed.spc_u or '?'}) thất bại: {exc.message}",
+                        "account_name": (item.name or "").strip(),
+                        "response_code": exc.status_code,
+                    }
+                )
+            if total_items > 1 and idx + 1 < total_items:
+                pct = max(10, min(95, int(((idx + 1) / total_items) * 100)))
+                await imp_task.update(
+                    progress=pct,
+                    detail=f"Đang xử lý {idx + 1}/{total_items} tài khoản ({created} thành công, {failed} lỗi)...",
+                )
+        summary_msg = f"Nhập hàng loạt {total_items} tài khoản Shopee: {created} thành công, {failed} lỗi."
+        if created == 0 and failed > 0:
+            await imp_task.fail(summary_msg)
+        else:
+            await imp_task.complete(summary_msg)
+    if total_items > 0:
+        lvl = "SUCCESS" if failed == 0 else ("ERROR" if created == 0 else "WARNING")
+        await log_activity_batch(
+            uid,
+            area="account",
+            summary_level=lvl,
+            summary_action_status="IMPORTED" if created > 0 else "FAILED",
+            summary_message=summary_msg,
+            item_errors=import_errors,
+        )
     return BulkImportAccountsResponse(created_count=created, failed_count=failed, results=results)
 
 
@@ -1011,28 +1109,32 @@ async def update_account(
                 raise AppError(
                     status_code=409,
                     code=ErrorCode.CONFLICT,
-                    message=f"Tên tài khoản '{new_name}' đã tồn tại trong workspace của bạn.",
+                    message=f"Tên tài khoản '{new_name}' đã có trong danh sách của bạn.",
                     details={"name": new_name},
                 )
             acc.name = new_name
         if payload.egress_mode is not None:
+            prev_mode = acc.egress_mode
             acc.egress_mode = payload.egress_mode
             if payload.egress_mode == "pc_tunnel":
-                acc.proxy_meta_json = {**(acc.proxy_meta_json or {}), "proxy_status": "DIRECT"}
+                if prev_mode != "pc_tunnel":
+                    acc.proxy_meta_json = {"proxy_status": "DIRECT"}
+                else:
+                    acc.proxy_meta_json = {**(acc.proxy_meta_json or {}), "proxy_status": "DIRECT"}
         if payload.proxy_url is not None and not preserve_existing_proxy:
             if validated_proxy:
                 acc.proxy_url_enc = encrypt_secret(validated_proxy)
-                acc.proxy_meta_json = {**(acc.proxy_meta_json or {}), "proxy_status": "UNCHECKED"}
+                acc.proxy_meta_json = {"proxy_status": "UNCHECKED"}
             else:
                 acc.proxy_url_enc = None
+                if acc.egress_mode == "pc_tunnel":
+                    acc.proxy_meta_json = {"proxy_status": "DIRECT"}
         if acc.egress_mode == "proxy" and not acc.proxy_url_enc:
             raise AppError(
                 status_code=422,
                 code=ErrorCode.VALIDATION_ERROR,
-                message="Chế độ proxy yêu cầu cung cấp proxy_url hợp lệ.",
+                message="Vui lòng nhập Proxy hợp lệ.",
             )
-        if payload.group_name is not None:
-            acc.group_name = payload.group_name.strip()
         if payload.notes is not None:
             acc.notes = payload.notes.strip()
         if payload.clear_daily_quota:
@@ -1057,6 +1159,22 @@ async def update_account(
         def_quota, def_range = await _load_user_account_defaults(session, current_user.id)
 
     await session.commit()
+    changed_notes: list[str] = []
+    if payload.cookie:
+        changed_notes.append("cập nhật Cookie")
+    if payload.proxy_url is not None or payload.egress_mode is not None:
+        changed_notes.append("đổi cấu hình Proxy/IP")
+    if payload.enabled is not None:
+        changed_notes.append("bật tài khoản" if payload.enabled else "tắt tài khoản")
+    note_suffix = f" ({', '.join(changed_notes)})" if changed_notes else ""
+    await log_activity(
+        current_user.id,
+        area="account",
+        level="INFO",
+        action_status="UPDATED",
+        message=f"Đã cập nhật tài khoản Shopee '{acc.name}'{note_suffix}.",
+        account_name=acc.name,
+    )
     return _serialize_account_row(
         acc,
         effective_plan=effective,
@@ -1097,7 +1215,7 @@ async def _archive_and_cooldown_account(
                 .values(
                     status="CANCELLED",
                     error_code="ACCOUNT_DELETED",
-                    error_message="Tài khoản Shopee đã bị xóa khỏi workspace.",
+                    error_message="Tài khoản Shopee đã bị xóa.",
                     updated_at=now,
                 )
                 .returning(PublishJob.id)
@@ -1119,6 +1237,26 @@ async def _archive_and_cooldown_account(
         await session.flush()
 
     await session.commit()
+    for (cjid,) in cancelled_rows:
+        await finish_task(
+            user_id,
+            task_id=f"publish_{cjid}",
+            kind="publish",
+            label=f"Đăng bài #{str(cjid)[:8]}",
+            status="done",
+            detail="Đã hủy do xóa tài khoản Shopee",
+        )
+        await emit_realtime_safe(
+            user_id,
+            "publish.progress",
+            {
+                "job_id": str(cjid),
+                "stage": "cancelled",
+                "status": "CANCELLED",
+                "progress": 100,
+                "message": "Đã hủy do xóa tài khoản Shopee",
+            },
+        )
     return DeleteAccountResponse(
         id=str(account_id),
         spc_u=spc_u,
@@ -1135,7 +1273,15 @@ async def delete_account(
     session: AsyncSession = Depends(get_db_session),
 ) -> DeleteAccountResponse:
     acc_uuid = _parse_uuid(account_id)
-    return await _archive_and_cooldown_account(session, current_user.id, acc_uuid)
+    res = await _archive_and_cooldown_account(session, current_user.id, acc_uuid)
+    await log_activity(
+        current_user.id,
+        area="account",
+        level="INFO",
+        action_status="DELETED",
+        message=f"Đã xóa tài khoản Shopee UID {res.spc_u} (hủy {res.jobs_cancelled} bài đăng chờ).",
+    )
+    return res
 
 
 @router.post("/bulk-delete", response_model=BulkDeleteAccountsResponse)
@@ -1144,18 +1290,27 @@ async def bulk_delete_accounts(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> BulkDeleteAccountsResponse:
+    uid = current_user.id
     results: list[DeleteAccountResponse] = []
     total_cancelled = 0
     for raw_id in payload.account_ids:
         acc_uuid = _parse_uuid(raw_id)
         try:
-            res = await _archive_and_cooldown_account(session, current_user.id, acc_uuid)
+            res = await _archive_and_cooldown_account(session, uid, acc_uuid)
             results.append(res)
             total_cancelled += res.jobs_cancelled
         except AppError as exc:
             if exc.status_code == 404:
                 continue
             raise
+    if results:
+        await log_activity(
+            uid,
+            area="account",
+            level="INFO",
+            action_status="DELETED",
+            message=f"Đã xóa hàng loạt {len(results)} tài khoản Shopee (hủy {total_cancelled} bài đăng chờ).",
+        )
     return BulkDeleteAccountsResponse(
         deleted_count=len(results),
         jobs_cancelled=total_cancelled,
@@ -1180,6 +1335,107 @@ async def get_account_cookie(
         cookie_whitelist=cookie_whitelist,
         cookie_raw=cookie_raw,
         cookie_preview=acc.cookie_preview,
+    )
+
+
+@router.post("/{account_id}/check-ip", response_model=AccountCheckIpResponse)
+async def check_account_ip(
+    account_id: str,
+    target_machine_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+    egress: EgressClient = Depends(get_egress_dep),
+) -> AccountCheckIpResponse:
+    acc_uuid = _parse_uuid(account_id)
+    async with with_tenant_tx(session, current_user.id):
+        acc = await _get_owned_account(session, current_user.id, acc_uuid)
+        mode: EgressMode = "proxy" if acc.egress_mode == "proxy" else "pc_tunnel"
+        proxy_raw = decrypt_secret(acc.proxy_url_enc) if (mode == "proxy" and acc.proxy_url_enc) else ""
+
+    if mode == "proxy":
+        if not proxy_raw:
+            return AccountCheckIpResponse(
+                ok=False,
+                egress_mode="proxy",
+                error="Chưa cấu hình Proxy.",
+            )
+        res = await egress.test_proxy(proxy_raw)
+        async with with_tenant_tx(session, current_user.id):
+            acc = await _get_owned_account(session, current_user.id, acc_uuid)
+            meta = dict(acc.proxy_meta_json or {})
+            meta["proxy_status"] = res.proxy_status
+            if res.ok and res.proxy_ip:
+                meta["proxy_ip"] = res.proxy_ip
+                meta["proxy_country"] = res.proxy_country
+                meta["proxy_isp"] = res.proxy_isp
+                meta["proxy_latency_ms"] = res.proxy_latency_ms
+            acc.proxy_meta_json = meta
+            acc.updated_at = datetime.now(UTC)
+            await session.flush()
+        await session.commit()
+        if not res.ok:
+            await log_activity(
+                current_user.id,
+                area="account",
+                level="ERROR",
+                action_status="PROXY_ERROR",
+                message=f"Kiểm tra Proxy tài khoản '{acc.name}' thất bại: {res.error or 'Proxy không phản hồi.'}",
+                account_name=acc.name,
+            )
+        return AccountCheckIpResponse(
+            ok=res.ok,
+            egress_mode="proxy",
+            ip=res.proxy_ip,
+            country=res.proxy_country,
+            isp=res.proxy_isp,
+            latency_ms=res.proxy_latency_ms,
+            desktop_offline=False,
+            error=res.error,
+        )
+
+    # No proxy (pc_tunnel): strictly check via ShopeeVideo.exe — never fall back if offline
+    res = await egress.check_pc_ip(user_id=current_user.id, target_machine_id=target_machine_id)
+    if res.error == "DESKTOP_OFFLINE":
+        await log_activity(
+            current_user.id,
+            area="account",
+            level="WARNING",
+            action_status="PROXY_ERROR",
+            message=f"Không kiểm tra được IP máy tính cho tài khoản '{acc.name}' vì ShopeeVideo.exe đang tắt.",
+            account_name=acc.name,
+        )
+        return AccountCheckIpResponse(
+            ok=False,
+            egress_mode="pc_tunnel",
+            ip="",
+            desktop_offline=True,
+            error="App máy tính chưa kết nối.",
+        )
+
+    if res.ok and res.proxy_ip:
+        async with with_tenant_tx(session, current_user.id):
+            acc = await _get_owned_account(session, current_user.id, acc_uuid)
+            acc.proxy_meta_json = {
+                **(acc.proxy_meta_json or {}),
+                "proxy_status": "DIRECT",
+                "proxy_ip": res.proxy_ip,
+                "proxy_country": res.proxy_country,
+                "proxy_isp": res.proxy_isp,
+                "proxy_latency_ms": res.proxy_latency_ms,
+            }
+            acc.updated_at = datetime.now(UTC)
+            await session.flush()
+        await session.commit()
+
+    return AccountCheckIpResponse(
+        ok=res.ok,
+        egress_mode="pc_tunnel",
+        ip=res.proxy_ip,
+        country=res.proxy_country,
+        isp=res.proxy_isp,
+        latency_ms=res.proxy_latency_ms,
+        desktop_offline=False,
+        error=res.error,
     )
 
 
@@ -1232,6 +1488,15 @@ async def check_account_live(
         def_quota, def_range = await _load_user_account_defaults(session, current_user.id)
 
     await session.commit()
+    if new_cookie_status in ("EXPIRED", "ERROR"):
+        await log_activity(
+            current_user.id,
+            area="account",
+            level="WARNING" if new_cookie_status == "EXPIRED" else "ERROR",
+            action_status="COOKIE_EXPIRED" if new_cookie_status == "EXPIRED" else "FAILED",
+            message=acc.cookie_error or f"Tài khoản '{acc.name}' (UID {acc.spc_u}) chuyển sang trạng thái {new_cookie_status}.",
+            account_name=acc.name,
+        )
     if prev_cookie_status != "EXPIRED" and new_cookie_status == "EXPIRED":
         await send_alert_webhook(
             current_user.id,
@@ -1288,6 +1553,15 @@ async def full_precheck_account(
         def_quota, def_range = await _load_user_account_defaults(session, current_user.id)
 
     await session.commit()
+    if new_cookie_status in ("EXPIRED", "ERROR"):
+        await log_activity(
+            current_user.id,
+            area="account",
+            level="WARNING" if new_cookie_status == "EXPIRED" else "ERROR",
+            action_status="COOKIE_EXPIRED" if new_cookie_status == "EXPIRED" else "FAILED",
+            message=acc.cookie_error or f"Kiểm tra điều kiện đăng '{acc.name}' thất bại ({new_cookie_status}).",
+            account_name=acc.name,
+        )
     if prev_cookie_status != "EXPIRED" and new_cookie_status == "EXPIRED":
         await send_alert_webhook(
             current_user.id,
@@ -1326,7 +1600,7 @@ async def sync_account_endpoint(
         acc = await _get_owned_account(session, current_user.id, acc_uuid)
         def_quota, def_range = await _load_user_account_defaults(session, current_user.id)
 
-    perf_range = acc.perf_range if acc.perf_range in ("yesterday", "7d", "30d") else def_range
+    perf_range = acc.perf_range if acc.perf_range in ("2d", "yesterday", "7d", "30d") else def_range
     synced = await gateway.sync_account(
         session,
         current_user,
@@ -1387,6 +1661,8 @@ async def sync_account_endpoint(
             perf["gmv_30d"] = _safe_float(perf_in.get("gmv"), 0.0)
             perf["est_commission_30d"] = _safe_float(perf_in.get("est_commission"), 0.0)
             perf["net_commission_30d"] = _safe_float(perf_in.get("net_commission"), 0.0)
+            perf["latest_data_date"] = str(perf_in.get("latest_data_date") or "")
+            perf["perf_range"] = perf_range
             perf["unread_notifications"] = _safe_int(synced.get("unread_notifications"), 0)
             acc.perf_30d_json = perf
 
@@ -1398,6 +1674,24 @@ async def sync_account_endpoint(
         await session.flush()
 
     await session.commit()
+    if new_cookie_status in ("EXPIRED", "ERROR"):
+        await log_activity(
+            current_user.id,
+            area="account",
+            level="WARNING" if new_cookie_status == "EXPIRED" else "ERROR",
+            action_status="COOKIE_EXPIRED" if new_cookie_status == "EXPIRED" else "FAILED",
+            message=acc.cookie_error or f"Đồng bộ tài khoản '{acc.name}' phát hiện Cookie {new_cookie_status}.",
+            account_name=acc.name,
+        )
+    else:
+        await log_activity(
+            current_user.id,
+            area="account",
+            level="SUCCESS",
+            action_status="SYNCED",
+            message=f"Đã đồng bộ thông tin, hiệu suất và video của tài khoản '{acc.name}'.",
+            account_name=acc.name,
+        )
     if prev_cookie_status != "EXPIRED" and new_cookie_status == "EXPIRED":
         await send_alert_webhook(
             current_user.id,
@@ -1416,14 +1710,18 @@ async def sync_account_endpoint(
 
 
 async def _load_sync_max_concurrency(session: AsyncSession, user_id: uuid.UUID) -> int:
-    raw = (
+    rows = (
         await session.execute(
-            select(UserSetting.value_json).where(
+            select(UserSetting.key, UserSetting.value_json).where(
                 UserSetting.user_id == user_id,
-                UserSetting.key == "sync.max_concurrency",
+                UserSetting.key.in_(("shopee.sync_max_concurrency", "sync.max_concurrency")),
             )
         )
-    ).scalar_one_or_none()
+    ).all()
+    kv = {str(k): v for k, v in rows}
+    raw = kv.get("shopee.sync_max_concurrency")
+    if raw is None:
+        raw = kv.get("sync.max_concurrency")
     if raw is None or isinstance(raw, bool):
         return 2
     try:
@@ -1440,67 +1738,145 @@ async def bulk_check_accounts(
     session: AsyncSession = Depends(get_db_session),
     gateway: ShopeeGateway = Depends(get_gateway_dep),
 ) -> BulkCheckAccountsResponse:
-    async with with_tenant_tx(session, current_user.id):
-        sync_conc = await _load_sync_max_concurrency(session, current_user.id)
+    uid = current_user.id
+    async with with_tenant_tx(session, uid):
+        sync_conc = await _load_sync_max_concurrency(session, uid)
     await session.commit()
 
-    async def _check_one(work_session: AsyncSession, raw_id: str) -> BulkCheckItemResult:
-        acc_uuid = _parse_uuid(raw_id)
-        try:
-            async with with_tenant_tx(work_session, current_user.id):
-                acc = await _get_owned_account(work_session, current_user.id, acc_uuid)
-            res = await gateway.check_live(
-                work_session,
-                current_user,
-                acc,
-                target_machine_id=payload.target_machine_id,
-            )
-            status = cast(ShopeeCookieStatus, str(res.get("cookie_status") or "UNKNOWN"))
-            async with with_tenant_tx(work_session, current_user.id):
-                acc = await _get_owned_account(work_session, current_user.id, acc_uuid)
-                prev_cookie_status = acc.cookie_status
-                acc.cookie_status = status
-                acc.cookie_error = str(res.get("cookie_error") or "")
-                acc.last_checked_at = datetime.now(UTC)
-                acc.updated_at = datetime.now(UTC)
-                await work_session.flush()
-            await work_session.commit()
-            if prev_cookie_status != "EXPIRED" and status == "EXPIRED":
-                await send_alert_webhook(
-                    current_user.id,
-                    event="account.cookie_expired",
-                    title=f"Cookie Shopee hết hạn ({acc.name})",
-                    message=acc.cookie_error
-                    or f"Tài khoản '{acc.name}' (UID {acc.spc_u}) đã chuyển sang trạng thái EXPIRED.",
-                    level="WARNING",
-                    details={"account_id": str(acc.id), "account_name": acc.name, "spc_u": acc.spc_u},
+    total_check = len(payload.account_ids)
+    check_task_id = f"acc_bulk_check_{uuid.uuid4().hex[:8]}"
+    done_check = 0
+    check_errors: list[dict[str, Any]] = []
+
+    async with track_task(
+        uid,
+        task_id=check_task_id,
+        kind="account",
+        label=f"Kiểm tra {total_check} tài khoản Shopee",
+        detail=f"Đang kiểm tra 0/{total_check} tài khoản...",
+        initial_progress=5,
+        timeout_sec=600,
+        enabled=total_check > 1,
+    ) as chk_task:
+
+        async def _check_one(work_session: AsyncSession, raw_id: str) -> BulkCheckItemResult:
+            nonlocal done_check
+            acc_uuid = _parse_uuid(raw_id)
+            try:
+                async with with_tenant_tx(work_session, uid):
+                    acc = await _get_owned_account(work_session, uid, acc_uuid)
+                res = await gateway.check_live(
+                    work_session,
+                    current_user,
+                    acc,
+                    target_machine_id=payload.target_machine_id,
                 )
-            return BulkCheckItemResult(
-                account_id=str(acc_uuid),
-                ok=True,
-                cookie_status=status,
-                error=str(res.get("cookie_error") or ""),
-            )
-        except AppError as exc:
-            return BulkCheckItemResult(
-                account_id=str(acc_uuid),
-                ok=False,
-                cookie_status="ERROR",
-                error=exc.message,
-            )
+                status = cast(ShopeeCookieStatus, str(res.get("cookie_status") or "UNKNOWN"))
+                async with with_tenant_tx(work_session, uid):
+                    acc = await _get_owned_account(work_session, uid, acc_uuid)
+                    prev_cookie_status = acc.cookie_status
+                    acc.cookie_status = status
+                    acc.cookie_error = str(res.get("cookie_error") or "")
+                    acc.last_checked_at = datetime.now(UTC)
+                    acc.updated_at = datetime.now(UTC)
+                    acc_name_val = acc.name
+                    acc_spc_u = acc.spc_u
+                    acc_err_val = acc.cookie_error
+                    await work_session.flush()
+                await work_session.commit()
+                if status in ("EXPIRED", "ERROR"):
+                    check_errors.append(
+                        {
+                            "level": "WARNING" if status == "EXPIRED" else "ERROR",
+                            "action_status": "COOKIE_EXPIRED" if status == "EXPIRED" else "FAILED",
+                            "message": acc_err_val or f"Tài khoản '{acc_name_val}' (UID {acc_spc_u}) trạng thái {status}.",
+                            "account_name": acc_name_val,
+                        }
+                    )
+                if prev_cookie_status != "EXPIRED" and status == "EXPIRED":
+                    await send_alert_webhook(
+                        uid,
+                        event="account.cookie_expired",
+                        title=f"Cookie Shopee hết hạn ({acc_name_val})",
+                        message=acc_err_val
+                        or f"Tài khoản '{acc_name_val}' (UID {acc_spc_u}) đã chuyển sang trạng thái EXPIRED.",
+                        level="WARNING",
+                        details={"account_id": str(acc_uuid), "account_name": acc_name_val, "spc_u": acc_spc_u},
+                    )
+                item_res = BulkCheckItemResult(
+                    account_id=str(acc_uuid),
+                    ok=True,
+                    cookie_status=status,
+                    error=str(res.get("cookie_error") or ""),
+                )
+            except AppError as exc:
+                check_errors.append(
+                    {
+                        "action_status": "FAILED",
+                        "message": f"Kiểm tra tài khoản Shopee thất bại: {exc.message}",
+                        "response_code": exc.status_code,
+                    }
+                )
+                item_res = BulkCheckItemResult(
+                    account_id=str(acc_uuid),
+                    ok=False,
+                    cookie_status="ERROR",
+                    error=exc.message,
+                )
+            done_check += 1
+            if total_check > 1 and done_check < total_check:
+                pct = max(10, min(95, int((done_check / total_check) * 100)))
+                await chk_task.update(
+                    progress=pct,
+                    detail=f"Đã kiểm tra {done_check}/{total_check} tài khoản...",
+                )
+            return item_res
 
-    if len(payload.account_ids) <= 1 or sync_conc <= 1:
-        results = [await _check_one(session, raw_id) for raw_id in payload.account_ids]
-    else:
-        sem = asyncio.Semaphore(sync_conc)
-        factory = get_session_factory()
+        if len(payload.account_ids) <= 1 or sync_conc <= 1:
+            results = [await _check_one(session, raw_id) for raw_id in payload.account_ids]
+        else:
+            sem = asyncio.Semaphore(sync_conc)
+            factory = get_session_factory()
 
-        async def _worker(raw_id: str) -> BulkCheckItemResult:
-            async with sem, factory() as worker_session:
-                return await _check_one(worker_session, raw_id)
+            async def _worker(raw_id: str) -> BulkCheckItemResult:
+                async with sem, factory() as worker_session:
+                    return await _check_one(worker_session, raw_id)
 
-        results = list(await asyncio.gather(*(_worker(rid) for rid in payload.account_ids)))
+            results = list(await asyncio.gather(*(_worker(rid) for rid in payload.account_ids)))
 
+        live_cnt = sum(1 for r in results if r.cookie_status == "LIVE")
+        exp_cnt = sum(1 for r in results if r.cookie_status == "EXPIRED")
+        err_cnt = sum(1 for r in results if not r.ok or r.cookie_status == "ERROR")
+        summary_msg = (
+            f"Kiểm tra hàng loạt {len(results)} tài khoản Shopee: "
+            f"{live_cnt} hoạt động, {exp_cnt} hết hạn, {err_cnt} lỗi."
+        )
+        if live_cnt == 0 and err_cnt > 0:
+            await chk_task.fail(summary_msg)
+        else:
+            await chk_task.complete(summary_msg)
+
+    if total_check > 1:
+        lvl = "SUCCESS" if (exp_cnt == 0 and err_cnt == 0) else ("ERROR" if live_cnt == 0 and err_cnt > 0 else "WARNING")
+        await log_activity_batch(
+            uid,
+            area="account",
+            summary_level=lvl,
+            summary_action_status="SYNCED",
+            summary_message=summary_msg,
+            item_errors=check_errors,
+        )
+    elif check_errors:
+        ce = check_errors[0]
+        await log_activity(
+            uid,
+            area="account",
+            level=str(ce.get("level") or "ERROR"),
+            action_status=str(ce.get("action_status") or "FAILED"),
+            message=str(ce.get("message") or "Kiểm tra tài khoản Shopee thất bại."),
+            account_name=str(ce.get("account_name") or ""),
+            response_code=ce.get("response_code"),
+        )
     return BulkCheckAccountsResponse(checked_count=len(results), results=results)
 
 
@@ -1576,7 +1952,7 @@ async def get_account_detail(
 @router.get("/{account_id}/performance", response_model=AccountPerformanceResponse)
 async def get_account_performance(
     account_id: str,
-    range_param: AccountPerfRange = Query(default="30d", alias="range"),
+    range_param: AccountPerfRange = Query(default="7d", alias="range"),
     refresh: bool = Query(default=False),
     target_machine_id: str | None = Query(default=None),
     current_user: User = Depends(get_current_user),
@@ -1595,7 +1971,7 @@ async def get_account_performance(
             perf_range=range_param,
             target_machine_id=target_machine_id,
         )
-        if range_param == "30d":
+        if range_param in ("7d", "30d"):
             async with with_tenant_tx(session, current_user.id):
                 acc = await _get_owned_account(session, current_user.id, acc_uuid)
                 merged = dict(acc.perf_30d_json or {})
@@ -1604,6 +1980,8 @@ async def get_account_performance(
                 merged["gmv_30d"] = perf["gmv"]
                 merged["est_commission_30d"] = perf["est_commission"]
                 merged["net_commission_30d"] = perf["net_commission"]
+                merged["latest_data_date"] = str(perf.get("latest_data_date") or "")
+                merged["perf_range"] = range_param
                 acc.perf_30d_json = merged
                 acc.updated_at = datetime.now(UTC)
                 await session.flush()
@@ -1616,6 +1994,7 @@ async def get_account_performance(
             gmv=_safe_float(perf.get("gmv"), 0.0),
             est_commission=_safe_float(perf.get("est_commission"), 0.0),
             net_commission=_safe_float(perf.get("net_commission"), 0.0),
+            latest_data_date=str(perf.get("latest_data_date") or ""),
         )
 
     cached = acc.perf_30d_json if isinstance(acc.perf_30d_json, dict) else {}
@@ -1627,6 +2006,7 @@ async def get_account_performance(
         gmv=_safe_float(cached.get("gmv_30d"), 0.0),
         est_commission=_safe_float(cached.get("est_commission_30d"), 0.0),
         net_commission=_safe_float(cached.get("net_commission_30d"), 0.0),
+        latest_data_date=str(cached.get("latest_data_date") or ""),
     )
 
 
@@ -1651,8 +2031,22 @@ async def mcn_reply_endpoint(
         is_accept=payload.is_accept,
         target_machine_id=payload.target_machine_id,
     )
+    ok_reply = bool(res.get("ok"))
+    await log_activity(
+        current_user.id,
+        area="account",
+        level="SUCCESS" if ok_reply else "ERROR",
+        action_status="UPDATED" if ok_reply else "FAILED",
+        message=(
+            f"Đã {'chấp nhận' if payload.is_accept else 'từ chối'} lời mời MCN #{payload.mcn_id} cho tài khoản '{acc.name}'."
+            if ok_reply
+            else f"Phản hồi lời mời MCN #{payload.mcn_id} thất bại cho tài khoản '{acc.name}'."
+        ),
+        account_name=acc.name,
+        response_code=int(res.get("status_code") or 200),
+    )
     return McnReplyResponse(
-        ok=bool(res.get("ok")),
+        ok=ok_reply,
         mcn_id=payload.mcn_id,
         request_id=payload.request_id,
         status_code=int(res.get("status_code") or 200),
@@ -1902,55 +2296,113 @@ async def bulk_delete_account_videos_endpoint(
 
     deleted_post_ids: list[str] = []
     failures: list[BulkDeleteAccountVideoFailure] = []
+    del_errors: list[dict[str, Any]] = []
     total_req = len(unique_post_ids)
+    uid = current_user.id
+    acc_name = acc.name
+    del_task_id = f"acc_del_vids_{acc_uuid.hex[:8]}"
 
-    for idx, post_id in enumerate(unique_post_ids):
-        try:
-            res = await gateway.delete_account_video(
-                session,
-                current_user,
-                acc,
-                post_id=post_id,
-                target_machine_id=payload.target_machine_id,
-            )
-            if res.get("ok"):
-                deleted_post_ids.append(post_id)
-            else:
-                failures.append(
-                    BulkDeleteAccountVideoFailure(
-                        post_id=post_id,
-                        error=str(res.get("error") or "Không thể xóa video trên Shopee."),
+    async with track_task(
+        uid,
+        task_id=del_task_id,
+        kind="account",
+        label=f"Xóa {total_req} video trên kênh {acc_name}",
+        detail=f"Đang xóa 0/{total_req} video trên Shopee...",
+        initial_progress=5,
+        timeout_sec=600,
+        enabled=total_req > 1,
+    ) as del_task:
+        for idx, post_id in enumerate(unique_post_ids):
+            try:
+                res = await gateway.delete_account_video(
+                    session,
+                    current_user,
+                    acc,
+                    post_id=post_id,
+                    target_machine_id=payload.target_machine_id,
+                )
+                if res.get("ok"):
+                    deleted_post_ids.append(post_id)
+                else:
+                    err_txt = str(res.get("error") or "Không thể xóa video trên Shopee.")
+                    failures.append(BulkDeleteAccountVideoFailure(post_id=post_id, error=err_txt))
+                    del_errors.append(
+                        {
+                            "action_status": "FAILED",
+                            "message": f"Xóa video Shopee #{post_id} thất bại: {err_txt}",
+                            "account_name": acc_name,
+                            "video_id": post_id,
+                        }
+                    )
+            except AppError as exc:
+                failures.append(BulkDeleteAccountVideoFailure(post_id=post_id, error=exc.message))
+                del_errors.append(
+                    {
+                        "action_status": "FAILED",
+                        "message": f"Xóa video Shopee #{post_id} thất bại: {exc.message}",
+                        "account_name": acc_name,
+                        "video_id": post_id,
+                        "response_code": exc.status_code,
+                    }
+                )
+            except Exception as exc:
+                failures.append(BulkDeleteAccountVideoFailure(post_id=post_id, error=str(exc)))
+                del_errors.append(
+                    {
+                        "action_status": "FAILED",
+                        "message": f"Xóa video Shopee #{post_id} thất bại: {exc}",
+                        "account_name": acc_name,
+                        "video_id": post_id,
+                    }
+                )
+
+            if total_req > 1 and idx + 1 < total_req:
+                pct = max(10, min(95, int(((idx + 1) / total_req) * 100)))
+                await del_task.update(
+                    progress=pct,
+                    detail=f"Đã xử lý {idx + 1}/{total_req} video ({len(deleted_post_ids)} đã xóa, {len(failures)} lỗi)...",
+                )
+
+            if idx < total_req - 1 and _BULK_DELETE_PACE_SEC > 0:
+                await asyncio.sleep(_BULK_DELETE_PACE_SEC)
+
+        if deleted_post_ids:
+            now = datetime.now(UTC)
+            async with with_tenant_tx(session, uid):
+                await session.execute(
+                    delete(ShopeeAccountVideo).where(
+                        ShopeeAccountVideo.user_id == uid,
+                        ShopeeAccountVideo.account_id == acc_uuid,
+                        ShopeeAccountVideo.post_id.in_(deleted_post_ids),
                     )
                 )
-        except AppError as exc:
-            failures.append(BulkDeleteAccountVideoFailure(post_id=post_id, error=exc.message))
-        except Exception as exc:
-            failures.append(BulkDeleteAccountVideoFailure(post_id=post_id, error=str(exc)))
+                db_acc = await _get_owned_account(session, uid, acc_uuid)
+                perf = dict(db_acc.perf_30d_json or {})
+                prev_cnt = _safe_int(perf.get("channel_video_count"), 0)
+                perf["channel_video_count"] = max(0, prev_cnt - len(deleted_post_ids))
+                db_acc.perf_30d_json = perf
+                db_acc.updated_at = now
+                await session.flush()
+            await session.commit()
 
-        if idx < total_req - 1 and _BULK_DELETE_PACE_SEC > 0:
-            await asyncio.sleep(_BULK_DELETE_PACE_SEC)
+        del_summary = f"Xóa hàng loạt {total_req} video trên kênh '{acc_name}': {len(deleted_post_ids)} thành công, {len(failures)} lỗi."
+        if len(deleted_post_ids) == 0 and len(failures) > 0:
+            await del_task.fail(del_summary)
+        else:
+            await del_task.complete(del_summary)
 
-    if deleted_post_ids:
-        now = datetime.now(UTC)
-        async with with_tenant_tx(session, current_user.id):
-            await session.execute(
-                delete(ShopeeAccountVideo).where(
-                    ShopeeAccountVideo.user_id == current_user.id,
-                    ShopeeAccountVideo.account_id == acc.id,
-                    ShopeeAccountVideo.post_id.in_(deleted_post_ids),
-                )
-            )
-            db_acc = await _get_owned_account(session, current_user.id, acc_uuid)
-            perf = dict(db_acc.perf_30d_json or {})
-            prev_cnt = _safe_int(perf.get("channel_video_count"), 0)
-            perf["channel_video_count"] = max(0, prev_cnt - len(deleted_post_ids))
-            db_acc.perf_30d_json = perf
-            db_acc.updated_at = now
-            await session.flush()
-        await session.commit()
-
+    lvl = "SUCCESS" if not failures else ("ERROR" if not deleted_post_ids else "WARNING")
+    await log_activity_batch(
+        uid,
+        area="account",
+        summary_level=lvl,
+        summary_action_status="DELETED" if deleted_post_ids else "FAILED",
+        summary_message=del_summary,
+        item_errors=del_errors,
+        account_name=acc_name,
+    )
     return BulkDeleteAccountVideosResponse(
-        account_id=str(acc.id),
+        account_id=str(acc_uuid),
         requested=total_req,
         deleted_count=len(deleted_post_ids),
         failed_count=len(failures),
@@ -1998,8 +2450,22 @@ async def delete_account_video_endpoint(
             db_acc.perf_30d_json = perf
             await session.flush()
         await session.commit()
+    ok_del = bool(res.get("ok"))
+    await log_activity(
+        current_user.id,
+        area="account",
+        level="INFO" if ok_del else "ERROR",
+        action_status="DELETED" if ok_del else "FAILED",
+        message=(
+            f"Đã xóa video Shopee #{post_id} trên kênh '{acc.name}'."
+            if ok_del
+            else f"Xóa video Shopee #{post_id} trên kênh '{acc.name}' thất bại: {res.get('error') or 'Không xác định.'}"
+        ),
+        account_name=acc.name,
+        video_id=post_id,
+    )
     return DeleteAccountVideoResponse(
-        ok=bool(res.get("ok")),
+        ok=ok_del,
         account_id=str(acc.id),
         post_id=post_id,
         error=str(res.get("error") or ""),

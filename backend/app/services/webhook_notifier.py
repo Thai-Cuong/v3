@@ -18,6 +18,7 @@ from sqlalchemy import select
 from app.core.database import get_session_factory, with_tenant_tx
 from app.core.ssrf import SSRFBlockedError, safe_http_request
 from app.models.publishing import UserSetting
+from app.services.activity_log import log_activity
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +105,15 @@ async def send_alert_webhook(
             resp.status_code,
             user_id,
         )
+        await log_activity(
+            user_id,
+            area="system",
+            level="WARNING",
+            action_status="WEBHOOK_FAILED",
+            message=f"Gửi cảnh báo Webhook ({event}) thất bại (HTTP {resp.status_code}). Hãy kiểm tra lại Link Webhook trong Cài đặt.",
+            response_code=resp.status_code,
+            session_factory=session_factory,
+        )
         return False
     except SSRFBlockedError as exc:
         logger.warning(
@@ -112,6 +122,14 @@ async def send_alert_webhook(
             user_id,
             exc,
         )
+        await log_activity(
+            user_id,
+            area="system",
+            level="WARNING",
+            action_status="WEBHOOK_FAILED",
+            message=f"Cảnh báo Webhook ({event}) bị chặn vì Link Webhook không hợp lệ.",
+            session_factory=session_factory,
+        )
         return False
     except Exception as exc:
         logger.warning(
@@ -119,5 +137,13 @@ async def send_alert_webhook(
             event,
             user_id,
             exc,
+        )
+        await log_activity(
+            user_id,
+            area="system",
+            level="WARNING",
+            action_status="WEBHOOK_FAILED",
+            message=f"Không thể gửi cảnh báo tới Link Webhook ({event}): {exc}",
+            session_factory=session_factory,
         )
         return False

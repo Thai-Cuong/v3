@@ -100,7 +100,7 @@ export function normalizeQuota(quota: QuotaStatus | null | undefined): Normalize
   const shopeeUsed = quota?.shopee_requests_used ?? 0
   return {
     planCode: quota?.effective_plan_code || quota?.plan_code || nested?.code || 'free',
-    displayName: quota?.plan_display_name || nested?.display_name || 'Dùng thử',
+    displayName: quota?.plan_display_name || nested?.display_name || 'Free',
     planExpired: Boolean(quota?.plan_expired),
     planExpiresAt: quota?.plan_expires_at ?? null,
     maxShopeeAccounts: quota?.max_shopee_accounts ?? nested?.max_shopee_accounts ?? 1,
@@ -111,7 +111,7 @@ export function normalizeQuota(quota: QuotaStatus | null | undefined): Normalize
     tiktokRequestsUsed: tiktokUsed,
     shopeeRequestsUsed: shopeeUsed,
     shopeeSignsUsed: quota?.shopee_signs_used ?? 0,
-    totalApiUnitsUsed: quota?.total_api_units_used ?? tiktokUsed + shopeeUsed,
+    totalApiUnitsUsed: quota?.total_api_units_used ?? shopeeUsed,
     publishTotalUsed: quota?.publish_total_used ?? 0,
     shopeeAccountsUsed: quota?.shopee_accounts_used ?? 0,
     tiktokChannelsUsed: quota?.tiktok_channels_used ?? 0,
@@ -147,6 +147,7 @@ export interface VideoPreviewRequest {
   durationSeconds?: number | null
   thumbnailUrl?: string | null
   localAssetId?: string | null
+  deviceMachineId?: string | null
   presetName?: string | null
   productTitle?: string | null
   productPrice?: number | null

@@ -54,13 +54,14 @@ GRANT USAGE, CREATE ON SCHEMA public TO svs_migrator;
 -- are applied explicitly by migration 001_initial_v3_schema.py (principle of least privilege).
 GRANT USAGE ON SCHEMA public TO svs_app;
 
+-- Revoke implicit PUBLIC function execution on user-defined functions BEFORE creating
+-- standard extensions so extension functions (unaccent/pg_trgm/pgcrypto) remain callable by svs_app.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE svs_migrator IN SCHEMA public
+    REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+
 -- Pre-create required extensions as superuser so NOSUPERUSER svs_migrator never crashes on PG16
 CREATE EXTENSION IF NOT EXISTS unaccent;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
-
--- Revoke implicit PUBLIC function execution by default
-REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
-ALTER DEFAULT PRIVILEGES FOR ROLE svs_migrator IN SCHEMA public
-    REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 EOSQL

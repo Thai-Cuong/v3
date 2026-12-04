@@ -20,6 +20,8 @@ FAST_ACTIONS: frozenset[str] = frozenset(
         "cleanup_storage",
         "delete_asset",
         "set_concurrency",
+        "check_ip",
+        "hardware_profile",
     }
 )
 NETWORK_ACTIONS: frozenset[str] = frozenset({"http_proxy"})

@@ -72,61 +72,42 @@ from app.workers.arq_settings import EVERY_5_MINUTES, build_worker_jobs
 from tests.conftest import BACKEND_DIR, UserFactory
 
 EXPECTED_V2_SECTION_COUNTS: list[tuple[str, int]] = [
-    ("Thu thập TikTok", 3),
-    ("Ghép sản phẩm", 4),
-    ("Video Mix & FFmpeg", 19),
-    ("Đăng & Lịch Shopee", 9),
-    ("Tài khoản Shopee", 1),
-    ("Lưu trữ & Cảnh báo", 3),
-    ("Hiệu năng & Tự động hóa", 6),
+    ("Tối ưu FFmpeg", 5),
+    ("Luồng chạy & Tự động", 8),
+    ("Quét kênh TikTok", 3),
+    ("Ghép sản phẩm", 2),
+    ("Lịch đăng & Tài khoản", 7),
+    ("Hệ thống & Bộ nhớ", 2),
 ]
 
 EXPECTED_V2_39_KEYS: tuple[str, ...] = (
+    "ffmpeg.hw_accel",
+    "ffmpeg.preset",
+    "ffmpeg.threads",
+    "studio.timeline_fps",
+    "ffmpeg.crf",
+    "download.max_concurrency",
+    "mix.max_concurrency",
+    "matching.max_concurrency",
+    "publish.max_concurrency",
+    "tiktok.sync_max_concurrency",
+    "shopee.sync_max_concurrency",
+    "pipeline.auto_prepare_on_match",
+    "pipeline.auto_prepare_no_cart_videos",
     "tiktok.default_video_count",
     "tiktok.only_with_products",
     "tiktok.min_views",
     "matching.default_mode",
     "shopee.search_result_limit",
-    "matching.high_confidence",
-    "memory.enabled",
-    "studio.default_resolution",
-    "studio.timeline_fps",
-    "ffmpeg.video_codec",
-    "ffmpeg.crf",
-    "mix.android_clean",
-    "mix.flip_h",
-    "mix.speed",
-    "mix.crop_zoom",
-    "mix.start_trim",
-    "mix.end_trim",
-    "mix.fit",
-    "mix.brightness",
-    "mix.contrast",
-    "mix.saturation",
-    "mix.sharpen",
-    "mix.audio_pitch",
-    "mix.volume",
-    "mix.mute",
-    "mix.text_position",
     "publish.default_daily_quota",
-    "publish.default_interval_minutes",
-    "publish.auto_attach_cart",
-    "publish.no_cart_policy",
     "publish.default_window_start",
     "publish.default_window_end",
-    "publish.default_jitter_minutes",
+    "publish.no_cart_policy",
     "publish.caption_template",
     "publish.default_hashtags",
     "accounts.default_perf_range",
     "storage.retention_days",
-    "storage.max_backups",
     "alerts.webhook_url",
-    "download.max_concurrency",
-    "mix.max_concurrency",
-    "publish.max_concurrency",
-    "sync.max_concurrency",
-    "pipeline.auto_prepare_on_match",
-    "pipeline.auto_prepare_no_cart_videos",
 )
 
 
@@ -231,18 +212,18 @@ async def test_r1_settings_39_v2_parity_optimistic_locking_validation_and_force_
     assert role_row["rolsuper"] is False
     assert role_row["rolbypassrls"] is False
 
-    # 1. Exact 45 keys & 7 sections (Wave 7)
+    # 1. Exact 27 canonical settings across 5 unified sections
     schema_resp = await async_client.get("/api/v3/settings/schema", headers=headers_a)
     assert schema_resp.status_code == 200
     s_json = schema_resp.json()
-    assert s_json["total"] == 45
+    assert s_json["total"] == 27
     assert tuple(item["key"] for item in s_json["items"]) == EXPECTED_V2_39_KEYS
     assert s_json["sections"] == [sec for sec, _ in EXPECTED_V2_SECTION_COUNTS]
     for sec_name, expected_cnt in EXPECTED_V2_SECTION_COUNTS:
         actual_cnt = sum(1 for item in s_json["items"] if item["section"] == sec_name)
         assert actual_cnt == expected_cnt, f"Section {sec_name} expected {expected_cnt}, got {actual_cnt}"
 
-    # 2. Defaults include all 39 keys + 2 internal UI/preset keys
+    # 2. Defaults include all 27 keys + 2 internal UI/preset keys
     init_a = (await async_client.get("/api/v3/settings", headers=headers_a)).json()
     assert init_a["revision"] == 1
     for k in EXPECTED_V2_39_KEYS:
@@ -257,18 +238,18 @@ async def test_r1_settings_39_v2_parity_optimistic_locking_validation_and_force_
         json={
             "base_revision": 1,
             "changes": {
-                "tiktok.default_video_count": 80,
-                "publish.no_cart_policy": "post_without_cart",
+                "tiktok.default_video_count": 75,
+                "publish.no_cart_policy": "block",
                 "publish.default_window_start": "07:30",
                 "publish.default_window_end": "21:45",
-                "mix.audio_pitch": 1.03,
+                "ffmpeg.hw_accel": "nvenc",
                 "ui.sidebar_collapsed": True,
             },
         },
     )
     assert patch_ok.status_code == 200, patch_ok.text
     assert patch_ok.json()["revision"] == 2
-    assert patch_ok.json()["values"]["tiktok.default_video_count"] == 80
+    assert patch_ok.json()["values"]["tiktok.default_video_count"] == 75
     assert patch_ok.json()["values"]["ui.sidebar_collapsed"] is True
 
     # Direct SQL under Tenant B RLS context sees 0 rows of Tenant A's settings
@@ -277,7 +258,7 @@ async def test_r1_settings_39_v2_parity_optimistic_locking_validation_and_force_
         assert b_rows == []
     get_b = (await async_client.get("/api/v3/settings", headers=headers_b)).json()
     assert get_b["revision"] == 1
-    assert get_b["values"]["tiktok.default_video_count"] == 50
+    assert get_b["values"]["tiktok.default_video_count"] == 30
 
     # 4. Stale base_revision rejected with 409 CONFLICT
     stale = await async_client.patch(
@@ -288,15 +269,16 @@ async def test_r1_settings_39_v2_parity_optimistic_locking_validation_and_force_
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "CONFLICT"
 
-    # 5. Adversarial validation: bool-as-int, bool-as-float, bounds, enum, HH:MM, SSRF webhook
+    # 5. Adversarial validation: bool-as-int, bounds, enum, HH:MM, SSRF webhook
     invalid_patches: list[dict[str, Any]] = [
         {"tiktok.default_video_count": True},
-        {"mix.speed": False},
+        {"ffmpeg.threads": False},
         {"tiktok.only_with_products": 1},
         {"tiktok.default_video_count": 0},
         {"tiktok.default_video_count": 501},
-        {"mix.brightness": 0.99},
+        {"ffmpeg.crf": 99},
         {"matching.default_mode": "UNKNOWN_MODE"},
+        {"ffmpeg.hw_accel": "vulkan"},
         {"publish.default_window_start": "8:00"},
         {"publish.default_window_end": "24:00"},
         {"alerts.webhook_url": "http://hooks.example.com/non-https"},
@@ -591,7 +573,7 @@ async def test_r1_tc_6_3_unaccent_vi_search_wildcard_safety_and_dashboard_quota_
     assert dash["daily_quota"] == me_quota
     assert dash["daily_quota"]["shopee_requests_used"] == 2
     assert dash["daily_quota"]["tiktok_requests_used"] == 1
-    assert dash["daily_quota"]["total_api_units_used"] == 3
+    assert dash["daily_quota"]["total_api_units_used"] == 2  # Wave 8: Shopee-only quota deduction
     assert dash["live_published"] == 1
     assert dash["mixed_videos"] == 1
     assert [step["completed"] for step in dash["pipeline_steps"]] == [True, True, False, True, True]
@@ -920,7 +902,7 @@ async def test_r1_dynamic_wiring_broken_subimport_admin_suspend_and_live_uvicorn
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
             assert live_schema.status_code == 200
-            assert live_schema.json()["total"] == 45
+            assert live_schema.json()["total"] == 27
     finally:
         if proc.returncode is None:
             proc.terminate()

@@ -570,6 +570,23 @@ async def test_r1_aud010_http_commission_refresh_signed_8headers_and_cover_fallb
     user, token, _ = await create_verified_user(email="r1_aud010@test.local", plan_code="vip2")
     hdr = {"Authorization": f"Bearer {token}"}
     acc = await _seed_dom_account(db_session, user.id, spc_u="88010001")
+    # Wave 8 Pillar 1: refresh-commissions requires (shop_id, item_id) to exist in user's shopee_products
+    async with with_tenant_tx(db_session, user.id):
+        db_session.add(
+            ShopeeProduct(
+                user_id=user.id,
+                external_id="900719925474099322_900719925474099311",
+                item_id="900719925474099311",
+                shop_id="900719925474099322",
+                title="AUD-010 Commission Item",
+                price_vnd=150000,
+                comm_rate=Decimal("0.0500"),
+                image_url="",
+                images_json=[],
+            )
+        )
+        await db_session.flush()
+    await db_session.commit()
 
     egress = _R1DomainEgress()
     signer = _R1DomainSigner()
@@ -649,17 +666,17 @@ async def test_r1_aud012_patch_account_masked_proxy_roundtrip_preserves_secret_c
     acc = await _seed_dom_account(db_session, user.id, spc_u="88012001", proxy_url=original_proxy)
     acc_uuid = acc.id
 
-    # 1. GET /api/v3/accounts returns masked `http://***:***@203.113.148.88:8080`
+    # 1. GET /api/v3/accounts returns clear `ip:port:user:pass` format
     list_res = await async_client.get("/api/v3/accounts", headers=hdr)
     assert list_res.status_code == 200
-    masked_proxy = list_res.json()["items"][0]["proxy_url"]
-    assert masked_proxy == "http://***:***@203.113.148.88:8080"
+    displayed_proxy = list_res.json()["items"][0]["proxy_url"]
+    assert displayed_proxy == "203.113.148.88:8080:vip_user_99:super_secret_pw"
 
-    # 2. Sending masked `proxy_url` back on PATCH MUST preserve original encrypted credentials!
+    # 2. Sending legacy masked `http://***:***@host:port` back on PATCH MUST preserve original encrypted credentials!
     patch_masked = await async_client.patch(
         f"/api/v3/accounts/{acc_uuid}",
         headers=hdr,
-        json={"name": "Updated Without Corrupting Proxy", "proxy_url": masked_proxy},
+        json={"name": "Updated Without Corrupting Proxy", "proxy_url": "http://***:***@203.113.148.88:8080"},
     )
     assert patch_masked.status_code == 200
 
@@ -904,9 +921,8 @@ async def test_r1_aud014_matching_price_threshold_cache_before_fetch_bulk_cache_
             json={
                 "product_id": "tt_prod_014_a",
                 "mode": "image",
-                "image_url": "https://p16-va.ibytedtos.com/obj/shared_014.jpg",
                 "account_id": str(acc.id),
-                "limit": 5,
+                "limit": 30,
             },
         )
         assert s_miss.status_code == 200 and s_miss.json()["cached"] is False
@@ -918,15 +934,14 @@ async def test_r1_aud014_matching_price_threshold_cache_before_fetch_bulk_cache_
             json={
                 "product_id": "tt_prod_014_a",
                 "mode": "image",
-                "image_url": "https://p16-va.ibytedtos.com/obj/shared_014.jpg",
                 "account_id": str(acc.id),
-                "limit": 5,
+                "limit": 30,
             },
         )
         assert s_hit.status_code == 200 and s_hit.json()["cached"] is True
         assert len(fetched_urls) == 1
 
-        # 3. `bulk_auto_match` (`mode="image"`, even with empty title!) hits Redis cache, upserts candidate & confirms!
+        # 3. Method A `bulk_auto_match` (`mode="image"`, even with empty title!) hits Redis cache, upserts candidate & moves to REVIEW (no blind auto-confirm)
         b_ok = await async_client.post(
             "/api/v3/matching/bulk-auto",
             headers=hdr,
@@ -934,15 +949,14 @@ async def test_r1_aud014_matching_price_threshold_cache_before_fetch_bulk_cache_
                 "account_id": str(acc.id),
                 "product_ids": ["tt_prod_014_b"],
                 "mode": "image",
-                "high_confidence_pct": 85,
             },
         )
         assert b_ok.status_code == 200
-        assert b_ok.json()["auto_confirmed"] == 1
+        assert b_ok.json()["auto_confirmed"] == 0
+        assert b_ok.json()["review_needed"] == 1
         assert len(fetched_urls) == 1  # Reused cached image search!
 
-        # Also verify when 5 matches are already CONFIRMED on tp3_low (so new candidate CANNOT auto-confirm),
-        # `did_confirm_or_matched` is False -> sets `REVIEW` instead of false `MATCHED` if unconfirmed, or test high threshold 99 -> REVIEW
+        # Low confidence product also lands in REVIEW cleanly
         b_review = await async_client.post(
             "/api/v3/matching/bulk-auto",
             headers=hdr,
@@ -950,7 +964,6 @@ async def test_r1_aud014_matching_price_threshold_cache_before_fetch_bulk_cache_
                 "account_id": str(acc.id),
                 "product_ids": ["tt_prod_014_low"],
                 "mode": "image",
-                "high_confidence_pct": 99,
             },
         )
         assert b_review.status_code == 200
@@ -961,7 +974,7 @@ async def test_r1_aud014_matching_price_threshold_cache_before_fetch_bulk_cache_
         async with with_tenant_tx(db_session, user.id):
             row_tp2 = await db_session.get(TiktokProduct, tp2_uuid)
             row_tp3 = await db_session.get(TiktokProduct, tp3_uuid)
-            assert row_tp2 is not None and row_tp2.auto_match_status == "MATCHED"
+            assert row_tp2 is not None and row_tp2.auto_match_status == "REVIEW"
             assert row_tp3 is not None and row_tp3.auto_match_status == "REVIEW"
 
         # 4. Confirming 6th match raises 409 AND commits `MatchAudit(CONFIRM_BLOCKED_MAX_5)` in independent session!

@@ -27,6 +27,13 @@ import {
   StatusText,
 } from '@/components/ui'
 
+function formatSheetSourceType(sourceType?: string): string {
+  const key = String(sourceType || '').toLowerCase()
+  if (key.includes('google')) return 'Google Sheets'
+  if (key.includes('csv')) return 'File CSV'
+  return 'File Excel'
+}
+
 export default function SheetImportTab({
   onImported,
 }: {
@@ -57,7 +64,7 @@ export default function SheetImportTab({
     setErrorBanner(null)
     try {
       await downloadSheetTemplate()
-      pushToast('success', 'Đã tải xuống tệp mẫu lịch đăng (.xlsx)')
+      pushToast('success', 'Đã tải xuống file mẫu lịch đăng (.xlsx)')
     } catch (err) {
       const msg = formatErr(err)
       setErrorBanner(msg)
@@ -72,7 +79,7 @@ export default function SheetImportTab({
     setErrorBanner(null)
     try {
       await exportSheetJobs({})
-      pushToast('success', 'Đã xuất danh sách lịch đăng ra tệp Excel (.xlsx)')
+      pushToast('success', 'Đã xuất danh sách lịch đăng ra file Excel (.xlsx)')
     } catch (err) {
       const msg = formatErr(err)
       setErrorBanner(msg)
@@ -112,7 +119,7 @@ export default function SheetImportTab({
   const handlePreviewGoogleSheet = () => {
     const trimmed = sheetUrl.trim()
     if (!trimmed) {
-      setErrorBanner('Vui lòng dán đường dẫn Google Sheets trước khi xem trước.')
+      setErrorBanner('Vui lòng dán link Google Sheets trước khi xem trước.')
       return
     }
     setSelectedFile(null)
@@ -129,7 +136,7 @@ export default function SheetImportTab({
           : null)
 
     if (!source) {
-      setErrorBanner('Vui lòng tải lên tệp Excel/CSV hoặc dán đường dẫn Google Sheets trước.')
+      setErrorBanner('Vui lòng tải lên file Excel/CSV hoặc dán link Google Sheets trước.')
       return
     }
     setErrorBanner(null)
@@ -138,7 +145,7 @@ export default function SheetImportTab({
       setImportSummary(res)
       pushToast(
         res.error_count > 0 || res.quota_blocked_count > 0 ? 'warning' : 'success',
-        `Đã nhập ${res.created_count} bài đăng (bỏ qua ${res.skipped_count}, chặn hạn mức ${res.quota_blocked_count}, lỗi ${res.error_count})`
+        `Đã nhập ${res.created_count} bài đăng (bỏ qua ${res.skipped_count}, hết lượt đăng ${res.quota_blocked_count}, lỗi ${res.error_count})`
       )
       onImported?.()
     } catch (err) {
@@ -153,8 +160,8 @@ export default function SheetImportTab({
 
   return (
     <SectionPanel
-      title="Nhập Excel / Google Sheets"
-      subtitle="Kiểm tra hợp lệ từng dòng (tài khoản, video, sản phẩm Shopee, khung giờ GMT+7) trước khi nhập hàng loạt vào lịch đăng."
+      title="Nhập từ Excel / Google Sheets"
+      subtitle="Tải file mẫu, điền lịch đăng rồi tải lên hoặc dán link Google Sheets để kiểm tra trước khi nhập."
       actions={
         <>
           <Button
@@ -169,7 +176,7 @@ export default function SheetImportTab({
             ref={fileInputRef}
             type="file"
             accept=".xlsx,.csv"
-            aria-label="Chọn tệp Excel hoặc CSV"
+            aria-label="Chọn file Excel hoặc CSV"
             className="hidden"
             onChange={handleFileChange}
           />
@@ -195,7 +202,7 @@ export default function SheetImportTab({
       <div className="flex flex-col gap-5 p-5">
         <div className="flex flex-wrap items-end gap-3">
           <FormField
-            label="Đường dẫn Google Sheets (chia sẻ công khai 'Ai có liên kết đều xem được')"
+            label="Link Google Sheets (bật chia sẻ công khai)"
             className="min-w-[280px] flex-1"
           >
             <Input
@@ -230,7 +237,7 @@ export default function SheetImportTab({
               <span>
                 Kết quả nhập: <strong className="font-mono">{importSummary.created_count}</strong> đã tạo ·{' '}
                 <strong className="font-mono">{importSummary.skipped_count}</strong> bỏ qua ·{' '}
-                <strong className="font-mono">{importSummary.quota_blocked_count}</strong> chặn hạn mức ngày ·{' '}
+                <strong className="font-mono">{importSummary.quota_blocked_count}</strong> hết lượt đăng ngày ·{' '}
                 <strong className="font-mono">{importSummary.error_count}</strong> lỗi
               </span>
             </div>
@@ -240,14 +247,14 @@ export default function SheetImportTab({
         {!preview || rows.length === 0 ? (
           <EmptyState
             icon={<FileSpreadsheet className="h-5 w-5" />}
-            title="Chưa nạp bảng tính nào"
-            detail="Tải lên tệp .xlsx/.csv hoặc dán liên kết Google Sheets rồi bấm Xem trước để kiểm tra hợp lệ từng dòng."
+            title="Chưa có dữ liệu xem trước"
+            detail="Tải file Excel/CSV hoặc dán link Google Sheets rồi bấm Xem trước."
           />
         ) : (
           <div className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-ink-muted">
               <span>
-                Nguồn: <strong className="text-ink">{preview.source_type}</strong> · Tổng{' '}
+                Nguồn: <strong className="text-ink">{formatSheetSourceType(preview.source_type)}</strong> · Tổng{' '}
                 <strong className="font-mono text-ink">{preview.total_rows}</strong> dòng ·{' '}
                 <strong className="font-mono text-emerald-700">{preview.valid_rows}</strong> hợp lệ
                 {preview.warning_rows > 0 ? ` · ${preview.warning_rows} cảnh báo` : ''}
@@ -275,10 +282,10 @@ export default function SheetImportTab({
                   <tr className="border-b border-line bg-surface-subtle/75 text-[12px] font-semibold text-ink-muted">
                     <th className="px-3.5 py-2.5">Dòng</th>
                     <th className="px-3.5 py-2.5">Tài khoản</th>
-                    <th className="px-3.5 py-2.5">Video &amp; Caption</th>
+                    <th className="px-3.5 py-2.5">Video &amp; Mô tả</th>
                     <th className="px-3.5 py-2.5">Sản phẩm / Mix</th>
-                    <th className="px-3.5 py-2.5">Giờ hẹn (GMT+7)</th>
-                    <th className="px-3.5 py-2.5">Thẩm định</th>
+                    <th className="px-3.5 py-2.5">Giờ đăng</th>
+                    <th className="px-3.5 py-2.5">Kiểm tra</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line-subtle bg-surface">

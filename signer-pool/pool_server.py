@@ -20,20 +20,38 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gc
 import hashlib
 import hmac
 import json
 import os
 import platform
 import re
+import secrets
 import signal
 import sys
+import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+
+def _configure_utf8_stdio() -> None:
+    """Force UTF-8 stdio in both parent and Windows-spawned worker processes (Trap #5)."""
+    os.environ.setdefault("PYTHONUTF8", "1")
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_configure_utf8_stdio()
 
 
 def _resolve_path(env_key: str, linux_default: str, win_default: str) -> str:
@@ -59,7 +77,8 @@ def _default_win_profiles_dir() -> str:
 
 SIGNER_WORKERS = max(1, int(os.getenv("SVS_SIGNER_WORKERS", "2")))
 PROVISION_WORKERS = max(1, min(2, int(os.getenv("SVS_PROVISION_WORKERS", "1"))))
-MAX_TCP_CONNS = max(1, int(os.getenv("SVS_MAX_TCP_CONNS", "128")))
+MAX_TCP_CONNS = max(1, int(os.getenv("SVS_MAX_TCP_CONNS", "32")))
+MAX_AUTH_FAILURES_PER_CONN = 5
 SIGNER_HOST = os.getenv("SVS_SIGNER_HOST", os.getenv("SIGNER_POOL_HOST", "127.0.0.1" if os.name == "nt" else "0.0.0.0"))
 SIGNER_PORT = int(os.getenv("SVS_SIGNER_PORT", os.getenv("SIGNER_POOL_PORT", "9091")))
 SIGNER_SECRET = (os.getenv("SIGNER_POOL_SECRET") or os.getenv("SVS_SIGNER_SECRET") or "").strip()
@@ -209,6 +228,12 @@ def _validate_url(raw_url: Any) -> tuple[str | None, str | None]:
 
 
 def _validate_body(inp: dict[str, Any]) -> tuple[bytes | None, str | None]:
+    raw_bytes = inp.get("body_bytes")
+    if isinstance(raw_bytes, (bytes, bytearray)):
+        if len(raw_bytes) > MAX_BODY_BYTES:
+            return None, "body_too_large"
+        return bytes(raw_bytes), None
+
     body_b64 = inp.get("body_b64")
     if body_b64 is not None:
         if not isinstance(body_b64, str):
@@ -276,9 +301,9 @@ def _validate_sign_request_input(inp: dict[str, Any]) -> tuple[dict[str, Any] | 
     if url_err:
         return None, url_err
 
-    _, body_err = _validate_body(inp)
-    if body_err:
-        return None, body_err
+    decoded_body, body_err = _validate_body(inp)
+    if body_err or decoded_body is None:
+        return None, body_err or "invalid_body_type"
 
     prof_dir = _resolve_profile_path(safe_prof)
     if prof_dir is None:
@@ -288,10 +313,11 @@ def _validate_sign_request_input(inp: dict[str, Any]) -> tuple[dict[str, Any] | 
     if b1_len != REQUIRED_B1_LEN:
         return None, "profile_not_3layer_76b"
 
-    normalized = dict(inp)
-    normalized["profile_name"] = safe_prof
-    normalized["url"] = url
-    return normalized, None
+    return {
+        "profile_name": safe_prof,
+        "url": url,
+        "body_bytes": decoded_body,
+    }, None
 
 
 def _find_so_path(rootfs: str) -> str:
@@ -346,21 +372,37 @@ def _sign_in_worker(inp: dict[str, Any]) -> dict[str, Any]:
     global _WORKER_SIGNER
     t0 = time.perf_counter()
 
-    validated, err = _validate_sign_request_input(inp)
-    if err or validated is None:
-        return {"ok": False, "error": err or "invalid_input"}
-
-    profile_name = validated["profile_name"]
-    url = validated["url"]
-    body_bytes, body_err = _validate_body(validated)
-    if body_err or body_bytes is None:
-        return {"ok": False, "error": body_err or "invalid_body_type"}
+    if isinstance(inp.get("body_bytes"), (bytes, bytearray)) and isinstance(inp.get("profile_name"), str) and isinstance(inp.get("url"), str):
+        profile_name = inp["profile_name"]
+        url = inp["url"]
+        body_bytes = bytes(inp["body_bytes"])
+    else:
+        validated, err = _validate_sign_request_input(inp)
+        if err or validated is None:
+            return {"ok": False, "error": err or "invalid_input"}
+        profile_name = validated["profile_name"]
+        url = validated["url"]
+        decoded_bytes, body_err = _validate_body(validated)
+        if body_err or decoded_bytes is None:
+            return {"ok": False, "error": body_err or "invalid_body_type"}
+        body_bytes = decoded_bytes
 
     last_err: Exception | None = None
+    incomplete_headers = False
     for attempt in range(2):
         try:
             signer = _load_worker_signer(profile_name, force_reload=(attempt > 0))
             headers = signer.sign_request(url, body=body_bytes)
+            norm_headers = {str(k): str(v) for k, v in (headers or {}).items()}
+            lower_keys = {k.lower(): v for k, v in norm_headers.items()}
+            if len(lower_keys.get("x-sap-ri", "")) < 16 or not lower_keys.get("af-ac-enc-dat"):
+                incomplete_headers = True
+                if attempt == 0:
+                    _WORKER_SIGNER = None
+                    gc.collect()
+                    continue
+                return {"ok": False, "error": "incomplete_signature_headers"}
+
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             props = getattr(signer, "device_properties", None) or {}
             dev_id = str(props.get("android_id") or "").strip()
@@ -370,7 +412,7 @@ def _sign_in_worker(inp: dict[str, Any]) -> dict[str, Any]:
             sdk_ver = str(props.get("ro.build.version.sdk") or props.get("sdk") or "").strip()
             return {
                 "ok": True,
-                "headers": {str(k): str(v) for k, v in (headers or {}).items()},
+                "headers": norm_headers,
                 "profile_name": profile_name,
                 "device_id": dev_id,
                 "device_model": dev_model,
@@ -391,10 +433,19 @@ def _sign_in_worker(inp: dict[str, Any]) -> dict[str, Any]:
             msg = str(exc)
             if attempt == 0 and ("UC_ERR_" in msg or "Invalid memory" in msg or "Native signing" in msg):
                 _WORKER_SIGNER = None
+                gc.collect()
                 continue
             break
 
-    return {"ok": False, "error": str(last_err or "sign_failed")}
+    if last_err is not None:
+        print(
+            f"[svs-signer-pool] ERROR: worker sign_request failed ({type(last_err).__name__}): {last_err}",
+            file=sys.stderr,
+            flush=True,
+        )
+    if incomplete_headers:
+        return {"ok": False, "error": "incomplete_signature_headers"}
+    return {"ok": False, "error": "sign_failed"}
 
 
 def _provision_output_dir(requested: Any) -> str:
@@ -410,6 +461,40 @@ def _provision_output_dir(requested: Any) -> str:
     return str(configured)
 
 
+_SAFE_PROVISION_ERROR_CODES = frozenset(
+    {
+        "profile_not_3layer_76b",
+        "invalid_hw_key",
+        "invalid_seed_id",
+        "invalid_profile_name",
+        "invalid_output_dir",
+        "invalid_spc_f",
+        "provision_failed",
+    }
+)
+
+
+def _sanitize_provision_error(raw_err: Any) -> str:
+    msg = str(raw_err or "").strip()
+    if not msg:
+        return "provision_failed"
+    if msg in _SAFE_PROVISION_ERROR_CODES:
+        return msg
+    if msg.startswith("profile_not_3layer_76b"):
+        return "profile_not_3layer_76b"
+    if msg.startswith("invalid_hw_key"):
+        return "invalid_hw_key"
+    if "output directory" in msg.lower():
+        return "invalid_output_dir"
+    if "profile_name" in msg.lower() or "profile name" in msg.lower():
+        return "invalid_profile_name"
+    if msg.startswith("missing_asset:"):
+        return "missing_asset"
+    if msg.startswith("/v3/config failed:") or msg.startswith("/v3/shpsec/report failed:"):
+        return "upstream_provision_failed"
+    return "provision_failed"
+
+
 def _sanitize_provision_response(raw_resp: dict[str, Any]) -> dict[str, Any]:
     """Strip host filesystem paths and enforce b1_len == 76 on provision results."""
     if not isinstance(raw_resp, dict):
@@ -423,7 +508,12 @@ def _sanitize_provision_response(raw_resp: dict[str, Any]) -> dict[str, Any]:
         resp["search_ready"] = True
         if not resp.get("device_model") and resp.get("model"):
             resp["device_model"] = resp["model"]
-    return resp
+        return resp
+    raw_err = resp.get("error")
+    safe_err = _sanitize_provision_error(raw_err)
+    if safe_err != str(raw_err or "").strip():
+        print(f"[signer-pool] provision error sanitized: {raw_err!r} -> {safe_err}", file=sys.stderr, flush=True)
+    return {"ok": False, "error": safe_err}
 
 
 def _provision_in_worker(inp: dict[str, Any]) -> dict[str, Any]:
@@ -459,9 +549,10 @@ def _provision_in_worker(inp: dict[str, Any]) -> dict[str, Any]:
         )
     except ValueError as exc:
         msg = str(exc)
-        if msg.startswith("invalid_hw_key"):
-            return {"ok": False, "error": "invalid_hw_key"}
-        return {"ok": False, "error": msg}
+        safe_err = _sanitize_provision_error(msg)
+        if safe_err != msg:
+            print(f"[signer-pool] provision ValueError sanitized: {msg!r} -> {safe_err}", file=sys.stderr, flush=True)
+        return {"ok": False, "error": safe_err}
 
     return _sanitize_provision_response(res)
 
@@ -532,15 +623,27 @@ def _count_profiles() -> int:
     return len(seen)
 
 
+def _reap_killed_procs(procs: list[Any]) -> None:
+    """Reap SIGKILLed worker processes in background so parent process never leaks zombies (Trap #5)."""
+    for proc in procs:
+        try:
+            if proc is not None and hasattr(proc, "join"):
+                proc.join(timeout=1.0)
+        except Exception:
+            pass
+
+
 def _kill_executor_workers(ex: ProcessPoolExecutor) -> list[int]:
-    """Forcibly terminate hung child worker processes belonging to a ProcessPoolExecutor."""
+    """Forcibly terminate hung child worker processes belonging to a ProcessPoolExecutor and reap them."""
     killed: list[int] = []
+    killed_procs: list[Any] = []
     procs = getattr(ex, "_processes", None)
     if not isinstance(procs, dict):
         return killed
     for pid, proc in list(procs.items()):
         try:
             if proc is not None and hasattr(proc, "is_alive") and not proc.is_alive():
+                killed_procs.append(proc)
                 continue
         except Exception:
             pass
@@ -565,11 +668,19 @@ def _kill_executor_workers(ex: ProcessPoolExecutor) -> list[int]:
                     pass
         if terminated and isinstance(pid, int):
             killed.append(pid)
+            if proc is not None:
+                killed_procs.append(proc)
+    if killed_procs:
+        threading.Thread(target=_reap_killed_procs, args=(killed_procs,), daemon=True).start()
     return killed
 
 
+class PoolBusyError(RuntimeError):
+    """Raised when a worker pool's admission queue is saturated."""
+
+
 class PoolHolder:
-    """Manages an isolated ProcessPoolExecutor and rebuilds it automatically on native segfaults or hangs."""
+    """Manages an isolated ProcessPoolExecutor with bounded admission and auto-recovery."""
 
     def __init__(
         self,
@@ -581,12 +692,16 @@ class PoolHolder:
         self.max_tasks_per_child = max_tasks_per_child
         self.name = name
         self._lock = asyncio.Lock()
+        self._slots = asyncio.Semaphore(self.max_workers)
+        self._max_inflight = max(self.max_workers * 4, 8)
+        self._inflight = 0
         self.executor = self._create()
 
     def _create(self) -> ProcessPoolExecutor:
         return ProcessPoolExecutor(
             max_workers=self.max_workers,
             max_tasks_per_child=self.max_tasks_per_child,
+            initializer=_configure_utf8_stdio,
         )
 
     def is_alive(self) -> bool:
@@ -623,18 +738,40 @@ class PoolHolder:
                 self.executor = self._create()
 
     async def run(self, fn, *args, timeout: float = WORKER_TIMEOUT_SEC):
-        loop = asyncio.get_running_loop()
-        for attempt in range(2):
-            ex = self.executor
+        if self._inflight >= self._max_inflight:
+            raise PoolBusyError(f"{self.name}_pool_busy")
+        self._inflight += 1
+        try:
+            queue_wait = min(timeout, 15.0)
             try:
-                return await asyncio.wait_for(loop.run_in_executor(ex, fn, *args), timeout=timeout)
-            except TimeoutError:
-                await self.rebuild(ex, reason=f"TimeoutError({timeout}s)")
-                raise
-            except BrokenProcessPool:
-                await self.rebuild(ex, reason="BrokenProcessPool")
-                if attempt == 1:
-                    raise
+                await asyncio.wait_for(self._slots.acquire(), timeout=queue_wait)
+            except TimeoutError as exc:
+                raise PoolBusyError(f"{self.name}_pool_busy") from exc
+            try:
+                loop = asyncio.get_running_loop()
+                for attempt in range(2):
+                    ex = self.executor
+                    try:
+                        return await asyncio.wait_for(loop.run_in_executor(ex, fn, *args), timeout=timeout)
+                    except TimeoutError:
+                        await self.rebuild(ex, reason=f"TimeoutError({timeout}s)")
+                        raise
+                    except BrokenProcessPool:
+                        await self.rebuild(ex, reason="BrokenProcessPool")
+                        if attempt == 1:
+                            raise
+                    except RuntimeError as exc:
+                        # Only rebuild on executor-shutdown races, never on normal worker-raised RuntimeErrors
+                        if not self.is_alive() or "shutdown" in str(exc).lower():
+                            await self.rebuild(ex, reason="ExecutorShutdownRace")
+                            if attempt == 1:
+                                raise
+                        else:
+                            raise
+            finally:
+                self._slots.release()
+        finally:
+            self._inflight -= 1
 
 
 def _verify_secret(req: dict[str, Any]) -> bool:
@@ -643,7 +780,7 @@ def _verify_secret(req: dict[str, Any]) -> bool:
     provided = req.get("secret")
     if not isinstance(provided, str) or not provided:
         return False
-    return hmac.compare_digest(provided, SIGNER_SECRET)
+    return hmac.compare_digest(provided.encode("utf-8"), SIGNER_SECRET.encode("utf-8"))
 
 
 async def _dispatch_request(
@@ -715,7 +852,10 @@ async def _dispatch_request(
             safe_prof = _sanitize_profile_name(inp.get("profile_name"))
         except ValueError:
             return {"ok": False, "error": "invalid_profile_name"}
-        seed_id, seed_err = _validate_seed_id(inp.get("seed_id"))
+        raw_seed = inp.get("seed_id")
+        if raw_seed is None or (isinstance(raw_seed, str) and not raw_seed.strip()):
+            raw_seed = secrets.randbelow(_MAX_SEED_ID_32 - 1) + 1
+        seed_id, seed_err = _validate_seed_id(raw_seed)
         if seed_err or seed_id is None:
             return {"ok": False, "error": seed_err or "invalid_seed_id"}
         hw_err = _validate_provision_hw_key(inp.get("hw_key"))
@@ -735,7 +875,8 @@ async def _dispatch_request(
         raw_resp = await provision_pool.run(_provision_in_worker, norm_inp, timeout=PROVISION_TIMEOUT_SEC)
         return _sanitize_provision_response(raw_resp)
 
-    return {"ok": False, "error": f"unknown_action: {action}"}
+    safe_action = str(action)[:64]
+    return {"ok": False, "error": f"unknown_action: {safe_action}"}
 
 
 async def handle_client(
@@ -762,6 +903,7 @@ async def handle_client(
                     pass
                 return
 
+        auth_failures = 0
         while True:
             try:
                 line = await asyncio.wait_for(reader.readline(), timeout=IDLE_CONN_TIMEOUT_SEC)
@@ -777,16 +919,28 @@ async def handle_client(
                 break
 
             close_after = False
+            req_id: str | None = None
             try:
                 req = json.loads(line.decode("utf-8"))
                 if not isinstance(req, dict):
                     resp = {"ok": False, "error": "invalid_request"}
                     close_after = True
                 else:
+                    raw_req_id = req.get("req_id")
+                    if isinstance(raw_req_id, str) and raw_req_id and len(raw_req_id) <= 64:
+                        req_id = raw_req_id
                     resp = await _dispatch_request(req, sign_pool, provision_pool)
+                    if resp.get("error") == "unauthorized":
+                        auth_failures += 1
+                        if auth_failures >= MAX_AUTH_FAILURES_PER_CONN:
+                            close_after = True
+                    else:
+                        auth_failures = 0
             except (UnicodeDecodeError, json.JSONDecodeError):
                 resp = {"ok": False, "error": "invalid_json"}
                 close_after = True
+            except PoolBusyError:
+                resp = {"ok": False, "error": "pool_busy"}
             except TimeoutError:
                 resp = {"ok": False, "error": "signer_timeout"}
             except Exception as exc:
@@ -797,6 +951,9 @@ async def handle_client(
                     flush=True,
                 )
                 resp = {"ok": False, "error": "internal_error"}
+
+            if req_id is not None and isinstance(resp, dict) and "req_id" not in resp:
+                resp["req_id"] = req_id
 
             writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
             await asyncio.wait_for(writer.drain(), timeout=5.0)

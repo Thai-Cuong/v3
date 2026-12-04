@@ -40,6 +40,7 @@ from app.models.quota import UsageDailyAccount
 from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokVideo
+from app.services.activity_log import emit_event_logged
 from app.services.caption_builder import build_publish_caption
 from app.services.egress_client import EgressClient, EgressResponse, TunnelHubProtocol
 from app.services.media_gc import (
@@ -58,6 +59,7 @@ from app.services.shopee_headers import (
     HeaderGroup,
     build_whitelist_cookie,
 )
+from app.services.task_tracker import upsert_task
 from app.services.tunnel_hub import TunnelHub, TunnelOfflineError, TunnelRpcError, get_tunnel_hub
 from app.services.tunnel_proxy_client import TunnelProxyClient, get_tunnel_proxy_client
 from app.services.webhook_notifier import send_alert_webhook
@@ -540,6 +542,32 @@ class PublishExecutor:
         }
         if extra:
             event_data.update(extra)
+        detail_msg = message
+        if not detail_msg:
+            st_up = status.upper()
+            if st_up == "RETRY_WAIT":
+                detail_msg = "Tạm lỗi — đang chờ thử lại tự động"
+            elif st_up == "OUTCOME_UNKNOWN":
+                detail_msg = "Chưa xác nhận được kết quả đăng — vui lòng kiểm tra"
+            elif st_up == "CANCELLED":
+                detail_msg = "Bài đăng đã hủy"
+            elif st_up in ("PUBLISHED", "DRYRUN_OK", "DONE"):
+                detail_msg = "Đăng video hoàn tất"
+            elif st_up in ("FAILED", "ERROR"):
+                detail_msg = "Đăng bài gặp lỗi"
+            else:
+                detail_msg = f"Đang tải lên & đăng Shopee Video ({stage or status})..."
+        await upsert_task(
+            user_id,
+            task_id=f"publish_{job_id}",
+            kind="publish",
+            label=f"Đăng bài #{str(job_id)[:8]}",
+            status=status,
+            detail=detail_msg,
+            progress=progress,
+            realtime=self._realtime_hub if self._execution_mode != "worker" else None,
+            tunnel_proxy_client=self._tunnel_proxy_client if self._execution_mode == "worker" else None,
+        )
         try:
             if self._execution_mode == "worker":
                 await self._tunnel_proxy_client.emit_realtime_event(
@@ -679,17 +707,35 @@ class PublishExecutor:
                 note=note or error_message or error_code,
             )
             level = "WARNING" if to_status in ("RETRY_WAIT", "OUTCOME_UNKNOWN") else "ERROR"
+            terminal_msg = error_message or error_code or f"Publish transitioned to {to_status}"
             await self._log_activity(
                 session,
                 user_id=user_id,
                 level=level,
                 action_status=to_status,
-                message=error_message or error_code or f"Publish transitioned to {to_status}",
+                message=terminal_msg,
                 account_name=account_name,
                 video_id=video_id,
                 job_id=job_id,
                 response_code=response_code,
             )
+
+        await self._emit_progress(
+            user_id=user_id,
+            job_id=job_id,
+            stage=(checkpoint or to_status).lower(),
+            status=to_status,
+            progress=0 if to_status == "RETRY_WAIT" else 100,
+            message=terminal_msg,
+        )
+        await emit_event_logged(
+            user_id,
+            area="publish",
+            level=level,
+            action_status=to_status,
+            realtime=self._realtime_hub if self._execution_mode != "worker" else None,
+            tunnel_proxy_client=self._tunnel_proxy_client if self._execution_mode == "worker" else None,
+        )
 
         if to_status in ("FAILED", "OUTCOME_UNKNOWN"):
             await send_alert_webhook(
@@ -979,6 +1025,30 @@ class PublishExecutor:
 
         # 3. Re-verify `plan_expires_at` RIGHT AT EXECUTION TIME (docs/01 §4.2, TC-6.2)
         effective_plan = await self._quota.resolve_effective_plan(session, user)
+        if effective_plan.hard_expired:
+            msg = "Gói dịch vụ đã hết hạn lúc thực thi. Vui lòng gia hạn để tiếp tục đăng video."
+            await self._mark_terminal(
+                session,
+                user_id=user_id,
+                job_id=job_id,
+                from_status=prev_status,
+                to_status="FAILED",
+                checkpoint="CLAIMED",
+                error_code=ErrorCode.PLAN_EXPIRED,
+                error_message=msg,
+                account_name=account.name,
+                video_id=job_video_id,
+            )
+            return PublishExecutionResult(
+                ok=False,
+                dry_run=dry_run,
+                job_id=job_id,
+                status="FAILED",
+                checkpoint="CLAIMED",
+                error_code=ErrorCode.PLAN_EXPIRED,
+                error_message=msg,
+                steps_completed=steps_completed,
+            )
         if effective_plan.plan_expired:
             if first_active_acc_id is not None and first_active_acc_id != account.id:
                 msg = (
@@ -1112,10 +1182,10 @@ class PublishExecutor:
         default_no_cart_policy = str(
             user_settings_map.get("publish.no_cart_policy")
             or user_settings_map.get("publish.default_no_cart_policy")
-            or "block"
+            or "post_without_cart"
         ).strip()
         if default_no_cart_policy not in ("block", "post_without_cart"):
-            default_no_cart_policy = "block"
+            default_no_cart_policy = "post_without_cart"
         effective_no_cart_policy = (
             account.no_cart_policy
             if account.no_cart_policy in ("block", "post_without_cart")
@@ -1549,6 +1619,14 @@ class PublishExecutor:
                     status="DRYRUN_OK",
                     progress=100,
                     message="Chạy thử thành công (DRYRUN_OK).",
+                )
+                await emit_event_logged(
+                    user_id,
+                    area="publish",
+                    level="INFO",
+                    action_status="DRYRUN_OK",
+                    realtime=self._realtime_hub if self._execution_mode != "worker" else None,
+                    tunnel_proxy_client=self._tunnel_proxy_client if self._execution_mode == "worker" else None,
                 )
                 return PublishExecutionResult(
                     ok=True,
@@ -2168,6 +2246,14 @@ class PublishExecutor:
                     "published_post_id": published_post_id,
                     "published_post_url": published_post_url,
                 },
+            )
+            await emit_event_logged(
+                user_id,
+                area="publish",
+                level="SUCCESS",
+                action_status="PUBLISHED",
+                realtime=self._realtime_hub if self._execution_mode != "worker" else None,
+                tunnel_proxy_client=self._tunnel_proxy_client if self._execution_mode == "worker" else None,
             )
             return PublishExecutionResult(
                 ok=True,

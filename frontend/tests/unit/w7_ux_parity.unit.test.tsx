@@ -101,10 +101,10 @@ describe('Wave 7 Frontend UX Parity & Pro Workflow (W7-1 -> W7-7)', () => {
     renderWithProviders(<StudioPage />)
     expect(screen.queryByText(/SafeZone|Text Overlay|:17890|Asset gốc|0-byte VPS/i)).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: /Tạo Preset mới/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^Tạo mẫu Mix$/i }))
     const sheet = await screen.findByRole('dialog')
 
-    fireEvent.change(within(sheet).getByPlaceholderText(/Mix Nhẹ/i), {
+    fireEvent.change(within(sheet).getByPlaceholderText(/Mix nhẹ/i), {
       target: { value: 'Preset Pro W7' },
     })
     fireEvent.change(within(sheet).getByTestId('studio-trim-start'), { target: { value: '1.5' } })
@@ -112,7 +112,7 @@ describe('Wave 7 Frontend UX Parity & Pro Workflow (W7-1 -> W7-7)', () => {
     fireEvent.change(within(sheet).getByTestId('studio-sharpen'), { target: { value: '0.8' } })
     fireEvent.click(within(sheet).getByRole('switch', { name: /Tắt tiếng gốc/i }))
 
-    fireEvent.click(within(sheet).getByRole('button', { name: /^Tạo Preset$/i }))
+    fireEvent.click(within(sheet).getByRole('button', { name: /^Tạo mẫu Mix$/i }))
     await waitFor(() => {
       expect(savedPresetBody).not.toBeNull()
     })
@@ -187,9 +187,13 @@ describe('Wave 7 Frontend UX Parity & Pro Workflow (W7-1 -> W7-7)', () => {
 
     renderWithProviders(<MatchingSearchModal row={mockRow} onClose={vi.fn()} />)
 
-    // Exactly 2 mode buttons (Tự bắt khung & Full ảnh), ZERO "Vị trí 1/2" buttons
-    expect(screen.getByTestId('frame-mode-auto')).toHaveTextContent('Tự bắt khung')
-    expect(screen.getByTestId('frame-mode-full')).toHaveTextContent('Full ảnh')
+    // Default mode MUST be 'hybrid' (Ảnh + Từ khóa) and keyword MUST be full product title (not anchor_keyword)
+    expect(screen.getByLabelText('Chế độ tìm kiếm')).toHaveValue('hybrid')
+    expect(screen.getByLabelText('Từ khóa tìm sản phẩm Shopee')).toHaveValue('Bộ chăm sóc da')
+
+    // Exactly 2 mode buttons (Tự chọn vùng & Cả ảnh), ZERO "Vị trí 1/2" buttons
+    expect(screen.getByTestId('frame-mode-auto')).toHaveTextContent('Tự chọn vùng')
+    expect(screen.getByTestId('frame-mode-full')).toHaveTextContent('Cả ảnh')
     expect(screen.queryByText(/Vị trí 1|Vị trí 2/i)).toBeNull()
 
     // Active box #0 + Camera icon for box #1
@@ -475,7 +479,7 @@ describe('Wave 7 Frontend UX Parity & Pro Workflow (W7-1 -> W7-7)', () => {
       })
     )
     await waitFor(() => {
-      expect(screen.getByTestId('background-job-tray-badge')).toHaveTextContent('1')
+      expect(screen.getByTestId('background-job-tray-trigger')).toHaveTextContent('Đang chạy · 72%')
     })
     fireEvent.click(screen.getByTestId('background-job-tray-trigger'))
     expect(screen.getByText('Đang Mix video tự động...')).toBeInTheDocument()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from typing import Any, Literal
 
 from app.core.config import Settings, get_settings
@@ -79,6 +80,7 @@ class SignerClient:
 
         self._provision_lock = asyncio.Lock()
         self._provision_conn: _SignerConnection | None = None
+        self._closed = False
 
     @property
     def pool_size(self) -> int:
@@ -129,7 +131,7 @@ class SignerClient:
     async def _release_pooled_connection(self, conn: _SignerConnection | None) -> None:
         if conn is None:
             return
-        if conn.is_usable():
+        if not self._closed and conn.is_usable():
             try:
                 self._sign_pool.put_nowait(conn)
                 return
@@ -142,6 +144,8 @@ class SignerClient:
         conn: _SignerConnection,
         encoded: bytes,
         rpc_timeout: float,
+        *,
+        expected_req_id: str | None = None,
     ) -> dict[str, Any]:
         conn.writer.write(encoded)
         await asyncio.wait_for(conn.writer.drain(), timeout=self._connect_timeout)
@@ -151,93 +155,144 @@ class SignerClient:
         parsed = json.loads(raw_line.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise SignerClientError("Signer pool returned non-object JSON response")
+        if expected_req_id is not None:
+            got_req_id = parsed.get("req_id")
+            if got_req_id is not None and str(got_req_id) != expected_req_id:
+                raise SignerClientError(
+                    f"Signer pool response req_id mismatch (expected={expected_req_id}, got={got_req_id})",
+                    code="signer_desync",
+                )
         return parsed
 
     async def _send_via_sign_pool(
         self,
         encoded: bytes,
         rpc_timeout: float,
+        *,
+        expected_req_id: str | None = None,
     ) -> dict[str, Any]:
         async with self._sign_sem:
             last_exc: Exception | None = None
             conn: _SignerConnection | None = None
+            completed = False
             try:
                 for attempt in range(2):
-                    if conn is None:
-                        conn = await self._acquire_pooled_connection()
                     try:
-                        return await self._exchange_on_connection(conn, encoded, rpc_timeout)
+                        if conn is None:
+                            conn = await (self._acquire_pooled_connection() if attempt == 0 else self._open_connection())
+                        resp = await self._exchange_on_connection(
+                            conn,
+                            encoded,
+                            rpc_timeout,
+                            expected_req_id=expected_req_id,
+                        )
+                        completed = True
+                        return resp
                     except TimeoutError as exc:
-                        await conn.close()
-                        conn = None
+                        if conn is not None:
+                            await conn.close()
+                            conn = None
                         raise SignerClientError(
                             f"Signer pool RPC timed out after {rpc_timeout:.1f}s",
                             code="signer_timeout",
                         ) from exc
                     except (ConnectionError, BrokenPipeError, OSError) as exc:
                         last_exc = exc
-                        await conn.close()
-                        conn = None
+                        if conn is not None:
+                            await conn.close()
+                            conn = None
                         if attempt == 1:
                             raise SignerClientError(
                                 f"Signer pool TCP connection failed: {exc}",
                                 code="signer_connection_failed",
                             ) from exc
                     except json.JSONDecodeError as exc:
-                        await conn.close()
-                        conn = None
+                        if conn is not None:
+                            await conn.close()
+                            conn = None
                         raise SignerClientError(
                             f"Signer pool returned invalid JSON: {exc}",
                             code="signer_invalid_json",
                         ) from exc
+                    except (UnicodeDecodeError, ValueError, SignerClientError):
+                        if conn is not None:
+                            await conn.close()
+                            conn = None
+                        raise
                 raise SignerClientError(f"Signer pool RPC failed: {last_exc}", code="signer_error")
             finally:
-                await self._release_pooled_connection(conn)
+                if conn is not None:
+                    if completed and conn.is_usable():
+                        await self._release_pooled_connection(conn)
+                    else:
+                        await conn.close()
 
     async def _send_via_provision_channel(
         self,
         encoded: bytes,
         rpc_timeout: float,
+        *,
+        expected_req_id: str | None = None,
     ) -> dict[str, Any]:
         async with self._provision_lock:
             last_exc: Exception | None = None
-            for attempt in range(2):
-                try:
-                    if self._provision_conn is None or not self._provision_conn.is_usable():
+            completed = False
+            try:
+                for attempt in range(2):
+                    try:
+                        if self._provision_conn is None or not self._provision_conn.is_usable():
+                            if self._provision_conn is not None:
+                                await self._provision_conn.close()
+                                self._provision_conn = None
+                            self._provision_conn = await self._open_connection()
+                        resp = await self._exchange_on_connection(
+                            self._provision_conn,
+                            encoded,
+                            rpc_timeout,
+                            expected_req_id=expected_req_id,
+                        )
+                        completed = True
+                        return resp
+                    except TimeoutError as exc:
                         if self._provision_conn is not None:
                             await self._provision_conn.close()
                             self._provision_conn = None
-                        self._provision_conn = await self._open_connection()
-                    return await self._exchange_on_connection(self._provision_conn, encoded, rpc_timeout)
-                except TimeoutError as exc:
-                    if self._provision_conn is not None:
-                        await self._provision_conn.close()
-                        self._provision_conn = None
-                    raise SignerClientError(
-                        f"Signer pool RPC timed out after {rpc_timeout:.1f}s",
-                        code="signer_timeout",
-                    ) from exc
-                except (ConnectionError, BrokenPipeError, OSError) as exc:
-                    last_exc = exc
-                    if self._provision_conn is not None:
-                        await self._provision_conn.close()
-                        self._provision_conn = None
-                    if attempt == 1:
                         raise SignerClientError(
-                            f"Signer pool TCP connection failed: {exc}",
-                            code="signer_connection_failed",
+                            f"Signer pool RPC timed out after {rpc_timeout:.1f}s",
+                            code="signer_timeout",
                         ) from exc
-                except json.JSONDecodeError as exc:
-                    if self._provision_conn is not None:
-                        await self._provision_conn.close()
-                        self._provision_conn = None
-                    raise SignerClientError(
-                        f"Signer pool returned invalid JSON: {exc}",
-                        code="signer_invalid_json",
-                    ) from exc
-            raise SignerClientError(f"Signer pool RPC failed: {last_exc}", code="signer_error")
+                    except (ConnectionError, BrokenPipeError, OSError) as exc:
+                        last_exc = exc
+                        if self._provision_conn is not None:
+                            await self._provision_conn.close()
+                            self._provision_conn = None
+                        if attempt == 1:
+                            raise SignerClientError(
+                                f"Signer pool TCP connection failed: {exc}",
+                                code="signer_connection_failed",
+                            ) from exc
+                    except json.JSONDecodeError as exc:
+                        if self._provision_conn is not None:
+                            await self._provision_conn.close()
+                            self._provision_conn = None
+                        raise SignerClientError(
+                            f"Signer pool returned invalid JSON: {exc}",
+                            code="signer_invalid_json",
+                        ) from exc
+                    except (UnicodeDecodeError, ValueError, SignerClientError):
+                        if self._provision_conn is not None:
+                            await self._provision_conn.close()
+                            self._provision_conn = None
+                        raise
+                raise SignerClientError(f"Signer pool RPC failed: {last_exc}", code="signer_error")
+            finally:
+                if not completed and self._provision_conn is not None:
+                    bad_conn = self._provision_conn
+                    self._provision_conn = None
+                    await bad_conn.close()
 
     async def close(self) -> None:
+        self._closed = True
         while True:
             try:
                 conn = self._sign_pool.get_nowait()
@@ -258,14 +313,16 @@ class SignerClient:
     ) -> dict[str, Any]:
         rpc_timeout = timeout_sec if timeout_sec is not None else self._read_timeout
         _, _, secret = self._resolve_endpoint()
+        req_id = uuid.uuid4().hex[:16]
         req = dict(payload)
+        req["req_id"] = req_id
         if secret:
             req["secret"] = secret
         encoded = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
 
         if channel == "provision":
-            return await self._send_via_provision_channel(encoded, rpc_timeout)
-        return await self._send_via_sign_pool(encoded, rpc_timeout)
+            return await self._send_via_provision_channel(encoded, rpc_timeout, expected_req_id=req_id)
+        return await self._send_via_sign_pool(encoded, rpc_timeout, expected_req_id=req_id)
 
     async def health(self) -> dict[str, Any]:
         return await self._send_rpc({"action": "health"}, timeout_sec=10.0, channel="sign")

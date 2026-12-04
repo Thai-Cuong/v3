@@ -65,13 +65,19 @@ class RealtimeHub:
             self.disconnect(uid, ws)
         return delivered
 
-    async def disconnect_user(self, user_id: str | uuid.UUID) -> int:
+    async def disconnect_user(
+        self,
+        user_id: str | uuid.UUID,
+        *,
+        code: int = 4003,
+        reason: str = "Account suspended",
+    ) -> int:
         uid = str(user_id)
         sockets = list(self._connections.pop(uid, ()))
         closed = 0
         for ws in sockets:
             with suppress(Exception):
-                await ws.close(code=4003, reason="Account suspended")
+                await ws.close(code=code, reason=reason)
             closed += 1
         return closed
 

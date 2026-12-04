@@ -502,7 +502,12 @@ async def test_tc22_multi_pc_ws_preview_check_assets_and_target_routing(
             tok_a = (
                 await client.post(
                     "/api/v3/desktop/pair/exchange",
-                    json={"pair_code": code_a, "machine_id": "pc-a", "hostname": "PC-OFFICE-A"},
+                    json={
+                        "pair_code": code_a,
+                        "machine_id": "pc-a",
+                        "hostname": "PC-OFFICE-A",
+                        "app_version": "2.0.0",
+                    },
                 )
             ).json()["device_token"]
 
@@ -510,7 +515,12 @@ async def test_tc22_multi_pc_ws_preview_check_assets_and_target_routing(
             tok_b = (
                 await client.post(
                     "/api/v3/desktop/pair/exchange",
-                    json={"pair_code": code_b, "machine_id": "pc-b", "hostname": "PC-HOME-B"},
+                    json={
+                        "pair_code": code_b,
+                        "machine_id": "pc-b",
+                        "hostname": "PC-HOME-B",
+                        "app_version": "3.0.0",
+                    },
                 )
             ).json()["device_token"]
 
@@ -574,6 +584,7 @@ async def test_tc22_multi_pc_ws_preview_check_assets_and_target_routing(
                             "Authorization": f"Bearer {tok_a}",
                             "X-Preview-Token": "ephemeral_preview_tok_a",
                             "X-Preview-Addr": "http://127.0.0.1:17890",
+                            "X-App-Version": "3.0.0",
                         },
                     ) as ws_a,
                     websockets.connect(
@@ -616,9 +627,11 @@ async def test_tc22_multi_pc_ws_preview_check_assets_and_target_routing(
                     devs = (await client.get("/api/v3/desktop/devices", headers=auth_headers)).json()["items"]
                     by_id = {d["machine_id"]: d for d in devs}
                     assert by_id["pc-a"]["online"] is True
+                    assert by_id["pc-a"]["app_version"] == "3.0.0"
                     assert by_id["pc-a"]["preview_token"] == "ephemeral_preview_tok_a"
                     assert by_id["pc-a"]["preview_addr"] == "http://127.0.0.1:17890"
                     assert by_id["pc-b"]["online"] is True
+                    assert by_id["pc-b"]["app_version"] == "3.0.0"
                     assert by_id["pc-b"]["preview_token"] == "ephemeral_preview_tok_b"
 
                     # Targeted dispatch to pc-a succeeds

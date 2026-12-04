@@ -19,7 +19,7 @@ from app.core.database import (
 )
 from app.core.errors import AppError, ErrorCode
 from app.core.quota import quota_guard, vn_today
-from app.core.security import REFRESH_COOKIE_NAME
+from app.core.security import REFRESH_COOKIE_NAME, create_access_token
 from app.main import app
 from app.models.auth import User
 from app.models.publishing import PublishJob
@@ -44,7 +44,8 @@ async def test_tc_1_5_quota_429_reserve_refund_plan_expiry_and_future_target_dat
 ) -> None:
     u_a, token_a, _ = user_a
 
-    # 1. Consume 10 TikTok + 20 Shopee (12 signed + 8 unsigned) on free plan (limit = 30)
+    # 1. Wave 8 Pillar 2: TikTok calls are tracked (`tiktok_requests_used`) but DO NOT consume `daily_api_units_limit`.
+    # Consume 10 TikTok + 30 Shopee (12 signed + 18 unsigned) on free plan (limit = 30 Shopee units)
     for idx in range(10):
         res = await quota_guard.reserve_api_unit(
             db_session,
@@ -54,7 +55,7 @@ async def test_tc_1_5_quota_429_reserve_refund_plan_expiry_and_future_target_dat
         )
         await quota_guard.commit_ledger(db_session, res, status_code=200, latency_ms=100 + idx)
 
-    for idx in range(20):
+    for idx in range(30):
         res = await quota_guard.reserve_api_unit(
             db_session,
             u_a,
@@ -64,23 +65,23 @@ async def test_tc_1_5_quota_429_reserve_refund_plan_expiry_and_future_target_dat
         )
         await quota_guard.commit_ledger(db_session, res, status_code=200, latency_ms=80)
 
-    # 31st request must fail with 429 API_QUOTA_EXCEEDED
+    # 31st Shopee request must fail with 429 API_QUOTA_EXCEEDED
     with pytest.raises(AppError) as exc_info:
         await quota_guard.reserve_api_unit(db_session, u_a, provider="shopee", action="shopee.over_limit")
     assert exc_info.value.status_code == 429
     assert exc_info.value.code == ErrorCode.API_QUOTA_EXCEEDED
     assert exc_info.value.details["tiktok_used"] == 10
-    assert exc_info.value.details["shopee_used"] == 20
+    assert exc_info.value.details["shopee_used"] == 30
     assert exc_info.value.details["limit"] == 30
 
     # Verify UsageDaily & ApiUsageLedger counts (shopee_signs_used=12 does NOT double count)
     async with with_tenant_tx(db_session, u_a.id):
         daily = (await db_session.execute(select(UsageDaily))).scalar_one()
         assert daily.tiktok_requests_used == 10
-        assert daily.shopee_requests_used == 20
+        assert daily.shopee_requests_used == 30
         assert daily.shopee_signs_used == 12
         ledger_count = (await db_session.execute(select(func.count(ApiUsageLedger.id)))).scalar_one()
-        assert ledger_count == 30
+        assert ledger_count == 40
 
     # 2. Reserve & Refund on internal failure before egress leaves counters unchanged and 0 ledger rows
     u_ref, _, _ = await create_verified_user(email="refund@test.local", plan_code="free")
@@ -191,7 +192,9 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     # 1. Regular user blocked 403 ADMIN_REQUIRED on all /api/v3/admin/* endpoints
     for method, path, body in [
         ("GET", "/api/v3/admin/users", None),
+        ("GET", f"/api/v3/admin/users/{u_b.id}/workspace", None),
         ("PATCH", f"/api/v3/admin/users/{u_b.id}/plan", {"plan_code": "vip2"}),
+        ("GET", "/api/v3/admin/shopee-accounts", None),
         ("GET", "/api/v3/admin/usage", None),
         ("GET", "/api/v3/admin/shopee-uids", None),
         ("POST", "/api/v3/admin/shopee-uids/8003605475/release", None),
@@ -321,10 +324,11 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     assert u_a.id in tunnel_hub.disconnected
     assert u_a.id in realtime_hub.disconnected
 
-    # Existing valid JWT & refresh cookie are immediately blocked
+    # Existing valid JWT is immediately rejected via Redis revocation (401 TOKEN_REVOKED);
+    # refresh cookie is blocked with 403 ACCOUNT_SUSPENDED
     blocked_me = await async_client.get("/api/v3/auth/me", headers={"Authorization": f"Bearer {jwt_a}"})
-    assert blocked_me.status_code == 403
-    assert blocked_me.json()["error"]["code"] == ErrorCode.ACCOUNT_SUSPENDED
+    assert blocked_me.status_code == 401
+    assert blocked_me.json()["error"]["code"] == ErrorCode.TOKEN_REVOKED
 
     async_client.cookies.clear()
     async_client.cookies.set(REFRESH_COOKIE_NAME, refresh_a)
@@ -332,7 +336,7 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     assert blocked_refresh.status_code == 403
     assert blocked_refresh.json()["error"]["code"] == ErrorCode.ACCOUNT_SUSPENDED
 
-    # 6. Admin unsuspends and upgrades user_a to vip2 -> /auth/me reflects 3 acc, 50/acc, 1000 units
+    # 6. Admin unsuspends and upgrades user_a to vip2 -> fresh token on /auth/me reflects 3 acc, 50/acc, 1000 units
     upgrade_resp = await async_client.patch(
         f"/api/v3/admin/users/{u_a.id}/plan",
         headers=admin_headers,
@@ -341,7 +345,8 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     assert upgrade_resp.status_code == 200
     assert upgrade_resp.json()["user"]["plan_code"] == "vip2"
 
-    me_vip2 = await async_client.get("/api/v3/auth/me", headers={"Authorization": f"Bearer {jwt_a}"})
+    fresh_jwt_a = create_access_token(user_id=u_a.id, email=u_a.email, role=u_a.role)
+    me_vip2 = await async_client.get("/api/v3/auth/me", headers={"Authorization": f"Bearer {fresh_jwt_a}"})
     assert me_vip2.status_code == 200
     q2 = me_vip2.json()["quota"]
     assert q2["effective_plan_code"] == "vip2"
@@ -349,7 +354,22 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     assert q2["daily_publish_per_account"] == 50
     assert q2["daily_api_units_limit"] == 1000
 
-    # 7. Admin UID lookup & release archives account, cancels pending publish jobs, preserves device_profile_name
+    # 7. Admin workspace & global Shopee accounts overview (with_tenant_tx, zero secrets)
+    ws_resp = await async_client.get(f"/api/v3/admin/users/{u_a.id}/workspace", headers=admin_headers)
+    assert ws_resp.status_code == 200
+    ws_data = ws_resp.json()
+    assert ws_data["user"]["email"] == "usera@test.local"
+    assert ws_data["summary"]["shopee_accounts_count"] == 1
+    assert ws_data["shopee_accounts"][0]["spc_u"] == "8003605475"
+    assert "cookie" not in ws_resp.text.lower().replace("cookie_status", "")
+
+    global_accs = await async_client.get("/api/v3/admin/shopee-accounts?search=userb@test.local", headers=admin_headers)
+    assert global_accs.status_code == 200
+    assert global_accs.json()["total"] == 1
+    assert global_accs.json()["items"][0]["spc_u"] == "8003609999"
+    assert global_accs.json()["items"][0]["owner_email"] == "userb@test.local"
+
+    # 8. Admin UID lookup & release archives account, cancels pending publish jobs, preserves device_profile_name
     uids_resp = await async_client.get("/api/v3/admin/shopee-uids?search=8003605475", headers=admin_headers)
     assert uids_resp.status_code == 200
     assert uids_resp.json()["total"] == 1

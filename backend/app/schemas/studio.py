@@ -8,11 +8,19 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 StudioMixStatus = Literal["NOT_DOWNLOADED", "UNMIXED", "MIXED", "FAILED"]
+StudioProductMatchStatus = Literal["CONFIRMED", "REVIEW", "UNMATCHED"]
+
+
+class StudioVideoProductSummary(BaseModel):
+    title: str = ""
+    shopee_title: str = ""
+    match_status: StudioProductMatchStatus = "UNMATCHED"
 
 
 class StudioVideoItem(BaseModel):
     id: str
     video_id: str
+    channel_handle: str = ""
     description: str = ""
     cover_url: str = ""
     duration_sec: int = 0
@@ -23,6 +31,7 @@ class StudioVideoItem(BaseModel):
     latest_render_asset_id: str = ""
     last_preset_name: str = ""
     device_machine_id: str = ""
+    first_product: StudioVideoProductSummary | None = None
     updated_at: datetime
 
 

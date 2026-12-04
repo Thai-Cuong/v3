@@ -105,9 +105,11 @@ func dialProxyConnect(ctx context.Context, baseDial func(context.Context, string
 		}
 		rawConn = tlsProxy
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = rawConn.SetDeadline(dl)
+	connectDeadline := time.Now().Add(15 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(connectDeadline) {
+		connectDeadline = dl
 	}
+	_ = rawConn.SetDeadline(connectDeadline)
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Opaque: targetAddr},

@@ -26,6 +26,9 @@ func ParseDeepLink(raw string) (code string, serverURL string, ok bool) {
 	if err != nil {
 		return "", "", false
 	}
+	if !strings.EqualFold(strings.TrimSpace(u.Host), "pair") {
+		return "", "", false
+	}
 	code = strings.TrimSpace(u.Query().Get("code"))
 	if len(code) < 4 || len(code) > 32 {
 		return "", "", false
@@ -109,7 +112,7 @@ func ExchangeCode(st *config.Store, code string) error {
 
 	st.DeviceToken = out.DeviceToken
 	st.UserID = out.UserID
-	if webURL, ok := config.NormalizeHTTPURL(out.WebURL); ok {
+	if webURL, ok := config.NormalizeHTTPURL(out.WebURL); ok && config.IsTrustedWebURL(webURL, st.ServerURL) {
 		st.WebURL = webURL
 	} else if strings.TrimSpace(out.WebURL) == "" {
 		st.WebURL = ""

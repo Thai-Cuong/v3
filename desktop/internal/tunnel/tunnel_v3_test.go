@@ -21,6 +21,7 @@ import (
 	fhttp2 "github.com/bogdanfinn/fhttp/http2"
 	"github.com/gorilla/websocket"
 
+	"svs/desktop/internal/config"
 	"svs/desktop/internal/media"
 )
 
@@ -38,7 +39,7 @@ func TestJSONRPCMultiplexingAndCheckAssets(t *testing.T) {
 		t.Fatalf("store.Put: %v", err)
 	}
 
-	var gotAuth, gotPreviewTok, gotPreviewAddr string
+	var gotAuth, gotPreviewTok, gotPreviewAddr, gotAppVersion string
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	resultsCh := make(chan map[string]rpcResponse, 1)
 	errCh := make(chan error, 1)
@@ -51,6 +52,7 @@ func TestJSONRPCMultiplexingAndCheckAssets(t *testing.T) {
 		gotAuth = r.Header.Get("Authorization")
 		gotPreviewTok = r.Header.Get("X-Preview-Token")
 		gotPreviewAddr = r.Header.Get("X-Preview-Addr")
+		gotAppVersion = r.Header.Get("X-App-Version")
 
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -160,6 +162,9 @@ func TestJSONRPCMultiplexingAndCheckAssets(t *testing.T) {
 		}
 		if gotPreviewTok != "ptok_456" || gotPreviewAddr != "http://127.0.0.1:17890" {
 			t.Fatalf("unexpected preview headers: tok=%q addr=%q", gotPreviewTok, gotPreviewAddr)
+		}
+		if config.AppVersion != "3.0.0" || gotAppVersion != config.AppVersion {
+			t.Fatalf("unexpected X-App-Version header: %q (want %q)", gotAppVersion, config.AppVersion)
 		}
 
 		r1 := got["rpc_1"]

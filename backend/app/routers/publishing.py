@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 import uuid
 from collections.abc import AsyncIterator
@@ -11,7 +12,8 @@ from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import Response
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session, with_tenant_tx
@@ -27,6 +29,7 @@ from app.core.quota import (
 )
 from app.core.ssrf import SSRFBlockedError
 from app.models.auth import User
+from app.models.desktop import DesktopDevice
 from app.models.matching import ProductMatch, ShopeeProduct
 from app.models.publishing import (
     ActivityEvent,
@@ -37,7 +40,7 @@ from app.models.publishing import (
 )
 from app.models.quota import UsageDailyAccount
 from app.models.shopee import ShopeeAccount
-from app.models.studio import MixPreset
+from app.models.studio import MediaAsset, MixPreset
 from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
 from app.routers.auth import get_current_user
 from app.schemas.publishing import (
@@ -75,6 +78,7 @@ from app.schemas.publishing import (
     ToggleCampaignRequest,
     UpdateCampaignRequest,
 )
+from app.services.activity_log import emit_event_logged, emit_realtime_safe, log_activity
 from app.services.caption_builder import (
     _KNOWN_PLACEHOLDER_RE,
     DEFAULT_CAPTION_TEMPLATE,
@@ -95,6 +99,7 @@ from app.services.sheet_importer import (
     parse_sheet_bytes,
 )
 from app.services.shopee_gateway import ShopeeGateway, get_shopee_gateway
+from app.services.task_tracker import finish_task, track_task
 from app.services.tunnel_hub import TunnelHub, get_tunnel_hub
 
 router = APIRouter(prefix="/api/v3/publishing", tags=["publishing"])
@@ -815,8 +820,12 @@ async def create_publish_job(
                     message="Không tìm thấy lịch tự động.",
                 )
 
-        resolved_asset_id = payload.local_asset_id.strip()
+        explicit_local_asset_id = payload.local_asset_id.strip()
+        resolved_asset_id = explicit_local_asset_id
+        target_machine_id = (payload.target_machine_id or "").strip()
         video_desc = ""
+        video_ch_handle = ""
+        video_ch_name = ""
         if payload.video_id:
             video = (
                 await session.execute(
@@ -833,8 +842,61 @@ async def create_publish_job(
                     message=f"Không tìm thấy video '{payload.video_id}' trong thư viện.",
                 )
             video_desc = video.description
+            if video.channel_id is not None:
+                ch_row = (
+                    await session.execute(
+                        select(TiktokChannel.handle, TiktokChannel.display_name).where(
+                            TiktokChannel.user_id == current_user.id,
+                            TiktokChannel.id == video.channel_id,
+                        )
+                    )
+                ).first()
+                if ch_row is not None:
+                    video_ch_handle = str(ch_row[0] or "")
+                    video_ch_name = str(ch_row[1] or "")
             if not resolved_asset_id:
                 resolved_asset_id = video.latest_render_asset_id or video.asset_id
+
+        if target_machine_id:
+            dev_exists = (
+                await session.execute(
+                    select(DesktopDevice.machine_id).where(
+                        DesktopDevice.user_id == current_user.id,
+                        DesktopDevice.machine_id == target_machine_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if dev_exists is None:
+                raise AppError(
+                    status_code=404,
+                    code=ErrorCode.NOT_FOUND,
+                    message="Không tìm thấy máy tính đích trong danh sách thiết bị đã ghép nối.",
+                )
+            if resolved_asset_id:
+                if explicit_local_asset_id:
+                    await session.execute(
+                        pg_insert(MediaAsset)
+                        .values(
+                            user_id=current_user.id,
+                            asset_id=resolved_asset_id,
+                            kind="SOURCE",
+                            device_machine_id=target_machine_id,
+                        )
+                        .on_conflict_do_update(
+                            index_elements=[MediaAsset.user_id, MediaAsset.device_machine_id, MediaAsset.asset_id],
+                            set_={"created_at": func.now()},
+                        )
+                    )
+                else:
+                    await session.execute(
+                        update(MediaAsset)
+                        .where(
+                            MediaAsset.user_id == current_user.id,
+                            MediaAsset.device_machine_id == target_machine_id,
+                            MediaAsset.asset_id == resolved_asset_id,
+                        )
+                        .values(created_at=func.now())
+                    )
 
         settings_map = await _load_publish_settings(session, current_user.id)
         setting_daily_quota = _extract_setting_int(settings_map, "publish.default_daily_quota")
@@ -864,6 +926,9 @@ async def create_publish_job(
                 product_title=first_prod_title,
                 video_caption=video_desc or payload.caption,
                 hashtags=default_hashtags if "{" in payload.caption else "",
+                products=products_json,
+                channel_handle=video_ch_handle,
+                channel_name=video_ch_name,
             )
         else:
             clean_caption = build_publish_caption(
@@ -871,6 +936,9 @@ async def create_publish_job(
                 product_title=first_prod_title,
                 video_caption=video_desc,
                 hashtags=default_hashtags,
+                products=products_json,
+                channel_handle=video_ch_handle,
+                channel_name=video_ch_name,
             )
 
         job = PublishJob(
@@ -901,7 +969,18 @@ async def create_publish_job(
         session.add(transition)
         await session.flush()
 
-        return _serialize_job(job, account_name=account.name, transitions=[transition])
+        resp_job = _serialize_job(job, account_name=account.name, transitions=[transition])
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="INFO",
+        action_status="SCHEDULED",
+        message=f"Đã lên lịch đăng bài mới cho '{account.name}' ngày {target_day.isoformat()}.",
+        account_name=account.name,
+        video_id=str(payload.video_id or ""),
+        job_id=job.id,
+    )
+    return resp_job
 
 
 @router.post("/preview-slots", response_model=PreviewSlotsResponse)
@@ -971,6 +1050,14 @@ async def batch_create_publish_jobs(
             if camp is None:
                 raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
 
+        if effective_plan.hard_expired:
+            raise AppError(
+                status_code=403,
+                code=ErrorCode.PLAN_EXPIRED,
+                message="Gói dịch vụ của bạn đã hết hạn sử dụng. Vui lòng liên hệ quản trị viên để gia hạn.",
+                details={"account_id": str(account.id), "plan_expired": True},
+            )
+
         if effective_plan.plan_expired:
             first_acc_id = (
                 await session.execute(
@@ -990,6 +1077,23 @@ async def batch_create_publish_jobs(
                     code=ErrorCode.PLAN_EXPIRED,
                     message="Gói VIP đã hết hạn. Chỉ tài khoản Shopee đầu tiên được phép tạo bài đăng.",
                     details={"account_id": str(account.id), "allowed_account_id": str(first_acc_id)},
+                )
+
+        target_machine_id = (payload.target_machine_id or "").strip()
+        if target_machine_id:
+            dev_exists = (
+                await session.execute(
+                    select(DesktopDevice.machine_id).where(
+                        DesktopDevice.user_id == current_user.id,
+                        DesktopDevice.machine_id == target_machine_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if dev_exists is None:
+                raise AppError(
+                    status_code=404,
+                    code=ErrorCode.NOT_FOUND,
+                    message="Không tìm thấy máy tính đích trong danh sách thiết bị đã ghép nối.",
                 )
 
         settings_map = await _load_publish_settings(session, current_user.id)
@@ -1028,6 +1132,18 @@ async def batch_create_publish_jobs(
                 )
             )
         ).scalars().all()
+        ch_ids = {v.channel_id for v in vid_rows if v.channel_id is not None}
+        ch_info_map: dict[uuid.UUID, tuple[str, str]] = {}
+        if ch_ids:
+            ch_rows = (
+                await session.execute(
+                    select(TiktokChannel.id, TiktokChannel.handle, TiktokChannel.display_name).where(
+                        TiktokChannel.user_id == current_user.id,
+                        TiktokChannel.id.in_(ch_ids),
+                    )
+                )
+            ).all()
+            ch_info_map = {cid: (str(h or ""), str(dn or "")) for cid, h, dn in ch_rows}
         vid_by_id = {str(v.video_id): v for v in vid_rows}
 
         matched_map = (
@@ -1088,6 +1204,16 @@ async def batch_create_publish_jobs(
                 skipped_count += 1
                 errors.append(f"Video {vid_id} chưa được tải/Mix về máy tính.")
                 continue
+            if target_machine_id:
+                await session.execute(
+                    update(MediaAsset)
+                    .where(
+                        MediaAsset.user_id == current_user.id,
+                        MediaAsset.device_machine_id == target_machine_id,
+                        MediaAsset.asset_id == asset_id,
+                    )
+                    .values(created_at=func.now())
+                )
 
             slot_dt = resolved_slots[idx]
             slot_day = vn_date_of(slot_dt)
@@ -1100,12 +1226,17 @@ async def batch_create_publish_jobs(
                 continue
 
             prods = matched_map.get(vid_id, [])[:MAX_CART_PRODUCTS]
+            prods_dicts = [p.model_dump() for p in prods]
             first_title = prods[0].title if prods else ""
+            ch_handle, ch_name = ch_info_map.get(vid.channel_id, ("", "")) if vid.channel_id else ("", "")
             caption = build_publish_caption(
                 caption_tpl,
                 product_title=first_title,
                 video_caption=vid.description,
                 hashtags=default_hashtags,
+                products=prods_dicts,
+                channel_handle=ch_handle,
+                channel_name=ch_name,
             )
 
             job = PublishJob(
@@ -1138,12 +1269,23 @@ async def batch_create_publish_jobs(
             remaining_by_day[slot_day] = rem - 1
             created_jobs.append(_serialize_job(job, account_name=account.name, transitions=[transition]))
 
-        return BatchCreatePublishJobsResponse(
+        batch_resp = BatchCreatePublishJobsResponse(
             created_count=len(created_jobs),
             skipped_count=skipped_count,
             jobs=created_jobs,
             errors=errors,
         )
+    if created_jobs or errors:
+        lvl = "SUCCESS" if not errors else ("ERROR" if not created_jobs else "WARNING")
+        await log_activity(
+            current_user.id,
+            area="publish",
+            level=lvl,
+            action_status="SCHEDULED" if created_jobs else "FAILED",
+            message=f"Lên lịch đăng hàng loạt cho '{account.name}': {len(created_jobs)} bài tạo mới, {skipped_count} bỏ qua, {len(errors)} lỗi.",
+            account_name=account.name,
+        )
+    return batch_resp
 
 
 @router.patch("/jobs/{job_id}/reschedule", response_model=PublishJobResponse)
@@ -1189,6 +1331,14 @@ async def reschedule_publish_job(
         if new_sched is not None and new_target_day is not None:
             setting_daily_quota = _extract_setting_int(settings_map, "publish.default_daily_quota")
             eff_limit = _compute_effective_account_limit(effective_plan, account.daily_quota, setting_daily_quota)
+
+            if effective_plan.hard_expired:
+                raise AppError(
+                    status_code=403,
+                    code=ErrorCode.PLAN_EXPIRED,
+                    message="Gói dịch vụ của bạn đã hết hạn sử dụng. Vui lòng liên hệ quản trị viên để gia hạn.",
+                    details={"account_id": str(account.id), "plan_expired": True},
+                )
 
             if effective_plan.plan_expired:
                 first_acc_id = (
@@ -1297,6 +1447,7 @@ async def reschedule_publish_job(
                     product_title=first_prod_title,
                     video_caption=video_desc,
                     hashtags=default_hashtags,
+                    products=job.shopee_products_json if isinstance(job.shopee_products_json, list) else None,
                 )
             else:
                 job.caption = truncate_caption_safe(raw_cap, max_length=MAX_SHOPEE_CAPTION_LENGTH)
@@ -1315,7 +1466,18 @@ async def reschedule_publish_job(
         session.add(transition)
         await session.flush()
 
-        return _serialize_job(job, account_name=account.name, transitions=[transition])
+        resp_resched = _serialize_job(job, account_name=account.name, transitions=[transition])
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="INFO",
+        action_status="UPDATED",
+        message=f"Đã cập nhật lịch đăng / mô tả cho bài #{str(job.id)[:8]} ({account.name}).",
+        account_name=account.name,
+        video_id=str(job.tiktok_video_id or ""),
+        job_id=job.id,
+    )
+    return resp_resched
 
 
 def _resolve_tunnel_for_gc(request: Request) -> TunnelHubProtocol:
@@ -1397,6 +1559,43 @@ async def delete_or_cancel_publish_job(
             job_local_asset_id=job_asset_id,
             tunnel=_resolve_tunnel_for_gc(request),
         )
+    rt_hub = getattr(request.app.state, "realtime_hub", None)
+    if resp.action == "CANCELLED":
+        await finish_task(
+            current_user.id,
+            task_id=f"publish_{job_uuid}",
+            kind="publish",
+            label=f"Đăng bài #{str(job_uuid)[:8]}",
+            status="done",
+            detail="Bài đăng đã hủy",
+            realtime=rt_hub,
+        )
+        await emit_realtime_safe(
+            current_user.id,
+            "publish.progress",
+            {
+                "job_id": str(job_uuid),
+                "stage": "cancelled",
+                "status": "CANCELLED",
+                "progress": 100,
+                "message": "Bài đăng đã hủy",
+            },
+            realtime=rt_hub,
+        )
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="INFO",
+        action_status=resp.action,
+        message=(
+            f"Đã hủy bài đăng chờ #{str(job_uuid)[:8]}."
+            if resp.action == "CANCELLED"
+            else f"Đã xóa lịch sử bài đăng #{str(job_uuid)[:8]}."
+        ),
+        video_id=job_video_id,
+        job_id=job_uuid,
+        realtime=rt_hub,
+    )
     return resp
 
 
@@ -1547,6 +1746,13 @@ async def outcome_review_publish_job(
             tunnel=_resolve_tunnel_for_gc(request),
         )
 
+    await emit_event_logged(
+        current_user.id,
+        area="publish",
+        level="SUCCESS" if payload.decision == "PUBLISHED" else "WARNING",
+        action_status=payload.decision,
+        realtime=getattr(request.app.state, "realtime_hub", None),
+    )
     return resp
 
 
@@ -1603,13 +1809,22 @@ async def create_campaign(
             last_sched_count = sched_res.created_count
             last_sched_notes = list(sched_res.notes)
 
-        return _serialize_campaign(
+        camp_resp = _serialize_campaign(
             camp,
             account=account,
             scheduled_count=last_sched_count,
             last_scheduled_count=last_sched_count,
             last_schedule_notes=last_sched_notes,
         )
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="SUCCESS",
+        action_status="CREATED",
+        message=f"Đã tạo Lịch tự động '{camp.name}' cho '{account.name}' (lên lịch ngay {last_sched_count} bài).",
+        account_name=account.name,
+    )
+    return camp_resp
 
 
 @router.patch("/campaigns/{campaign_id}", response_model=PublishCampaignResponse)
@@ -1620,6 +1835,7 @@ async def update_campaign(
     session: AsyncSession = Depends(get_db_session),
 ) -> PublishCampaignResponse:
     camp_uuid = _parse_uuid(campaign_id, "campaign_id")
+    effective_plan = await quota_guard.resolve_effective_plan(session, current_user)
     async with _tenant_commit_tx(session, current_user.id):
         camp = await session.get(PublishCampaign, camp_uuid)
         if camp is None:
@@ -1655,7 +1871,51 @@ async def update_campaign(
         camp.updated_at = datetime.now(UTC)
         await session.flush()
 
-        return _serialize_campaign(camp, account=acc)
+        last_sched_count = 0
+        last_sched_notes: list[str] = []
+        if camp.enabled and bool(payload.auto_schedule_today):
+            settings_map = await _load_publish_settings(session, current_user.id)
+            sched_res = await _schedule_single_campaign_tx(
+                session,
+                user=current_user,
+                effective_plan=effective_plan,
+                campaign=camp,
+                target_day=vn_today(),
+                max_count=None,
+                settings_map=settings_map,
+                raise_on_quota_full=False,
+            )
+            last_sched_count = sched_res.created_count
+            last_sched_notes = list(sched_res.notes)
+
+        total_sched = int(
+            (
+                await session.execute(
+                    select(func.count(PublishJob.id)).where(
+                        PublishJob.user_id == current_user.id,
+                        PublishJob.campaign_id == camp.id,
+                        PublishJob.status.in_(ACTIVE_PUBLISH_STATUSES),
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        camp_upd_resp = _serialize_campaign(
+            camp,
+            account=acc,
+            scheduled_count=total_sched,
+            last_scheduled_count=last_sched_count,
+            last_schedule_notes=last_sched_notes,
+        )
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="INFO",
+        action_status="UPDATED",
+        message=f"Đã cập nhật Lịch tự động '{camp.name}'.",
+        account_name=acc.name if acc else "",
+    )
+    return camp_upd_resp
 
 
 @router.delete("/campaigns/{campaign_id}", response_model=DeleteCampaignResponse)
@@ -1669,6 +1929,7 @@ async def delete_campaign(
         camp = await session.get(PublishCampaign, camp_uuid)
         if camp is None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
+        camp_del_name = camp.name
         await session.execute(
             delete(PublishCampaign).where(
                 PublishCampaign.user_id == current_user.id,
@@ -1676,6 +1937,13 @@ async def delete_campaign(
             )
         )
         await session.flush()
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="INFO",
+        action_status="DELETED",
+        message=f"Đã xóa Lịch tự động '{camp_del_name}'.",
+    )
     return DeleteCampaignResponse(ok=True, campaign_id=str(camp_uuid))
 
 
@@ -1728,13 +1996,22 @@ async def toggle_campaign(
             ).scalar_one()
             or 0
         )
-        return _serialize_campaign(
+        camp_tog_resp = _serialize_campaign(
             camp,
             account=acc,
             scheduled_count=total_sched,
             last_scheduled_count=last_sched_count,
             last_schedule_notes=last_sched_notes,
         )
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="INFO",
+        action_status="UPDATED",
+        message=f"Đã {'bật' if camp.enabled else 'tắt'} Lịch tự động '{camp.name}' (lên lịch thêm {last_sched_count} bài).",
+        account_name=acc.name if acc else "",
+    )
+    return camp_tog_resp
 
 
 async def _schedule_single_campaign_tx(
@@ -1760,6 +2037,22 @@ async def _schedule_single_campaign_tx(
         )
 
     # Plan expired first-account check
+    if effective_plan.hard_expired:
+        if raise_on_quota_full:
+            raise AppError(
+                status_code=403,
+                code=ErrorCode.PLAN_EXPIRED,
+                message="Gói dịch vụ của bạn đã hết hạn sử dụng. Vui lòng liên hệ quản trị viên để gia hạn.",
+                details={"account_id": str(account.id), "plan_expired": True},
+            )
+        return ScheduleCampaignResponse(
+            campaign_id=str(campaign.id),
+            account_id=str(account.id),
+            target_date=target_day.isoformat(),
+            created_count=0,
+            skipped_count=0,
+            notes=["Gói dịch vụ đã hết hạn sử dụng."],
+        )
     if effective_plan.plan_expired:
         first_acc_id = (
             await session.execute(
@@ -1930,15 +2223,33 @@ async def _schedule_single_campaign_tx(
         jitter_minutes=campaign.jitter_minutes,
     )
 
+    camp_ch_ids = {v.channel_id for v in chosen if v.channel_id is not None}
+    camp_ch_map: dict[uuid.UUID, tuple[str, str]] = {}
+    if camp_ch_ids:
+        ch_rows = (
+            await session.execute(
+                select(TiktokChannel.id, TiktokChannel.handle, TiktokChannel.display_name).where(
+                    TiktokChannel.user_id == user.id,
+                    TiktokChannel.id.in_(camp_ch_ids),
+                )
+            )
+        ).all()
+        camp_ch_map = {cid: (str(h or ""), str(dn or "")) for cid, h, dn in ch_rows}
+
     created_jobs: list[PublishJobResponse] = []
     for vid, sched_dt in zip(chosen, spread_times, strict=True):
         prods = matched_map.get(vid.video_id, [])[:MAX_CART_PRODUCTS]
+        prods_dicts = [p.model_dump() for p in prods]
         first_title = prods[0].title if prods else ""
+        ch_handle, ch_name = camp_ch_map.get(vid.channel_id, ("", "")) if vid.channel_id else ("", "")
         caption = build_publish_caption(
             campaign.caption_template,
             product_title=first_title,
             video_caption=vid.description,
             hashtags=default_hashtags,
+            products=prods_dicts,
+            channel_handle=ch_handle,
+            channel_name=ch_name,
         )
         asset_id = vid.latest_render_asset_id or vid.asset_id or ""
         job = PublishJob(
@@ -2001,8 +2312,9 @@ async def schedule_campaign(
         camp = await session.get(PublishCampaign, camp_uuid)
         if camp is None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy lịch tự động.")
+        camp_title = camp.name
         settings_map = await _load_publish_settings(session, current_user.id)
-        return await _schedule_single_campaign_tx(
+        sched_res = await _schedule_single_campaign_tx(
             session,
             user=current_user,
             effective_plan=effective_plan,
@@ -2012,6 +2324,18 @@ async def schedule_campaign(
             settings_map=settings_map,
             raise_on_quota_full=True,
         )
+    if sched_res.created_count > 0 or sched_res.quota_blocked_count > 0:
+        await log_activity(
+            current_user.id,
+            area="publish",
+            level="WARNING" if sched_res.quota_blocked_count > 0 else "SUCCESS",
+            action_status="SCHEDULED",
+            message=(
+                f"Chạy Lịch tự động '{camp_title}' ngày {target_day.isoformat()}: "
+                f"tạo {sched_res.created_count} bài, bỏ qua {sched_res.skipped_count}, chặn hạn mức {sched_res.quota_blocked_count}."
+            ),
+        )
+    return sched_res
 
 
 @router.post("/campaigns/schedule-all", response_model=ScheduleAllCampaignsResponse)
@@ -2020,41 +2344,67 @@ async def schedule_all_campaigns(
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> ScheduleAllCampaignsResponse:
+    uid = current_user.id
     effective_plan = await quota_guard.resolve_effective_plan(session, current_user)
     target_day = (payload.target_date if payload and payload.target_date else None) or vn_today()
-
+    sched_task_id = f"sched_all_{target_day.isoformat()}"
     results: list[ScheduleCampaignResponse] = []
-    async with _tenant_commit_tx(session, current_user.id):
-        settings_map = await _load_publish_settings(session, current_user.id)
-        campaigns = (
-            await session.execute(
-                select(PublishCampaign)
-                .where(
-                    PublishCampaign.user_id == current_user.id,
-                    PublishCampaign.enabled.is_(True),
+
+    async with track_task(
+        uid,
+        task_id=sched_task_id,
+        kind="publish",
+        label=f"Chạy tất cả Lịch tự động ({target_day.isoformat()})",
+        detail="Đang lên lịch bài đăng cho các chiến dịch đang bật...",
+        initial_progress=35,
+        timeout_sec=300,
+    ) as sched_task:
+        async with _tenant_commit_tx(session, uid):
+            settings_map = await _load_publish_settings(session, uid)
+            campaigns = (
+                await session.execute(
+                    select(PublishCampaign)
+                    .where(
+                        PublishCampaign.user_id == uid,
+                        PublishCampaign.enabled.is_(True),
+                    )
+                    .order_by(PublishCampaign.created_at.asc())
                 )
-                .order_by(PublishCampaign.created_at.asc())
-            )
-        ).scalars().all()
+            ).scalars().all()
 
-        for camp in campaigns:
-            res = await _schedule_single_campaign_tx(
-                session,
-                user=current_user,
-                effective_plan=effective_plan,
-                campaign=camp,
-                target_day=target_day,
-                max_count=None,
-                settings_map=settings_map,
-                raise_on_quota_full=False,
-            )
-            results.append(res)
+            for camp in campaigns:
+                res = await _schedule_single_campaign_tx(
+                    session,
+                    user=current_user,
+                    effective_plan=effective_plan,
+                    campaign=camp,
+                    target_day=target_day,
+                    max_count=None,
+                    settings_map=settings_map,
+                    raise_on_quota_full=False,
+                )
+                results.append(res)
 
+        total_created = sum(r.created_count for r in results)
+        total_blocked = sum(r.quota_blocked_count for r in results)
+        summary_msg = (
+            f"Chạy tất cả Lịch tự động ({len(results)} lịch, ngày {target_day.isoformat()}): "
+            f"tạo mới {total_created} bài, chặn hạn mức {total_blocked}."
+        )
+        await sched_task.complete(summary_msg)
+        if results:
+            await log_activity(
+                uid,
+                area="publish",
+                level="WARNING" if total_blocked > 0 else "SUCCESS",
+                action_status="SCHEDULED",
+                message=summary_msg,
+            )
     return ScheduleAllCampaignsResponse(
         target_date=target_day.isoformat(),
         campaigns_processed=len(results),
-        total_created=sum(r.created_count for r in results),
-        total_quota_blocked=sum(r.quota_blocked_count for r in results),
+        total_created=total_created,
+        total_quota_blocked=total_blocked,
         results=results,
     )
 
@@ -2143,7 +2493,8 @@ async def _parse_incoming_sheet_request(
 
     if uploaded_bytes is not None and uploaded_filename:
         try:
-            return parse_sheet_bytes(
+            return await asyncio.to_thread(
+                parse_sheet_bytes,
                 uploaded_bytes,
                 uploaded_filename,
                 known_accounts=known_accounts,
@@ -2463,8 +2814,28 @@ async def import_sheet_jobs(
             )
 
     if len(created_jobs) == 0 and quota_blocked_count > 0 and last_quota_error is not None:
+        await log_activity(
+            current_user.id,
+            area="publish",
+            level="WARNING",
+            action_status="FAILED",
+            message=f"Nhập lịch từ {report.source_type} bị chặn hạn mức đăng ({quota_blocked_count} dòng): {last_quota_error.message}",
+            response_code=last_quota_error.status_code,
+        )
         raise last_quota_error
 
+    import_msg = (
+        f"Nhập lịch từ {report.source_type} ({report.total_rows} dòng): "
+        f"{len(created_jobs)} tạo mới, {skipped_count} bỏ qua, {quota_blocked_count} chặn hạn mức, {error_count} lỗi."
+    )
+    lvl = "SUCCESS" if (error_count == 0 and quota_blocked_count == 0) else ("ERROR" if len(created_jobs) == 0 else "WARNING")
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level=lvl,
+        action_status="IMPORTED" if len(created_jobs) > 0 else "FAILED",
+        message=import_msg,
+    )
     return SheetImportResponse(
         ok=True,
         source_type=report.source_type,
@@ -2529,6 +2900,13 @@ async def export_sheet_jobs(
                 "idempotency_key": j.idempotency_key,
             }
         )
+    await log_activity(
+        current_user.id,
+        area="publish",
+        level="INFO",
+        action_status="EXPORTED",
+        message=f"Đã xuất file Excel lịch đăng ({len(export_rows)} bài).",
+    )
 
     xlsx_bytes = export_jobs_to_xlsx(export_rows)
     return Response(

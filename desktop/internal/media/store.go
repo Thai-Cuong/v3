@@ -502,12 +502,15 @@ func (s *AssetStore) RunDiskGC(maxAge time.Duration, maxTotalBytes int64) GCResu
 			sz := info.Size()
 			mt := info.ModTime()
 
-			if isTempArtifactName(name) && mt.Before(tempCutoff) {
-				if os.Remove(full) == nil {
-					res.TempRemoved++
-					res.FreedBytes += sz
-					removedPaths[filepath.Clean(full)] = true
+			if isTempArtifactName(name) {
+				if mt.Before(tempCutoff) {
+					if os.Remove(full) == nil {
+						res.TempRemoved++
+						res.FreedBytes += sz
+						removedPaths[filepath.Clean(full)] = true
+					}
 				}
+				// Never evict active temp artifacts during LRU sweep.
 				continue
 			}
 			if mt.Before(ageCutoff) {

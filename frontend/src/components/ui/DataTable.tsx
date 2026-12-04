@@ -125,7 +125,7 @@ export function DataTable<T>({
           {allFilteredSelected ? (
             <>
               <span>
-                Đã chọn toàn bộ <strong className="font-mono tabular-nums">{allFilteredIds.length}</strong> kết quả khớp bộ lọc hiện tại.
+                Đã chọn tất cả <strong className="font-mono tabular-nums">{allFilteredIds.length}</strong> mục.
               </span>
               <button
                 type="button"
@@ -138,14 +138,14 @@ export function DataTable<T>({
           ) : (
             <>
               <span>
-                Đã chọn <strong className="font-mono tabular-nums">{allRowIds.length}</strong> dòng trên trang này.
+                Đã chọn <strong className="font-mono tabular-nums">{allRowIds.length}</strong> mục trên trang này.
               </span>
               <button
                 type="button"
                 onClick={() => onSelectedChange([...allFilteredIds])}
                 className="font-semibold text-brand hover:underline"
               >
-                Chọn toàn bộ {allFilteredIds.length} kết quả khớp bộ lọc
+                Chọn tất cả {allFilteredIds.length} mục
               </button>
             </>
           )}

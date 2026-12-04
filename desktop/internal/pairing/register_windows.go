@@ -33,5 +33,5 @@ func RegisterURIScheme() error {
 		return err
 	}
 	defer cmdKey.Close()
-	return cmdKey.SetStringValue("", fmt.Sprintf(`"%s" "%%1"`, exePath))
+	return cmdKey.SetStringValue("", fmt.Sprintf(`"%s" -- "%%1"`, exePath))
 }

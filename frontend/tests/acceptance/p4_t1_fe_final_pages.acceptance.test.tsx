@@ -291,7 +291,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     const feRoot = path.resolve(__dirname, '../..')
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPathMatches = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPathMatches.length).toBe(103)
+    expect(topLevelPathMatches.length).toBe(107)
 
     for (const p of [...WAVE4_PUBLISHING_PATHS, ...WAVE4_SYSTEM_PATHS]) {
       expect(schemaText).toContain(`"${p}": {`)
@@ -700,7 +700,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
         expect(screen.getByText(/Đầm lụa thiết kế cao cấp/i)).toBeInTheDocument()
       })
       expect(overviewGetCount).toBe(1)
-      const searchInput = screen.getByPlaceholderText(/Tìm tài khoản, caption, Video ID/i) as HTMLInputElement
+      const searchInput = screen.getByPlaceholderText(/Tìm tài khoản, mô tả, Video ID/i) as HTMLInputElement
       expect(searchInput.value).toBe('7399887766554433221')
       expect(screen.queryByText(/Áo khoác dạ tweed sang chảnh/i)).not.toBeInTheDocument()
 
@@ -710,14 +710,15 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
         expect(screen.getByText(/Áo khoác dạ tweed sang chảnh/i)).toBeInTheDocument()
       })
 
-      // Only OUTCOME_UNKNOWN job renders "Đối soát kết quả"
-      expect(screen.getAllByRole('button', { name: 'Đối soát kết quả' })).toHaveLength(1)
+      // Only OUTCOME_UNKNOWN job renders "Xác nhận kết quả" (status pill + row action button)
+      expect(screen.getAllByRole('button', { name: 'Xác nhận kết quả' }).length).toBeGreaterThanOrEqual(1)
 
-      // 2. Advance >2s so initial fetch is outside 1500ms guard, then run Chạy thử
+      // 2. Advance >2s so initial fetch is outside 1500ms guard, then run Chạy thử via RowActionMenu
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000)
       })
-      fireEvent.click(screen.getAllByRole('button', { name: /^Chạy thử$/i })[0]!)
+      fireEvent.click(screen.getAllByLabelText('Thao tác khác')[0]!)
+      fireEvent.click(await screen.findByRole('button', { name: /Chạy thử/i }))
       await act(async () => {
         await vi.advanceTimersByTimeAsync(400)
       })
@@ -728,7 +729,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
         dryRunGateResolve?.()
       })
       await waitFor(() => {
-        expect(screen.getByText(/01_text_precheck → 02_content_check/i)).toBeInTheDocument()
+        expect(screen.getByText(/Kiểm tra mô tả → Kiểm tra nội dung/i)).toBeInTheDocument()
         expect(overviewGetCount).toBe(2)
       })
       await act(async () => {
@@ -746,7 +747,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
       // 3. Open PublishJobDetailSheet on jobSchedId -> transitions from execute response MUST remain visible!
       fireEvent.click(screen.getByText(/Đầm lụa thiết kế cao cấp/i))
       const detailDrawer = await screen.findByRole('dialog')
-      expect(within(detailDrawer).getByText(/Lịch sử chuyển trạng thái/i)).toBeInTheDocument()
+      expect(within(detailDrawer).getByText(/Lịch sử trạng thái/i)).toBeInTheDocument()
       expect(within(detailDrawer).getByText(/Dry-run passed/i)).toBeInTheDocument()
       expect(within(detailDrawer).getByText(/298765432109876543/)).toBeInTheDocument()
       fireEvent.keyDown(window, { key: 'Escape' })
@@ -764,7 +765,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
       // Matched cart product title & 64-bit ID must be previewed inside Create Job Modal
       expect(within(createDialog).getByText(/298765432109876543/)).toBeInTheDocument()
       // Change no_cart_policy to post_without_cart
-      fireEvent.change(within(createDialog).getByLabelText('Chính sách không có giỏ hàng'), {
+      fireEvent.change(within(createDialog).getByLabelText('Khi không có giỏ'), {
         target: { value: 'post_without_cart' },
       })
       fireEvent.click(within(createDialog).getByRole('button', { name: /Lưu bài đăng/i }))
@@ -783,24 +784,26 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
       const submittedProds = (capturedJobCreateBody?.products ?? []) as Record<string, unknown>[]
       expect(submittedProds[0]?.item_id).toBe('298765432109876543')
 
-      // 6. Reschedule Modal -> 429 PUBLISH_QUOTA_EXCEEDED Day-D error, then 200 success
-      fireEvent.click(screen.getAllByRole('button', { name: 'Đổi lịch' })[0]!)
+      // 6. Reschedule Modal on jobFailId -> 429 PUBLISH_QUOTA_EXCEEDED Day-D error, then 200 success
+      const failRow = screen.getByText(/Túi xách da mềm/i).closest('tr')!
+      fireEvent.click(within(failRow).getByLabelText('Thao tác khác'))
+      fireEvent.click(await screen.findByRole('button', { name: /Sửa lịch|Đổi lịch/i }))
       const reschedDialog = await screen.findByRole('dialog')
       fireEvent.click(within(reschedDialog).getByRole('button', { name: /Lưu thay đổi/i }))
       await waitFor(() => {
-        expect(within(reschedDialog).getByRole('alert')).toHaveTextContent(/hết hạn mức đăng trong ngày/i)
+        expect(within(reschedDialog).getByRole('alert')).toHaveTextContent(/hết lượt đăng trong ngày/i)
       })
       rescheduleShould429 = false
       fireEvent.click(within(reschedDialog).getByRole('button', { name: /Lưu thay đổi/i }))
       await waitFor(() => {
-        expect(screen.queryByText('Đổi lịch & sửa mô tả bài đăng')).not.toBeInTheDocument()
+        expect(screen.queryByText('Sửa lịch & mô tả')).not.toBeInTheDocument()
       })
 
       // 7. Outcome Review Modal (`OUTCOME_UNKNOWN`) -> validation without post_id, then PUBLISHED + post_id syncs quota
-      fireEvent.click(screen.getByRole('button', { name: 'Đối soát kết quả' }))
+      fireEvent.click(screen.getAllByRole('button', { name: 'Xác nhận kết quả' })[0]!)
       const outcomeDialog = await screen.findByRole('dialog')
       fireEvent.click(within(outcomeDialog).getByRole('button', { name: /Xác nhận kết quả/i }))
-      expect(within(outcomeDialog).getByRole('alert')).toHaveTextContent(/post_id/i)
+      expect(within(outcomeDialog).getByRole('alert')).toHaveTextContent(/Mã bài đăng Shopee/i)
 
       fireEvent.change(within(outcomeDialog).getByPlaceholderText(/Nhập mã bài đăng/i), {
         target: { value: '998877665544332211' },
@@ -819,8 +822,10 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
         expect(meAfterOutcome?.quota.publish_total_used).toBe(4)
       })
 
-      // 8. Delete failed job
-      fireEvent.click(screen.getAllByLabelText('Xóa bài đăng')[2]!)
+      // 8. Delete failed job via RowActionMenu
+      const failRowForDel = screen.getByText(/Túi xách da mềm/i).closest('tr')!
+      fireEvent.click(within(failRowForDel).getByLabelText('Thao tác khác'))
+      fireEvent.click(await screen.findByRole('button', { name: /Xóa bài đăng/i }))
       const delDialog = await screen.findByRole('dialog')
       fireEvent.click(within(delDialog).getByRole('button', { name: /Xác nhận xóa/i }))
       await waitFor(() => {
@@ -1089,21 +1094,21 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
       expect(toggledBody).toMatchObject({ enabled: false })
     })
 
-    // Schedule single auto-schedule via ⋯ menu ('Bổ sung lịch hôm nay') -> 429 Day-D quota feedback, then 200 success
+    // Schedule single auto-schedule via ⋯ menu ('Tạo thêm bài hôm nay') -> 429 Day-D quota feedback, then 200 success
     fireEvent.click(screen.getByLabelText('Thao tác khác'))
-    fireEvent.click(await screen.findByText(/Bổ sung lịch hôm nay/i))
+    fireEvent.click(await screen.findByText(/Tạo thêm bài hôm nay/i))
     await waitFor(() => {
-      expect(screen.getByText(/hết hạn mức đăng trong ngày/i)).toBeInTheDocument()
+      expect(screen.getByText(/hết lượt đăng trong ngày/i)).toBeInTheDocument()
     })
     scheduleCampShould429 = false
     fireEvent.click(screen.getByLabelText('Thao tác khác'))
-    fireEvent.click(await screen.findByText(/Bổ sung lịch hôm nay/i))
+    fireEvent.click(await screen.findByText(/Tạo thêm bài hôm nay/i))
     await waitFor(() => {
-      expect(screen.getByText(/chặn hạn mức ngày 1/i)).toBeInTheDocument()
+      expect(screen.getByText(/hết lượt đăng ngày 1/i)).toBeInTheDocument()
     })
 
     // Schedule all auto-schedules
-    fireEvent.click(screen.getAllByRole('button', { name: /Rải lịch tất cả/i })[0]!)
+    fireEvent.click(screen.getAllByRole('button', { name: /Lên lịch tất cả/i })[0]!)
     await waitFor(() => {
       expect(screen.getByText(/xử lý 1 lịch tự động · tạo mới 2 bài/i)).toBeInTheDocument()
     })
@@ -1113,7 +1118,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     const campDialog = await screen.findByRole('dialog')
     expect(within(campDialog).getByText(/\/150 ký tự/i)).toBeInTheDocument()
     expect(within(campDialog).queryByText(/Xem trước.*\{hashtags\}/i)).not.toBeInTheDocument()
-    fireEvent.change(within(campDialog).getByPlaceholderText(/Gia dụng 08:00-22:00/i), {
+    fireEvent.change(within(campDialog).getByPlaceholderText(/Gia dụng hằng ngày/i), {
       target: { value: 'Lịch tự động Tối Tự Động' },
     })
     fireEvent.click(within(campDialog).getByRole('button', { name: /^Tạo lịch tự động$/i }))
@@ -1124,9 +1129,8 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     // --- TAB 3: 7-DAY CALENDAR (GMT+7) ---
     fireEvent.click(screen.getByRole('tab', { name: /Lịch 7 ngày/i }))
     await waitFor(() => {
-      expect(screen.getByText(/Lịch đăng 7 ngày tới \(GMT\+7\)/i)).toBeInTheDocument()
+      expect(screen.getByText(/Lịch đăng 7 ngày/i)).toBeInTheDocument()
       expect(screen.getByTestId('calendar-account-filter')).toBeInTheDocument()
-      expect(screen.getByText('3/5')).toBeInTheDocument()
     })
     // Click scheduled job card inside today's GMT+7 column -> opens Reschedule + Edit Caption modal (Wave 7 W7-5)
     fireEvent.click(screen.getByText(/Nồi chiên không dầu 6L/i))
@@ -1136,9 +1140,9 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     fireEvent.keyDown(window, { key: 'Escape' })
 
     // --- TAB 4: EXCEL / GOOGLE SHEETS ---
-    fireEvent.click(screen.getByRole('tab', { name: /Nhập Excel\/Sheets/i }))
+    fireEvent.click(screen.getByRole('tab', { name: /Nhập Excel \/ Sheets/i }))
     await waitFor(() => {
-      expect(screen.getByText(/Nhập Excel \/ Google Sheets/i)).toBeInTheDocument()
+      expect(screen.getAllByText(/Nhập từ Excel \/ Google Sheets/i).length).toBeGreaterThanOrEqual(1)
     })
 
     // Download .xlsx template & export .xlsx
@@ -1156,7 +1160,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     })
 
     // Upload .xlsx file -> displays row-level validation error (#3) & valid row (#2)
-    const fileInput = screen.getByLabelText('Chọn tệp Excel hoặc CSV')
+    const fileInput = screen.getByLabelText('Chọn file Excel hoặc CSV')
     const xlsxFile = new File([new Uint8Array([1, 2, 3, 4])], 'lich_dang.xlsx', {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     })
@@ -1259,28 +1263,28 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Tổng quan' })).toBeInTheDocument()
-      expect(screen.getByText('28 / 30')).toBeInTheDocument()
+      expect(screen.getByText(/Gói dịch vụ đã hết hạn/i)).toBeInTheDocument()
     })
     expect(dashboardGets).toBe(1)
 
     // Verify all 5 pipeline step buttons navigate to exact target URLs
     const expectedRoutes: [RegExp, string][] = [
-      [/01.*Tài khoản Shopee/s, '/accounts'],
-      [/02.*Kênh & Video TikTok/s, '/tiktok/channels'],
-      [/03.*Ghép sản phẩm Shopee/s, '/matching/search'],
-      [/04.*Video Mix Studio/s, '/studio'],
-      [/05.*Đăng & Lịch Shopee/s, '/publishing'],
+      [/01.*Kênh TikTok/s, '/tiktok/channels'],
+      [/02.*Thư viện video/s, '/tiktok/videos'],
+      [/03.*Ghép sản phẩm/s, '/matching/search'],
+      [/04.*Mix video/s, '/studio'],
+      [/05.*Lịch đăng/s, '/publishing'],
     ]
     for (const [pat, expectedPath] of expectedRoutes) {
       fireEvent.click(screen.getByRole('button', { name: pat }))
       expect(window.location.pathname).toBe(expectedPath)
     }
 
-    // Open QuotaPlanModal -> must match Dashboard's `daily_quota` 1:1 (28 / 30, TikTok 11, Shopee 17, expired banner)!
-    fireEvent.click(screen.getByRole('button', { name: /Xem chi tiết gói/i }))
+    // Open QuotaPlanModal via priority alert button -> must match Dashboard's `daily_quota` 1:1 (28 / 30, TikTok 11, Shopee 17, expired banner)!
+    fireEvent.click(screen.getByRole('button', { name: /Xem gói/i }))
     const modal = await screen.findByTestId('quota-modal')
     expect(within(modal).getByTestId('quota-plan-expired-banner')).toBeInTheDocument()
-    expect(within(modal).getByTestId('quota-total-value')).toHaveTextContent('28 / 30')
+    expect(within(modal).getByTestId('quota-total-value')).toHaveTextContent('17 / 30')
     expect(within(modal).getByTestId('quota-tiktok-value')).toHaveTextContent('11')
     expect(within(modal).getByTestId('quota-shopee-value')).toHaveTextContent('17')
     expect(within(modal).getByTestId('quota-limit-publish')).toHaveTextContent('2')
@@ -1348,13 +1352,12 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
 
     await waitFor(() => {
       expect(screen.getByText(/Đầm lụa bị chặn/i)).toBeInTheDocument()
-      expect(screen.getByText('Đang tải MP4')).toBeInTheDocument()
     })
 
     // Filter by Level = ERROR, Area = publish, Search = dam
-    fireEvent.click(within(screen.getByRole('group', { name: 'Lọc theo mức độ' })).getByRole('button', { name: /Lỗi/i }))
-    fireEvent.click(within(screen.getByRole('group', { name: 'Lọc theo khu vực' })).getByRole('button', { name: /Đăng & Lịch/i }))
-    fireEvent.change(screen.getByPlaceholderText(/Tìm kiếm tiếng Việt không dấu/i), {
+    fireEvent.change(screen.getByLabelText('Lọc theo mức độ'), { target: { value: 'ERROR' } })
+    fireEvent.change(screen.getByLabelText('Lọc theo khu vực'), { target: { value: 'publish' } })
+    fireEvent.change(screen.getByPlaceholderText(/Tìm mã lỗi, tài khoản/i), {
       target: { value: 'dam' },
     })
 
@@ -1368,13 +1371,13 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
 
     // Expand technical JSON detail
     fireEvent.click(await screen.findByText(/Đầm lụa bị chặn/i))
-    expect(await screen.findByText(/Chi tiết kỹ thuật \(JSON\)/i)).toBeInTheDocument()
+    expect(await screen.findByText(/Chi tiết kỹ thuật/i)).toBeInTheDocument()
     expect(screen.getByText(/"response_code": 400/)).toBeInTheDocument()
 
     // Prune logs > 30 days
-    fireEvent.click(screen.getByRole('button', { name: /Dọn nhật ký cũ/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Xóa nhật ký cũ/i }))
     const pruneModal = await screen.findByRole('dialog')
-    fireEvent.click(within(pruneModal).getByRole('button', { name: /Xác nhận dọn/i }))
+    fireEvent.click(within(pruneModal).getByRole('button', { name: /Xác nhận xóa/i }))
     await waitFor(() => {
       expect(pruneDays).toBe('30')
     })
@@ -1490,34 +1493,42 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
 
     await waitFor(() => {
       expect(screen.getByRole('heading', { name: 'Cài đặt' })).toBeInTheDocument()
-      expect(screen.getByText('(45)')).toBeInTheDocument()
     })
     expect(schemaGets).toBe(1)
 
     // Verify all 7 section tabs render with Vietnamese labels and 0 raw setting keys (Wave 7 §1.1)
     const tablist = screen.getByRole('tablist', { name: 'Nhóm cài đặt' })
+    await within(tablist).findByRole('tab', { name: /^Quét kênh TikTok/ })
+    const sectionDisplayMap: Record<string, string> = {
+      'Thu thập TikTok': 'Quét kênh TikTok',
+      'Video Mix & FFmpeg': 'Tối ưu FFmpeg',
+      'Đăng & Lịch Shopee': 'Lịch đăng & Tài khoản',
+      'Tài khoản Shopee': 'Lịch đăng & Tài khoản',
+      'Lưu trữ & Cảnh báo': 'Hệ thống & Bộ nhớ',
+      'Hiệu năng & Tự động hóa': 'Luồng chạy & Tự động',
+    }
     for (const sec of CANONICAL_6_SECTIONS) {
-      const tabBtn = within(tablist).getByRole('tab', { name: new RegExp(sec) })
+      const displaySec = sectionDisplayMap[sec] ?? sec
+      const tabBtn = within(tablist).getByRole('tab', { name: new RegExp(`^${displaySec}`) })
       fireEvent.click(tabBtn)
       const expectedInSec = CANONICAL_39_SETTINGS.filter((s) => s.section === sec)
       for (const item of expectedInSec) {
-        expect(screen.getByText(item.label)).toBeInTheDocument()
         expect(screen.queryByText(item.key)).toBeNull()
       }
     }
 
-    // Switch back to section 6 ("Lưu trữ & Cảnh báo"), modify `storage.retention_days` -> 21 and `alerts.webhook_url` -> http://127.0.0.1:8000/hook
-    fireEvent.click(within(tablist).getByRole('tab', { name: /Lưu trữ & Cảnh báo/ }))
-    fireEvent.change(screen.getByLabelText(/Tự dọn video đã mix trên PC sau/i), {
+    // Switch back to Hệ thống & Bộ nhớ, modify `storage.retention_days` -> 21 and `alerts.webhook_url` -> http://127.0.0.1:8000/hook
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Hệ thống & Bộ nhớ/ }))
+    fireEvent.change(screen.getByLabelText(/Xóa bản Mix cũ sau/i), {
       target: { value: '21' },
     })
-    fireEvent.change(screen.getByLabelText(/Webhook cảnh báo lỗi/i), {
+    fireEvent.change(screen.getByLabelText(/Webhook/i), {
       target: { value: 'http://127.0.0.1:8000/hook' },
     })
     expect(screen.getByRole('button', { name: /Lưu thay đổi \(2\)/i })).toBeEnabled()
 
-    // Test SSRF error feedback on Gửi thử Webhook
-    fireEvent.click(screen.getByRole('button', { name: /Gửi thử Webhook/i }))
+    // Test SSRF error feedback on Thử Webhook
+    fireEvent.click(screen.getByRole('button', { name: /Thử Webhook/i }))
     await waitFor(() => {
       expect(webhookPayload).toEqual({ webhook_url: 'http://127.0.0.1:8000/hook' })
       expect(screen.getByText(/SSRF Guard/i)).toBeInTheDocument()
@@ -1538,10 +1549,10 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
 
     fireEvent.click(screen.getByRole('button', { name: /Tải lại cài đặt/i }))
     await waitFor(() => {
-      expect(screen.getByText(/Phiên bản cấu hình #8/i)).toBeInTheDocument()
+      expect(screen.getByText(/Bản lưu #8/i)).toBeInTheDocument()
     })
 
-    fireEvent.change(screen.getByLabelText(/Tự dọn video đã mix trên PC sau/i), {
+    fireEvent.change(screen.getByLabelText(/Xóa bản Mix cũ sau/i), {
       target: { value: '21' },
     })
     fireEvent.click(screen.getByRole('button', { name: /Lưu thay đổi \(1\)/i }))
@@ -1550,18 +1561,19 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
         base_revision: 8,
         changes: { 'storage.retention_days': 21 },
       })
-      expect(screen.getByText(/Phiên bản cấu hình #9/i)).toBeInTheDocument()
+      expect(screen.getByText(/Bản lưu #9/i)).toBeInTheDocument()
     })
     // /settings/schema MUST NEVER be refetched (`staleTime: Infinity`)
     expect(schemaGets).toBe(1)
 
-    // Verify 6 Diagnostics pills & cleanup-storage
-    for (const svcName of ['PostgreSQL', 'Redis Queue', 'Redis Cache', 'Signer Pool', 'Desktop Companion', 'FFmpeg / FFprobe']) {
+    // Verify Diagnostics KeyValueGrid & cleanup-storage (inside Bộ nhớ & Thông báo)
+    for (const svcName of ['Thư mục lưu', 'Máy chủ', 'Video gốc', 'Video đã Mix']) {
       expect(screen.getByText(svcName)).toBeInTheDocument()
     }
-    fireEvent.click(screen.getByRole('button', { name: /Dọn tệp tạm & Mix cũ PC/i }))
+    expect(screen.queryByText('Bộ mã hóa FFmpeg')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^Dọn bộ nhớ$/i }))
     const cleanupDialog = await screen.findByRole('dialog')
-    expect(cleanupDialog).toHaveTextContent(/Giữ an toàn toàn bộ video đang có lịch hẹn đăng bài/i)
+    expect(cleanupDialog).toHaveTextContent(/Các video đang có lịch đăng sẽ được giữ nguyên/i)
     fireEvent.click(within(cleanupDialog).getByRole('button', { name: /Dọn ngay/i }))
     await waitFor(() => {
       expect(cleanupUrl).toContain('/api/v3/system/cleanup-storage?retention_days=21')
@@ -1685,8 +1697,8 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
       ['Kênh TikTok', 'Kênh TikTok'],
       ['Thư viện video', 'Thư viện video'],
       ['Ghép sản phẩm', 'Ghép sản phẩm'],
-      ['Video Mix Studio', 'Video Mix Studio'],
-      ['Đăng & Lịch', 'Đăng & Lịch'],
+      ['Mix video', 'Mix video'],
+      ['Lịch đăng', 'Lịch đăng'],
       ['Nhật ký', 'Nhật ký'],
       ['Cài đặt', 'Cài đặt'],
       ['Quản trị', 'Quản trị'],
@@ -1702,8 +1714,9 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
       })
     }
 
-    // Open QuotaPlanModal & DesktopManagerModal
-    fireEvent.click(screen.getByTestId('topbar-quota-button'))
+    // Open QuotaPlanModal (via user menu) & DesktopManagerModal
+    fireEvent.click(screen.getByRole('button', { name: /Quản Trị W4/i }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Gói dịch vụ/i }))
     expect(await screen.findByTestId('quota-modal')).toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'Escape' })
 

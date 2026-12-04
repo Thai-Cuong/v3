@@ -31,7 +31,11 @@ COPY pool_server.py /app/pool_server.py
 COPY device_gen_3layer.py /app/device_gen_3layer.py
 COPY qiling_runtime /app/qiling_runtime
 
-RUN mkdir -p /opt/svs/native/profiles
+RUN groupadd -r svs && useradd -r -g svs -d /app -s /sbin/nologin svs \
+    && mkdir -p /opt/svs/native/profiles \
+    && chown -R svs:svs /app /opt/svs/native/profiles
+
+USER svs
 
 EXPOSE 9091
 

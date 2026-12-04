@@ -143,7 +143,7 @@ class PublishingAccountSummary(BaseModel):
     can_post_video: bool | None = None
     can_attach_cart: bool | None = None
     no_cart_policy: str = "inherit"
-    daily_quota: int = 2
+    daily_quota: int = 50
     published_today: int = 0
     scheduled_pending: int = 0
 
@@ -197,6 +197,7 @@ class CreatePublishJobRequest(BaseModel):
     products: list[PublishProductInput] = Field(default_factory=list, max_length=5)
     scheduled_at: datetime | None = None
     campaign_id: str | None = None
+    target_machine_id: str | None = Field(default=None, max_length=128)
     idempotency_key: str = Field(default="", max_length=128)
 
     @field_validator("video_id", mode="before")
@@ -245,7 +246,7 @@ class BatchCreatePublishJobsRequest(BaseModel):
     scheduled_slots: list[datetime] | None = None
     caption_template: str = Field(default="", max_length=600)
     auto_attach_product: bool = True
-    no_cart_policy: Literal["block", "post_without_cart"] = "block"
+    no_cart_policy: Literal["block", "post_without_cart"] = "post_without_cart"
     target_machine_id: str | None = None
     campaign_id: str | None = None
 
@@ -298,12 +299,12 @@ class CreateCampaignRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=160)
     account_id: str = Field(..., min_length=1)
     channel_handles: list[str] = Field(default_factory=list, max_length=100)
-    daily_quota: int = Field(default=5, ge=1, le=50)
+    daily_quota: int = Field(default=50, ge=1, le=200)
     start_time_hhmm: str = Field(default="08:00", pattern=r"^\d{2}:\d{2}$")
     end_time_hhmm: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
-    jitter_minutes: int = Field(default=15, ge=0, le=60)
+    jitter_minutes: int = Field(default=10, ge=0, le=60)
     caption_template: str = Field(
-        default="{product_title} — xem ngay giỏ hàng góc trái {hashtags}",
+        default="{product_name} — xem ngay giỏ hàng góc trái {hashtags}",
         max_length=300,
     )
     auto_attach_product: bool = True
@@ -315,13 +316,14 @@ class UpdateCampaignRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=160)
     account_id: str | None = Field(default=None, min_length=1)
     channel_handles: list[str] | None = Field(default=None, max_length=100)
-    daily_quota: int | None = Field(default=None, ge=1, le=50)
+    daily_quota: int | None = Field(default=None, ge=1, le=200)
     start_time_hhmm: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     end_time_hhmm: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}$")
     jitter_minutes: int | None = Field(default=None, ge=0, le=60)
     caption_template: str | None = Field(default=None, max_length=300)
     auto_attach_product: bool | None = None
     enabled: bool | None = None
+    auto_schedule_today: bool | None = None
 
 
 class ToggleCampaignRequest(BaseModel):
@@ -336,7 +338,7 @@ class DeleteCampaignResponse(BaseModel):
 
 class ScheduleCampaignRequest(BaseModel):
     target_date: date | None = None
-    max_count: int | None = Field(default=None, ge=1, le=50)
+    max_count: int | None = Field(default=None, ge=1, le=200)
 
 
 class ScheduleCampaignResponse(BaseModel):

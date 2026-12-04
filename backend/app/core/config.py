@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
+from typing import Annotated
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -37,7 +39,7 @@ class Settings(BaseSettings):
     signer_pool_port: int = Field(default=9091, alias="SIGNER_POOL_PORT")
     signer_pool_secret: str = Field(default="", alias="SIGNER_POOL_SECRET")
 
-    cors_origins: list[str] = Field(
+    cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [
             "http://127.0.0.1:5176",
             "http://localhost:5176",
@@ -64,6 +66,9 @@ class Settings(BaseSettings):
         default="127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8",
         alias="TRUSTED_PROXY_IPS",
     )
+    anti_replay_strict: bool | None = Field(default=None, alias="ANTI_REPLAY_STRICT")
+    anti_replay_window_seconds: int = Field(default=90, alias="ANTI_REPLAY_WINDOW_SECONDS")
+    anti_replay_ttl_seconds: int = Field(default=180, alias="ANTI_REPLAY_TTL_SECONDS")
 
     smtp_host: str = Field(default="", alias="SMTP_HOST")
     smtp_port: int = Field(default=587, alias="SMTP_PORT")
@@ -78,6 +83,13 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=10, alias="DB_POOL_SIZE")
     db_max_overflow: int = Field(default=20, alias="DB_MAX_OVERFLOW")
 
+    @field_validator("anti_replay_strict", mode="before")
+    @classmethod
+    def parse_anti_replay_strict(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> object:
@@ -86,13 +98,21 @@ class Settings(BaseSettings):
             if not raw:
                 return []
             if raw.startswith("["):
-                return raw
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [str(item).strip() for item in parsed if str(item).strip()]
             return [item.strip() for item in raw.split(",") if item.strip()]
         return value
 
     @property
     def is_local(self) -> bool:
         return self.app_env.strip().lower() in {"local", "dev", "development", "test"}
+
+    @property
+    def effective_anti_replay_strict(self) -> bool:
+        if self.anti_replay_strict is not None:
+            return bool(self.anti_replay_strict)
+        return not self.is_local
 
     def prefixed_key(self, key: str) -> str:
         prefix = self.redis_key_prefix

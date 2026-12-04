@@ -33,9 +33,10 @@ var (
 	ffmpegInstalling bool
 	ffmpegInstallErr string
 
-	// Optional build-time pinned release (can be injected via -ldflags with a real verified hash).
-	PinnedFFmpegZipURL string
-	PinnedFFmpegSHA256 string
+	// Default pinned FFmpeg release (versioned GyanD codexffmpeg 7.1.1 essentials + verified SHA-256).
+	// Overridable at build time via -ldflags -X or at runtime via SVS_FFMPEG_ZIP_URL + SVS_FFMPEG_SHA256.
+	PinnedFFmpegZipURL = "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip"
+	PinnedFFmpegSHA256 = "04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4"
 
 	// Overridable in unit tests only.
 	ffmpegDownloadSources      []ffmpegDownloadSource
@@ -70,7 +71,7 @@ func SetFFmpegBinDir(dir string) {
 	ffmpegBinDir = clean
 	ffmpegStateMu.Unlock()
 	if clean != "" {
-		prependToProcessPATH(clean)
+		appendToProcessPATH(clean)
 	}
 }
 
@@ -96,12 +97,12 @@ func isRegularNonEmptyFile(p string) bool {
 	return err == nil && !st.IsDir() && st.Size() > 0
 }
 
-// ResolveFFmpegPath locates ffmpeg in managed bin dir, next to ShopeeVideo.exe, or system PATH.
+// ResolveFFmpegPath locates ffmpeg in managed bin dir or system PATH.
 func ResolveFFmpegPath() string {
 	return resolveBinaryPath("ffmpeg")
 }
 
-// ResolveFFprobePath locates ffprobe in managed bin dir, next to ShopeeVideo.exe, or system PATH.
+// ResolveFFprobePath locates ffprobe in managed bin dir or system PATH.
 func ResolveFFprobePath() string {
 	return resolveBinaryPath("ffprobe")
 }
@@ -109,7 +110,7 @@ func ResolveFFprobePath() string {
 func resolveBinaryPath(name string) string {
 	exeName := binaryFileName(name)
 
-	// 1. Managed ShopeeVideo bin directory (`%LOCALAPPDATA%\ShopeeVideo\bin`)
+	// 1. Managed ShopeeVideo bin directory (`%LocalAppData%\ShopeeVideoStudio\bin`)
 	if dir := getFFmpegBinDir(); dir != "" {
 		cand := filepath.Join(dir, exeName)
 		if isRegularNonEmptyFile(cand) {
@@ -117,20 +118,7 @@ func resolveBinaryPath(name string) string {
 		}
 	}
 
-	// 2. Next to the running ShopeeVideo.exe (or `<exeDir>/bin`)
-	if selfExe, err := os.Executable(); err == nil {
-		selfDir := filepath.Dir(selfExe)
-		for _, cand := range []string{
-			filepath.Join(selfDir, "bin", exeName),
-			filepath.Join(selfDir, exeName),
-		} {
-			if isRegularNonEmptyFile(cand) {
-				return cand
-			}
-		}
-	}
-
-	// 3. System PATH
+	// 2. System PATH (never blindly execute unverified binaries sitting next to ShopeeVideo.exe in Downloads)
 	if p, err := exec.LookPath(name); err == nil && p != "" {
 		return p
 	}
@@ -155,7 +143,7 @@ func FFmpegInstallStatus() FFmpegInstallInfo {
 	}
 }
 
-func prependToProcessPATH(dir string) {
+func appendToProcessPATH(dir string) {
 	if dir == "" {
 		return
 	}
@@ -169,7 +157,7 @@ func prependToProcessPATH(dir string) {
 	if cur == "" {
 		_ = os.Setenv("PATH", dir)
 	} else {
-		_ = os.Setenv("PATH", dir+sep+cur)
+		_ = os.Setenv("PATH", cur+sep+dir)
 	}
 }
 
@@ -247,7 +235,7 @@ func resolveFFmpegDownloadSources() ([]ffmpegDownloadSource, error) {
 // before extraction or execution.
 func EnsureFFmpegInstalled(ctx context.Context) error {
 	if ResolveFFmpegPath() != "" && ResolveFFprobePath() != "" {
-		prependToProcessPATH(getFFmpegBinDir())
+		appendToProcessPATH(getFFmpegBinDir())
 		return nil
 	}
 
@@ -256,7 +244,7 @@ func EnsureFFmpegInstalled(ctx context.Context) error {
 
 	// Re-check after acquiring lock in case another goroutine finished installing.
 	if ResolveFFmpegPath() != "" && ResolveFFprobePath() != "" {
-		prependToProcessPATH(getFFmpegBinDir())
+		appendToProcessPATH(getFFmpegBinDir())
 		return nil
 	}
 
@@ -343,7 +331,8 @@ func EnsureFFmpegInstalled(ctx context.Context) error {
 		}
 	}
 
-	prependToProcessPATH(binDir)
+	appendToProcessPATH(binDir)
+	invalidateHardwareCache()
 	return nil
 }
 

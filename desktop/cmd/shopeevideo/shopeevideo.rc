@@ -1,0 +1,32 @@
+#include <winver.h>
+
+1 ICON "../../internal/tray/app.ico"
+1 24 "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION     3,0,0,0
+PRODUCTVERSION  3,0,0,0
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Shopee Video Studio"
+            VALUE "FileDescription",  "Shopee Video Studio Desktop Companion"
+            VALUE "FileVersion",      "3.0.0.0"
+            VALUE "InternalName",     "ShopeeVideo"
+            VALUE "OriginalFilename", "ShopeeVideo.exe"
+            VALUE "ProductName",      "Shopee Video Studio"
+            VALUE "ProductVersion",   "3.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 0x04B0
+    END
+END

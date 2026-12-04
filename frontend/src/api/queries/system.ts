@@ -18,12 +18,17 @@ export type CommandSearchMatchingRow = components['schemas']['CommandSearchMatch
 export type EventsListResponse = components['schemas']['EventsListResponse']
 export type EventsSummaryResponse = components['schemas']['EventsSummaryResponse']
 export type ActiveTasksSummary = components['schemas']['ActiveTasksSummary']
+export type LiveTaskItem = components['schemas']['LiveTaskItem']
+export type TaskProgressItem = components['schemas']['TaskProgressItem']
+export type TasksListResponse = components['schemas']['TasksListResponse']
+export type ClearFinishedTasksResponse = components['schemas']['ClearFinishedTasksResponse']
 export type SettingSchemaItem = components['schemas']['SettingSchemaItem']
 export type SettingsSchemaResponse = components['schemas']['SettingsSchemaResponse']
 export type SettingsResponse = components['schemas']['SettingsResponse']
 export type SettingsPatchRequest = components['schemas']['SettingsPatchRequest']
 export type StorageDiagnostics = components['schemas']['StorageDiagnostics']
 export type SystemDiagnosticsResponse = components['schemas']['SystemDiagnosticsResponse']
+export type HardwareDiagnostics = NonNullable<SystemDiagnosticsResponse['hardware']>
 export type CleanupStorageResponse = components['schemas']['CleanupStorageResponse']
 export type PruneLogsResponse = components['schemas']['PruneLogsResponse']
 export type TestWebhookRequest = components['schemas']['TestWebhookRequest']
@@ -35,13 +40,17 @@ export interface EventsListParams {
   level?: string
   area?: string
   search?: string
+  days?: number
 }
 
 export const SYSTEM_QUERY_KEYS = {
   dashboard: ['dashboard'] as const,
   commandSearch: (q: string) => ['system', 'command-search', q] as const,
+  tasks: ['tasks'] as const,
   eventsRoot: ['events'] as const,
   eventsSummary: ['events', 'summary'] as const,
+  eventsSummaryByDays: (days?: number) =>
+    days && days > 0 ? (['events', 'summary', days] as const) : (['events', 'summary'] as const),
   eventsList: (params: EventsListParams) => ['events', 'list', params] as const,
   settingsSchema: ['settings', 'schema'] as const,
   settingsValues: ['settings', 'values'] as const,
@@ -56,9 +65,9 @@ export function useDashboard(enabled = true) {
       const res = await apiRequest<DashboardResponse>('/dashboard')
       if (res?.daily_quota) {
         qc.setQueryData<MeResponse>(AUTH_ME_QUERY_KEY, (prev) =>
-          prev
+          prev?.user
             ? { ...prev, quota: res.daily_quota as MeResponse['quota'] }
-            : ({ user: undefined, quota: res.daily_quota } as unknown as MeResponse)
+            : prev
         )
       }
       return res
@@ -78,10 +87,23 @@ export function useCommandSearch(query: string, enabled = true) {
   })
 }
 
-export function useEventsSummary(enabled = true) {
+export function useTasksList(enabled = true) {
+  return useQuery<TasksListResponse>({
+    queryKey: SYSTEM_QUERY_KEYS.tasks,
+    queryFn: () => apiRequest<TasksListResponse>('/tasks'),
+    enabled,
+  })
+}
+
+export function useEventsSummary(enabled = true, days?: number) {
+  const cleanDays =
+    typeof days === 'number' && Number.isFinite(days) && days > 0 ? Math.round(days) : undefined
   return useQuery<EventsSummaryResponse>({
-    queryKey: SYSTEM_QUERY_KEYS.eventsSummary,
-    queryFn: () => apiRequest<EventsSummaryResponse>('/events/summary'),
+    queryKey: SYSTEM_QUERY_KEYS.eventsSummaryByDays(cleanDays),
+    queryFn: () =>
+      apiRequest<EventsSummaryResponse>(
+        cleanDays ? `/events/summary?days=${cleanDays}` : '/events/summary'
+      ),
     enabled,
   })
 }
@@ -92,6 +114,10 @@ export function useEventsList(params: EventsListParams, enabled = true) {
   const level = (params.level || '').trim()
   const area = (params.area || '').trim()
   const search = (params.search || '').trim()
+  const days =
+    typeof params.days === 'number' && Number.isFinite(params.days) && params.days > 0
+      ? Math.round(params.days)
+      : undefined
 
   const normalized: EventsListParams = {
     page,
@@ -99,6 +125,7 @@ export function useEventsList(params: EventsListParams, enabled = true) {
     level: level && level !== 'ALL' ? level : undefined,
     area: area && area !== 'all' ? area : undefined,
     search: search || undefined,
+    days,
   }
 
   const qs = new URLSearchParams()
@@ -107,6 +134,7 @@ export function useEventsList(params: EventsListParams, enabled = true) {
   if (normalized.level) qs.set('level', normalized.level)
   if (normalized.area) qs.set('area', normalized.area)
   if (normalized.search) qs.set('search', normalized.search)
+  if (normalized.days) qs.set('days', String(normalized.days))
 
   return useQuery<EventsListResponse>({
     queryKey: SYSTEM_QUERY_KEYS.eventsList(normalized),
@@ -154,12 +182,23 @@ export function useSystemDiagnostics(enabled = true) {
   })
 }
 
+export function useRefreshSystemDiagnostics() {
+  const qc = useQueryClient()
+  return useMutation<SystemDiagnosticsResponse, Error, void>({
+    mutationFn: () =>
+      apiRequest<SystemDiagnosticsResponse>('/system/diagnostics?refresh=true'),
+    onSuccess: (next) => {
+      qc.setQueryData<SystemDiagnosticsResponse>(SYSTEM_QUERY_KEYS.diagnostics, next)
+    },
+  })
+}
+
 export function useCleanupStorage() {
   const qc = useQueryClient()
   return useMutation<CleanupStorageResponse, Error, { retentionDays?: number; targetMachineId?: string } | undefined>({
     mutationFn: (opts) => {
       const qs = new URLSearchParams()
-      if (opts?.retentionDays !== undefined && opts.retentionDays > 0) {
+      if (opts?.retentionDays !== undefined && opts.retentionDays >= 0) {
         qs.set('retention_days', String(Math.round(opts.retentionDays)))
       }
       if (opts?.targetMachineId) {
@@ -196,11 +235,15 @@ export function usePruneLogs() {
 }
 
 export function useTestWebhook() {
+  const qc = useQueryClient()
   return useMutation<TestWebhookResponse, Error, TestWebhookRequest | undefined>({
     mutationFn: (body) =>
       apiRequest<TestWebhookResponse>('/system/test-webhook', {
         method: 'POST',
         body: body ?? {},
       }),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: SYSTEM_QUERY_KEYS.eventsRoot })
+    },
   })
 }

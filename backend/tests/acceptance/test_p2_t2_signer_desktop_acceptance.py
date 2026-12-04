@@ -762,7 +762,7 @@ async def test_r1_tc22_multipc_ws_check_assets_and_target_routing(
                             target_machine_id="pc-a",
                         )
                         assert res["handled_by_action"] == disk_action
-                    assert pc_b_actions == []
+                    assert [a for a in pc_b_actions if a != "set_concurrency"] == []
 
                     # Disconnect PC A while PC B stays online -> all 5 disk-bound actions targeting PC A MUST fail 503
                     await ws_a.close()
@@ -783,7 +783,7 @@ async def test_r1_tc22_multipc_ws_check_assets_and_target_routing(
                         assert off_err.value.status_code == 503
                         assert "STUDIO-PC-A" in off_err.value.message
                         assert "offline" in off_err.value.message.lower()
-                    assert pc_b_actions == []
+                    assert [a for a in pc_b_actions if a != "set_concurrency"] == []
 
                     # Reconnect PC A where `src_only_a`, `src_both_ab`, and `ren_mixed_a` were deleted on PC A,
                     # leaving ONLY `src_mixed_a` on PC A (and `src_both_ab` still on PC B):
@@ -960,7 +960,17 @@ async def test_r1_tc22_ws_realtime_envelope_admin_suspend_db_sync_and_401_revoke
 async def test_r1_tc24_internal_rpc_auth_tiered_timeouts_and_error_propagation(
     user_a: tuple[User, str, str],
 ) -> None:
-    assert set(FAST_ACTIONS) == {"probe", "check_assets", "extract_frame", "disk_stats", "cleanup_storage", "delete_asset"}
+    assert set(FAST_ACTIONS) == {
+        "probe",
+        "check_assets",
+        "extract_frame",
+        "disk_stats",
+        "cleanup_storage",
+        "delete_asset",
+        "set_concurrency",
+        "check_ip",
+        "hardware_profile",
+    }
     assert set(NETWORK_ACTIONS) == {"http_proxy"}
     assert set(HEAVY_MEDIA_ACTIONS) == {"download", "mix", "upload_cdn", "install_ffmpeg"}
 

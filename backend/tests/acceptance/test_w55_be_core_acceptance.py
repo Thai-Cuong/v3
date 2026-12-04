@@ -77,6 +77,7 @@ from app.workers.profile_prewarmer import (
     DEFAULT_PREWARMER_MAX_BATCH,
     PREWARMER_LOCK_KEY,
     _release_prewarmer_lock,
+    get_prewarmer_lock_key,
     run_profile_prewarmer,
 )
 from tests.conftest import UserFactory, get_test_migration_url
@@ -1014,7 +1015,7 @@ async def test_r1_aud023_prewarmer_distributed_lock_lua_ownership_and_worker_cro
                 )
             )
             await asyncio.sleep(0.05)
-            assert 0 < await rq.ttl(PREWARMER_LOCK_KEY) <= 330
+            assert 0 < await rq.ttl(get_prewarmer_lock_key()) <= 330
 
             res_overlap = await run_profile_prewarmer(
                 min_ready=6,
@@ -1028,7 +1029,7 @@ async def test_r1_aud023_prewarmer_distributed_lock_lua_ownership_and_worker_cro
 
             res_primary = await t1
             assert res_primary["provisioned"] == 2
-            assert await rq.get(PREWARMER_LOCK_KEY) is None
+            assert await rq.get(get_prewarmer_lock_key()) is None
         finally:
             await s_client.close()
 

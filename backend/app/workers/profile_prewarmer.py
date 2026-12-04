@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
+from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.core.redis_client import get_redis_queue
 from app.models.shopee import PrewarmedProfile
@@ -23,6 +24,10 @@ PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 PREWARMER_LOCK_KEY = "svs:lock:profile_prewarmer"
 PREWARMER_LOCK_TTL_SEC = 330
 DEFAULT_PREWARMER_MAX_BATCH = 2
+
+
+def get_prewarmer_lock_key() -> str:
+    return get_settings().prefixed_key("lock:profile_prewarmer")
 
 _RELEASE_LOCK_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -111,15 +116,16 @@ async def run_profile_prewarmer(
     """
     _ = ctx
     lock_client = redis_client if redis_client is not None else get_redis_queue()
+    lock_key = get_prewarmer_lock_key()
     lock_owner = secrets.token_hex(16)
     acquired = await lock_client.set(
-        PREWARMER_LOCK_KEY,
+        lock_key,
         lock_owner,
         nx=True,
         ex=PREWARMER_LOCK_TTL_SEC,
     )
     if not acquired:
-        logger.info("Prewarmer skipped cycle because distributed lock %s is already held.", PREWARMER_LOCK_KEY)
+        logger.info("Prewarmer skipped cycle because distributed lock %s is already held.", lock_key)
         return {
             "ready_before": 0,
             "provisioned": 0,
@@ -222,4 +228,4 @@ async def run_profile_prewarmer(
             "profiles": created_names,
         }
     finally:
-        await _release_prewarmer_lock(lock_client, PREWARMER_LOCK_KEY, lock_owner)
+        await _release_prewarmer_lock(lock_client, lock_key, lock_owner)

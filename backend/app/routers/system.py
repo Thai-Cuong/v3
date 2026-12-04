@@ -1,4 +1,4 @@
-"""System endpoints (Dashboard, unaccent_vi Command Search, Events, 39 Settings, Diagnostics, Cleanup, Prune, Webhook)."""
+"""System endpoints (Dashboard, unaccent_vi Command Search, Events, 27 Settings, Diagnostics, Cleanup, Prune, Webhook)."""
 
 from __future__ import annotations
 
@@ -18,21 +18,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import get_settings
 from app.core.database import get_db_session, ping_postgres, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
-from app.core.quota import ACTIVE_PUBLISH_STATUSES, quota_guard, vn_today
+from app.core.quota import quota_guard, vn_today
 from app.core.redis_client import ping_redis_cache, ping_redis_queue
 from app.core.ssrf import SSRFBlockedError, async_validate_public_url, safe_http_request
 from app.models.auth import User
 from app.models.desktop import DesktopDevice
 from app.models.matching import ProductMatch
-from app.models.publishing import ActivityEvent, PublishCampaign, PublishJob, UserSetting
-from app.models.studio import MixPreset, RenderJob
-from app.models.tiktok import DownloadJob, TiktokChannel, TiktokProduct
+from app.models.publishing import ActivityEvent, PublishCampaign, UserSetting
+from app.models.studio import MixPreset
+from app.models.tiktok import TiktokChannel, TiktokProduct
 from app.routers.auth import get_current_user
 from app.schemas.auth import QuotaSnapshot
 from app.schemas.system import (
     ActiveTasksSummary,
     ActivityEventItem,
     CleanupStorageResponse,
+    ClearFinishedTasksResponse,
     CommandSearchAccount,
     CommandSearchChannel,
     CommandSearchMatchingRow,
@@ -45,6 +46,9 @@ from app.schemas.system import (
     DashboardResponse,
     EventsListResponse,
     EventsSummaryResponse,
+    HardwareDiagnostics,
+    HardwareRecommendationSchema,
+    LiveTaskItem,
     PipelineStepSummary,
     PruneLogsResponse,
     SettingSchemaItem,
@@ -53,54 +57,201 @@ from app.schemas.system import (
     SettingsSchemaResponse,
     StorageDiagnostics,
     SystemDiagnosticsResponse,
+    TaskProgressItem,
+    TasksListResponse,
     TestWebhookRequest,
     TestWebhookResponse,
 )
+from app.services.activity_log import emit_event_logged, log_activity
 from app.services.media_gc import get_protected_asset_ids, trigger_missing_asset_sync
+from app.services.task_tracker import (
+    build_unified_tasks_for_user,
+    clear_finished_tasks,
+    track_task,
+)
 
 router = APIRouter(prefix="/api/v3", tags=["system"])
 
-# 45 standard settings across 7 sections (Wave 7 UX parity + Dynamic Concurrency & Auto-Prepare)
+# 27 canonical settings across 6 clean, balanced sections (100% wired, zero duplicates with Mix Presets)
 ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
-    # 1. Thu thập TikTok (3)
+    # 1. Tối ưu FFmpeg (5)
     SettingSchemaItem(
-        key="tiktok.default_video_count",
-        section="Thu thập TikTok",
-        label="Số video mặc định mỗi lần quét kênh",
-        type="integer",
-        step=1,
-        effect="Số lượng video tối đa lấy mỗi lần thêm/cập nhật kênh TikTok",
+        key="ffmpeg.hw_accel",
+        section="Tối ưu FFmpeg",
+        label="Ưu tiên VGA khi Mix (FFmpeg)",
+        type="enum",
+        effect="Tự động ưu tiên card đồ họa (NVIDIA/Intel/AMD) để Mix nhanh gấp 3–5 lần, tự chuyển CPU nếu VGA bận.",
         editable=True,
-        default=50,
-        bounds=(1, 500),
+        default="auto",
+        options=["auto", "nvenc", "qsv", "amf", "cpu"],
     ),
     SettingSchemaItem(
-        key="tiktok.only_with_products",
-        section="Thu thập TikTok",
-        label="Chỉ lưu video có gắn sản phẩm giỏ hàng",
+        key="ffmpeg.preset",
+        section="Tối ưu FFmpeg",
+        label="Tốc độ xử lý FFmpeg",
+        type="enum",
+        effect="Rất nhanh (Khuyên dùng) cân bằng tốt nhất giữa tốc độ Mix và dung lượng video.",
+        editable=True,
+        default="veryfast",
+        options=["superfast", "veryfast", "fast", "medium"],
+    ),
+    SettingSchemaItem(
+        key="ffmpeg.threads",
+        section="Tối ưu FFmpeg",
+        label="Số luồng CPU / 1 video Mix",
+        type="integer",
+        step=1,
+        effect="0 = Tự động. Giới hạn số luồng CPU mỗi video Mix để máy tính không bị giật lag.",
+        editable=True,
+        default=0,
+        bounds=(0, 16),
+    ),
+    SettingSchemaItem(
+        key="studio.timeline_fps",
+        section="Tối ưu FFmpeg",
+        label="Khung hình (FPS)",
+        type="integer",
+        step=1,
+        effect="Chuẩn mượt cho Shopee Video là 30 FPS.",
+        editable=True,
+        default=30,
+        bounds=(12, 60),
+    ),
+    SettingSchemaItem(
+        key="ffmpeg.crf",
+        section="Tối ưu FFmpeg",
+        label="Mức nén chất lượng (CRF)",
+        type="integer",
+        step=1,
+        effect="Số càng nhỏ video càng nét nhưng file nặng hơn (khuyên dùng 22–24).",
+        editable=True,
+        default=23,
+        bounds=(16, 35),
+    ),
+    # 2. Luồng chạy & Tự động (8)
+    SettingSchemaItem(
+        key="download.max_concurrency",
+        section="Luồng chạy & Tự động",
+        label="Số video tải cùng lúc",
+        type="integer",
+        step=1,
+        effect="Từ 1–8 video. Máy yếu hoặc mạng chậm nên để 2–3 để tránh nghẽn mạng.",
+        editable=True,
+        default=3,
+        bounds=(1, 8),
+    ),
+    SettingSchemaItem(
+        key="mix.max_concurrency",
+        section="Luồng chạy & Tự động",
+        label="Số video Mix cùng lúc",
+        type="integer",
+        step=1,
+        effect="Từ 1–6 video. Tăng cao cần nhiều CPU hoặc có VGA hỗ trợ.",
+        editable=True,
+        default=2,
+        bounds=(1, 6),
+    ),
+    SettingSchemaItem(
+        key="matching.max_concurrency",
+        section="Luồng chạy & Tự động",
+        label="Số luồng tìm ghép sản phẩm",
+        type="integer",
+        step=1,
+        effect="Từ 1–4 sản phẩm tìm song song khi chạy Tìm ghép tự động.",
+        editable=True,
+        default=2,
+        bounds=(1, 4),
+    ),
+    SettingSchemaItem(
+        key="publish.max_concurrency",
+        section="Luồng chạy & Tự động",
+        label="Số tài khoản đăng cùng lúc",
+        type="integer",
+        step=1,
+        effect="Từ 1–4 tài khoản. Mỗi tài khoản luôn đăng lần lượt từng bài.",
+        editable=True,
+        default=2,
+        bounds=(1, 4),
+    ),
+    SettingSchemaItem(
+        key="tiktok.sync_max_concurrency",
+        section="Luồng chạy & Tự động",
+        label="Số luồng quét kênh TikTok",
+        type="integer",
+        step=1,
+        effect="Từ 1–4 kênh TikTok quét song song cùng lúc.",
+        editable=True,
+        default=2,
+        bounds=(1, 4),
+    ),
+    SettingSchemaItem(
+        key="shopee.sync_max_concurrency",
+        section="Luồng chạy & Tự động",
+        label="Số luồng đồng bộ tài khoản Shopee",
+        type="integer",
+        step=1,
+        effect="Từ 1–4 tài khoản Shopee kiểm tra và đồng bộ song song.",
+        editable=True,
+        default=2,
+        bounds=(1, 4),
+    ),
+    SettingSchemaItem(
+        key="pipeline.auto_prepare_on_match",
+        section="Luồng chạy & Tự động",
+        label="Tự tải & Mix sau khi ghép SP",
         type="boolean",
-        effect="Bỏ qua các video không gắn sản phẩm TikTok Shop khi quét kênh",
+        effect="Khi ghép xong sản phẩm Shopee, tự tải MP4 và Mix sẵn trên máy tính.",
+        editable=True,
+        default=True,
+    ),
+    SettingSchemaItem(
+        key="pipeline.auto_prepare_no_cart_videos",
+        section="Luồng chạy & Tự động",
+        label="Tự tải & Mix cả video không giỏ",
+        type="boolean",
+        effect="Áp dụng tự tải & Mix cho cả video không có giỏ hàng.",
         editable=True,
         default=False,
     ),
+    # 2. Quét kênh TikTok (3)
+    SettingSchemaItem(
+        key="tiktok.default_video_count",
+        section="Quét kênh TikTok",
+        label="Số video mặc định / lần quét",
+        type="integer",
+        step=15,
+        effect="Mỗi trang API TikTok trả về 15 video (30 = 2 trang, 45 = 3 trang).",
+        editable=True,
+        default=30,
+        bounds=(15, 450),
+    ),
+    SettingSchemaItem(
+        key="tiktok.only_with_products",
+        section="Quét kênh TikTok",
+        label="Chỉ quét video có giỏ hàng",
+        type="boolean",
+        effect="Bỏ qua video không gắn sản phẩm TikTok Shop.",
+        editable=True,
+        default=True,
+    ),
     SettingSchemaItem(
         key="tiktok.min_views",
-        section="Thu thập TikTok",
-        label="Lượt xem tối thiểu để lưu video",
+        section="Quét kênh TikTok",
+        label="Lượt xem tối thiểu",
         type="integer",
         step=100,
-        effect="Chỉ giữ lại các video đạt từ số lượt xem này trở lên (0 = lấy tất cả)",
+        effect="Chỉ lấy video từ mức lượt xem này trở lên (0 = lấy hết).",
         editable=True,
         default=0,
         bounds=(0, 2000000000),
     ),
-    # 2. Ghép sản phẩm (4)
+    # 3. Ghép sản phẩm (2)
     SettingSchemaItem(
         key="matching.default_mode",
         section="Ghép sản phẩm",
-        label="Chế độ tìm kiếm sản phẩm mặc định",
+        label="Cách tìm sản phẩm mặc định",
         type="enum",
-        effect="HYBRID kết hợp cả hình ảnh + tên sản phẩm cho độ chính xác cao nhất",
+        effect="Kết hợp ảnh + từ khóa cho độ chính xác cao nhất. Hệ thống luôn tự ghi nhớ sản phẩm đã duyệt cho mọi kênh.",
         editable=True,
         default="HYBRID",
         options=["HYBRID", "IMAGE", "TEXT"],
@@ -108,428 +259,102 @@ ACTIVE_SETTINGS_SCHEMA: tuple[SettingSchemaItem, ...] = (
     SettingSchemaItem(
         key="shopee.search_result_limit",
         section="Ghép sản phẩm",
-        label="Số sản phẩm Shopee gợi ý tối đa",
-        type="integer",
-        step=1,
-        effect="Giới hạn số ứng viên Shopee trả về mỗi lượt tìm kiếm",
-        editable=True,
-        default=20,
-        bounds=(5, 40),
-    ),
-    SettingSchemaItem(
-        key="matching.high_confidence",
-        section="Ghép sản phẩm",
-        label="Ngưỡng tự động duyệt (%) khi chạy hàng loạt",
-        type="integer",
-        step=1,
-        effect="Tự động xác nhận sản phẩm khi độ khớp đạt từ ngưỡng này trở lên",
-        editable=True,
-        default=85,
-        bounds=(50, 100),
-    ),
-    SettingSchemaItem(
-        key="memory.enabled",
-        section="Ghép sản phẩm",
-        label="Ghi nhớ sản phẩm đã ghép (Matching Memory)",
-        type="boolean",
-        effect="Tự động tái sử dụng kết quả đã duyệt cho các video dùng cùng sản phẩm nguồn",
-        editable=True,
-        default=True,
-    ),
-    # 3. Video Mix & FFmpeg (19)
-    SettingSchemaItem(
-        key="studio.default_resolution",
-        section="Video Mix & FFmpeg",
-        label="Độ phân giải xuất video mặc định",
-        type="enum",
-        effect="Chuẩn dọc 9:16 cho Shopee Video (1080x1920 sắc nét hoặc 720x1280 nhanh)",
-        editable=True,
-        default="1080x1920",
-        options=["720x1280", "1080x1920", "1280x720", "1920x1080"],
-    ),
-    SettingSchemaItem(
-        key="studio.timeline_fps",
-        section="Video Mix & FFmpeg",
-        label="Tốc độ khung hình (FPS)",
-        type="integer",
-        step=1,
-        effect="Chuẩn Shopee Video là 30 FPS",
-        editable=True,
-        default=30,
-        bounds=(12, 60),
-    ),
-    SettingSchemaItem(
-        key="ffmpeg.video_codec",
-        section="Video Mix & FFmpeg",
-        label="Bộ mã hóa video (Codec)",
-        type="enum",
-        effect="H.264 tương thích tốt nhất với Shopee Android APK",
-        editable=True,
-        default="h264",
-        options=["h264", "hevc"],
-    ),
-    SettingSchemaItem(
-        key="ffmpeg.crf",
-        section="Video Mix & FFmpeg",
-        label="Chất lượng nén CRF (16-30)",
-        type="integer",
-        step=1,
-        effect="Số càng nhỏ video càng nét (khuyên dùng 22-24)",
-        editable=True,
-        default=23,
-        bounds=(16, 35),
-    ),
-    SettingSchemaItem(
-        key="mix.android_clean",
-        section="Video Mix & FFmpeg",
-        label="Xóa dấu vết FFmpeg (Chuẩn Android-Clean)",
-        type="boolean",
-        effect="Loại bỏ metadata Lavf/x264 SEI để video giống quay trực tiếp từ điện thoại Android",
-        editable=True,
-        default=True,
-    ),
-    SettingSchemaItem(
-        key="mix.flip_h",
-        section="Video Mix & FFmpeg",
-        label="Lật ngang video mặc định",
-        type="boolean",
-        effect="Tránh bật nếu video có nhiều chữ hoặc nhãn sản phẩm cần đọc rõ",
-        editable=True,
-        default=False,
-    ),
-    SettingSchemaItem(
-        key="mix.speed",
-        section="Video Mix & FFmpeg",
-        label="Tốc độ phát video (x)",
-        type="number",
-        step=0.01,
-        effect="1.03 - 1.05 giúp đổi nhịp chống trùng mà vẫn tự nhiên",
-        editable=True,
-        default=1.04,
-        bounds=(0.75, 1.5),
-    ),
-    SettingSchemaItem(
-        key="mix.crop_zoom",
-        section="Video Mix & FFmpeg",
-        label="Phóng cắt viền chống trùng (%)",
-        type="number",
-        step=0.5,
-        effect="Cắt nhẹ viền xung quanh 2-4% để đổi hash khung hình",
-        editable=True,
-        default=3.0,
-        bounds=(0, 15),
-    ),
-    SettingSchemaItem(
-        key="mix.start_trim",
-        section="Video Mix & FFmpeg",
-        label="Cắt bỏ đoạn đầu (giây)",
-        type="number",
-        step=0.1,
-        effect="Bỏ 0.2 - 0.4 giây đầu để loại bỏ khung hình mở đầu giống bản gốc",
-        editable=True,
-        default=0.3,
-        bounds=(0, 30),
-    ),
-    SettingSchemaItem(
-        key="mix.end_trim",
-        section="Video Mix & FFmpeg",
-        label="Cắt bỏ đoạn cuối (giây)",
-        type="number",
-        step=0.1,
-        effect="Bỏ 0.3 - 0.5 giây cuối (đoạn logo TikTok nếu có)",
-        editable=True,
-        default=0.4,
-        bounds=(0, 30),
-    ),
-    SettingSchemaItem(
-        key="mix.fit",
-        section="Video Mix & FFmpeg",
-        label="Kiểu căn khung hình",
-        type="enum",
-        effect="cover phủ kín màn hình không viền đen; contain giữ nguyên tỷ lệ có viền",
-        editable=True,
-        default="cover",
-        options=["cover", "contain"],
-    ),
-    SettingSchemaItem(
-        key="mix.brightness",
-        section="Video Mix & FFmpeg",
-        label="Độ sáng (Brightness)",
-        type="number",
-        step=0.01,
-        effect="Tăng nhẹ +0.02 giúp video sáng tươi hơn bản gốc",
-        editable=True,
-        default=0.02,
-        bounds=(-0.5, 0.5),
-    ),
-    SettingSchemaItem(
-        key="mix.contrast",
-        section="Video Mix & FFmpeg",
-        label="Độ tương phản (Contrast)",
-        type="number",
-        step=0.01,
-        effect="Mặc định 1.05 tạo chiều sâu hình ảnh",
-        editable=True,
-        default=1.05,
-        bounds=(0.5, 2.0),
-    ),
-    SettingSchemaItem(
-        key="mix.saturation",
-        section="Video Mix & FFmpeg",
-        label="Độ bão hòa màu (Saturation)",
-        type="number",
-        step=0.01,
-        effect="Mặc định 1.06 làm màu sản phẩm bắt mắt hơn",
-        editable=True,
-        default=1.06,
-        bounds=(0, 3.0),
-    ),
-    SettingSchemaItem(
-        key="mix.sharpen",
-        section="Video Mix & FFmpeg",
-        label="Độ sắc nét (Unsharp)",
-        type="number",
-        step=0.05,
-        effect="Tăng độ nét nhẹ 0.3 - 0.4",
-        editable=True,
-        default=0.35,
-        bounds=(0, 1.5),
-    ),
-    SettingSchemaItem(
-        key="mix.audio_pitch",
-        section="Video Mix & FFmpeg",
-        label="Cao độ âm thanh (Pitch)",
-        type="number",
-        step=0.01,
-        effect="1.02 thay đổi phổ âm thanh chống trùng mà vẫn giữ tự nhiên",
-        editable=True,
-        default=1.02,
-        bounds=(0.9, 1.1),
-    ),
-    SettingSchemaItem(
-        key="mix.volume",
-        section="Video Mix & FFmpeg",
-        label="Âm lượng (Volume)",
-        type="number",
-        step=0.05,
-        effect="1.0 giữ nguyên âm lượng gốc",
-        editable=True,
-        default=1.0,
-        bounds=(0.1, 3.0),
-    ),
-    SettingSchemaItem(
-        key="mix.mute",
-        section="Video Mix & FFmpeg",
-        label="Tắt tiếng video mặc định",
-        type="boolean",
-        effect="Xóa bỏ hoàn toàn kênh âm thanh khi xuất video",
-        editable=True,
-        default=False,
-    ),
-    SettingSchemaItem(
-        key="mix.text_position",
-        section="Video Mix & FFmpeg",
-        label="Vị trí chữ chèn mặc định",
-        type="enum",
-        effect="bottom_safe tránh đè lên giỏ hàng và mô tả Shopee Video",
-        editable=True,
-        default="bottom_safe",
-        options=["bottom_safe", "top", "center"],
-    ),
-    # 4. Đăng & Lịch Shopee (9)
-    SettingSchemaItem(
-        key="publish.default_daily_quota",
-        section="Đăng & Lịch Shopee",
-        label="Số video đăng mỗi ngày mặc định / tài khoản",
-        type="integer",
-        step=1,
-        effect="Giá trị mặc định khi tạo Quy tắc đăng tự động mới",
-        editable=True,
-        default=5,
-        bounds=(1, 50),
-    ),
-    SettingSchemaItem(
-        key="publish.default_interval_minutes",
-        section="Đăng & Lịch Shopee",
-        label="Khoảng cách giữa các bài đăng (phút)",
+        label="Số sản phẩm tìm tối đa",
         type="integer",
         step=5,
-        effect="Giãn cách an toàn khi lên lịch nhiều video liên tiếp",
+        effect="Số sản phẩm Shopee hiển thị mỗi lần tìm (10–50, tối đa 50 SP/trang).",
         editable=True,
-        default=120,
-        bounds=(5, 1440),
+        default=30,
+        bounds=(10, 50),
     ),
+    # 4. Lịch đăng & Tài khoản (7)
     SettingSchemaItem(
-        key="publish.auto_attach_cart",
-        section="Đăng & Lịch Shopee",
-        label="Tự động gắn giỏ hàng sản phẩm Shopee",
-        type="boolean",
-        effect="Gắn kèm sản phẩm Shopee đã khớp vào bài đăng video",
+        key="publish.default_daily_quota",
+        section="Lịch đăng & Tài khoản",
+        label="Số bài đăng / ngày mặc định",
+        type="integer",
+        step=1,
+        effect="Áp dụng mặc định cho tài khoản mới và khi tạo Lịch tự động.",
         editable=True,
-        default=True,
-    ),
-    SettingSchemaItem(
-        key="publish.no_cart_policy",
-        section="Đăng & Lịch Shopee",
-        label="Khi tài khoản không có quyền gắn giỏ hàng",
-        type="enum",
-        effect="Áp dụng mặc định khi đăng video có sản phẩm nhưng tài khoản chưa mở giỏ hàng",
-        editable=True,
-        default="block",
-        options=["block", "post_without_cart"],
+        default=50,
+        bounds=(1, 200),
     ),
     SettingSchemaItem(
         key="publish.default_window_start",
-        section="Đăng & Lịch Shopee",
-        label="Giờ bắt đầu khung đăng mặc định",
+        section="Lịch đăng & Tài khoản",
+        label="Giờ bắt đầu đăng",
         type="string",
-        effect="Giờ mở khung rải lịch đăng tự động mỗi ngày (HH:MM)",
+        effect="Giờ mở khung đăng mặc định mỗi ngày (HH:MM).",
         editable=True,
         default="08:00",
     ),
     SettingSchemaItem(
         key="publish.default_window_end",
-        section="Đăng & Lịch Shopee",
-        label="Giờ kết thúc khung đăng mặc định",
+        section="Lịch đăng & Tài khoản",
+        label="Giờ kết thúc đăng",
         type="string",
-        effect="Giờ đóng khung rải lịch đăng tự động mỗi ngày (HH:MM)",
+        effect="Giờ dừng đăng mặc định mỗi ngày (HH:MM). Giãn cách và độ lệch được tự co giãn theo số video.",
         editable=True,
         default="22:00",
     ),
     SettingSchemaItem(
-        key="publish.default_jitter_minutes",
-        section="Đăng & Lịch Shopee",
-        label="Độ lệch giờ ngẫu nhiên mặc định (± phút)",
-        type="integer",
-        step=1,
-        effect="Tự động xê dịch giờ đăng để lịch tự nhiên, tránh trùng phút",
+        key="publish.no_cart_policy",
+        section="Lịch đăng & Tài khoản",
+        label="Khi không có giỏ",
+        type="enum",
+        effect="Áp dụng khi tài khoản chưa có quyền giỏ hàng hoặc bài không gắn sản phẩm.",
         editable=True,
-        default=10,
-        bounds=(0, 60),
+        default="post_without_cart",
+        options=["post_without_cart", "block"],
     ),
     SettingSchemaItem(
         key="publish.caption_template",
-        section="Đăng & Lịch Shopee",
-        label="Mẫu mô tả (Caption) mặc định",
+        section="Lịch đăng & Tài khoản",
+        label="Mẫu mô tả mặc định",
         type="string",
-        effect="Hỗ trợ {product_name}, {hashtags}, {video_desc} (tương thích {product_title}, {video_caption}); tự gói gọn tối đa 150 ký tự",
+        effect="Dùng biến {product_name}, {video_desc}, {hashtags}. Tự lọc ký tự rác, tên shop/kênh và rút gọn tối đa 150 ký tự.",
         editable=True,
-        default="{product_title} — xem ngay giỏ hàng góc trái {hashtags}",
+        default="{product_name} — xem ngay giỏ hàng góc trái {hashtags}",
     ),
     SettingSchemaItem(
         key="publish.default_hashtags",
-        section="Đăng & Lịch Shopee",
-        label="Hashtag mặc định cho bài đăng",
+        section="Lịch đăng & Tài khoản",
+        label="Hashtag mặc định",
         type="string",
-        effect="Chèn vào biến {hashtags} hoặc nối cuối mô tả nếu chưa có hashtag",
+        effect="Tự chèn vào vị trí {hashtags} hoặc cuối mô tả (giữ nguyên vẹn từng hashtag).",
         editable=True,
         default="#shopeevideo #review #sanphamhay",
     ),
-    # 5. Tài khoản Shopee (1)
     SettingSchemaItem(
         key="accounts.default_perf_range",
-        section="Tài khoản Shopee",
-        label="Khoảng thời gian thống kê Affiliate mặc định",
+        section="Lịch đăng & Tài khoản",
+        label="Khung thống kê hiệu suất",
         type="enum",
-        effect="Áp dụng cho cột doanh thu / hoa hồng trên trang Quản lý tài khoản",
+        effect="Mặc định khi xem đơn hàng và hoa hồng (chọn 2 ngày gần nhất để tránh trễ dữ liệu chuyển đổi).",
         editable=True,
         default="7d",
-        options=["yesterday", "7d", "30d"],
+        options=["2d", "7d", "30d"],
     ),
-    # 6. Lưu trữ & Cảnh báo (3)
+    # 5. Hệ thống & Bộ nhớ (2)
     SettingSchemaItem(
         key="storage.retention_days",
-        section="Lưu trữ & Cảnh báo",
-        label="Tự dọn video đã mix trên PC sau (ngày)",
+        section="Hệ thống & Bộ nhớ",
+        label="Xóa bản Mix cũ sau (ngày)",
         type="integer",
         step=1,
-        effect="0 = không tự xóa; >0 = dọn file render cũ trên ShopeeVideo.exe khi bấm Dọn bộ nhớ",
+        effect="0 = chỉ dọn file tải dở (.part), giữ nguyên bản Mix; > 0 = xóa bản Mix cũ quá số ngày này khi bấm Dọn bộ nhớ.",
         editable=True,
-        default=0,
+        default=14,
         bounds=(0, 365),
     ),
     SettingSchemaItem(
-        key="storage.max_backups",
-        section="Lưu trữ & Cảnh báo",
-        label="Số bản sao lưu tối đa giữ lại",
-        type="integer",
-        step=1,
-        effect="Giới hạn lưu trữ bản dự phòng",
-        editable=True,
-        default=5,
-        bounds=(1, 50),
-    ),
-    SettingSchemaItem(
         key="alerts.webhook_url",
-        section="Lưu trữ & Cảnh báo",
-        label="Webhook cảnh báo lỗi (Discord / Telegram / Custom)",
+        section="Hệ thống & Bộ nhớ",
+        label="Link Webhook báo lỗi",
         type="string",
-        effect="Nhận thông báo tức thì khi có lệnh đăng bài thất bại",
+        effect="Nhận thông báo qua Discord / Telegram khi đăng bài lỗi hoặc hết Cookie.",
         editable=True,
         default="",
-    ),
-    # 7. Hiệu năng & Tự động hóa (6)
-    SettingSchemaItem(
-        key="download.max_concurrency",
-        section="Hiệu năng & Tự động hóa",
-        label="Số luồng tải video MP4 song song",
-        type="integer",
-        step=1,
-        effect="Số video tải về máy tính đồng thời (tăng quá cao trên máy yếu có thể chậm mạng)",
-        editable=True,
-        default=3,
-        bounds=(1, 8),
-    ),
-    SettingSchemaItem(
-        key="mix.max_concurrency",
-        section="Hiệu năng & Tự động hóa",
-        label="Số luồng Mix video song song",
-        type="integer",
-        step=1,
-        effect="Số video xử lý FFmpeg cùng lúc trên máy tính (tăng quá cao có thể tốn CPU)",
-        editable=True,
-        default=2,
-        bounds=(1, 6),
-    ),
-    SettingSchemaItem(
-        key="publish.max_concurrency",
-        section="Hiệu năng & Tự động hóa",
-        label="Số tài khoản Shopee đăng bài song song",
-        type="integer",
-        step=1,
-        effect="Số tài khoản khác nhau được phép đăng cùng lúc (mỗi tài khoản luôn chỉ đăng tuần tự 1 bài)",
-        editable=True,
-        default=2,
-        bounds=(1, 4),
-    ),
-    SettingSchemaItem(
-        key="sync.max_concurrency",
-        section="Hiệu năng & Tự động hóa",
-        label="Số luồng quét kênh & đồng bộ song song",
-        type="integer",
-        step=1,
-        effect="Số kênh TikTok hoặc tài khoản Shopee được kiểm tra/đồng bộ cùng lúc",
-        editable=True,
-        default=2,
-        bounds=(1, 4),
-    ),
-    SettingSchemaItem(
-        key="pipeline.auto_prepare_on_match",
-        section="Hiệu năng & Tự động hóa",
-        label="Tự động tải & Mix video sau khi khóa sản phẩm",
-        type="boolean",
-        effect="Tự động tải MP4 và Mix theo mẫu mặc định ngay khi khóa sản phẩm Shopee (khi máy tính trực tuyến)",
-        editable=True,
-        default=True,
-    ),
-    SettingSchemaItem(
-        key="pipeline.auto_prepare_no_cart_videos",
-        section="Hiệu năng & Tự động hóa",
-        label="Tự chuẩn bị cả video không gắn giỏ hàng",
-        type="boolean",
-        effect="Mở rộng tự động tải & Mix cho video không gắn sản phẩm giỏ hàng",
-        editable=True,
-        default=False,
     ),
 )
 
@@ -547,18 +372,18 @@ _EXTRA_INTERNAL_SETTINGS: dict[str, SettingSchemaItem] = {
         section="Giao diện",
         label="Thu gọn thanh điều hướng",
         type="boolean",
-        effect="Trạng thái thu gọn sidebar trên trình duyệt",
+        effect="Trạng thái thu gọn thanh bên trên trình duyệt",
         editable=True,
         default=False,
     ),
     "mix.default_preset_name": SettingSchemaItem(
         key="mix.default_preset_name",
-        section="Video Mix & FFmpeg",
-        label="Preset Mix mặc định",
+        section="Mix video",
+        label="Mẫu Mix mặc định",
         type="string",
-        effect="Tên Preset chống trùng lặp mặc định",
+        effect="Tên Mẫu Mix mặc định",
         editable=True,
-        default="Chống trùng nhẹ — Chuẩn Shopee",
+        default="Mix chuẩn (Khuyên dùng)",
     ),
 }
 
@@ -603,12 +428,13 @@ async def _validate_settings_patch(patch: dict[str, Any]) -> None:
                 details={"key": key},
             )
 
+        label = definition.label or key
         if definition.type == "boolean":
             if not isinstance(val, bool):
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' phải là kiểu boolean.",
+                    message=f"Mục '{label}' phải là giá trị bật/tắt.",
                     details={"key": key},
                 )
         elif definition.type == "integer":
@@ -616,14 +442,14 @@ async def _validate_settings_patch(patch: dict[str, Any]) -> None:
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' phải là số nguyên hợp lệ.",
+                    message=f"Mục '{label}' phải là số nguyên hợp lệ.",
                     details={"key": key},
                 )
             if definition.bounds is not None and not (definition.bounds[0] <= val <= definition.bounds[1]):
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' phải nằm trong khoảng [{int(definition.bounds[0])}, {int(definition.bounds[1])}].",
+                    message=f"Mục '{label}' phải nằm trong khoảng [{int(definition.bounds[0])}, {int(definition.bounds[1])}].",
                     details={"key": key, "bounds": list(definition.bounds)},
                 )
         elif definition.type == "number":
@@ -631,14 +457,14 @@ async def _validate_settings_patch(patch: dict[str, Any]) -> None:
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' phải là số hợp lệ.",
+                    message=f"Mục '{label}' phải là số hợp lệ.",
                     details={"key": key},
                 )
             if definition.bounds is not None and not (definition.bounds[0] <= float(val) <= definition.bounds[1]):
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' phải nằm trong khoảng [{definition.bounds[0]:g}, {definition.bounds[1]:g}].",
+                    message=f"Mục '{label}' phải nằm trong khoảng [{definition.bounds[0]:g}, {definition.bounds[1]:g}].",
                     details={"key": key, "bounds": list(definition.bounds)},
                 )
         elif definition.type == "enum":
@@ -646,7 +472,7 @@ async def _validate_settings_patch(patch: dict[str, Any]) -> None:
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' không nằm trong danh sách lựa chọn hợp lệ.",
+                    message=f"Mục '{label}' không nằm trong danh sách lựa chọn hợp lệ.",
                     details={"key": key, "options": definition.options or []},
                 )
         elif definition.type == "string":
@@ -654,21 +480,21 @@ async def _validate_settings_patch(patch: dict[str, Any]) -> None:
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' phải là chuỗi.",
+                    message=f"Mục '{label}' phải là văn bản.",
                     details={"key": key},
                 )
             if len(val) > 2048:
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' vượt quá 2048 ký tự.",
+                    message=f"Mục '{label}' vượt quá 2048 ký tự.",
                     details={"key": key},
                 )
             if key in {"publish.default_window_start", "publish.default_window_end"} and not _is_valid_hhmm(val):
                 raise AppError(
                     status_code=422,
                     code=ErrorCode.VALIDATION_ERROR,
-                    message=f"Giá trị '{key}' phải đúng định dạng HH:MM (00:00 - 23:59).",
+                    message=f"Mục '{label}' phải đúng định dạng HH:MM (00:00 - 23:59).",
                     details={"key": key},
                 )
             if key == "alerts.webhook_url" and val.strip():
@@ -678,7 +504,7 @@ async def _validate_settings_patch(patch: dict[str, Any]) -> None:
                     raise AppError(
                         status_code=422,
                         code=ErrorCode.VALIDATION_ERROR,
-                        message=f"alerts.webhook_url bị chặn bởi SSRF Guard: {exc}",
+                        message="Link Webhook báo lỗi không hợp lệ (chỉ chấp nhận đường dẫn HTTPS công khai).",
                         details={"key": key, "reason": exc.reason},
                     ) from exc
 
@@ -896,7 +722,7 @@ async def get_dashboard(
                 )
             )
         ).scalar_one_or_none()
-        default_dq = int(setting_dq) if isinstance(setting_dq, int) and setting_dq > 0 else 5
+        default_dq = int(setting_dq) if isinstance(setting_dq, int) and setting_dq > 0 else 50
 
         acc_digest_rows = (
             await session.execute(
@@ -1176,7 +1002,7 @@ async def command_search(
             await session.execute(
                 text(
                     """
-                    SELECT id, name, username, group_name, cookie_status, spc_u
+                    SELECT id, name, username, cookie_status, spc_u
                     FROM shopee_accounts
                     WHERE user_id = :uid
                       AND archived_at IS NULL
@@ -1184,7 +1010,6 @@ async def command_search(
                           unaccent_vi(name) LIKE unaccent_vi(:pat) ESCAPE '\\'
                           OR unaccent_vi(username) LIKE unaccent_vi(:pat) ESCAPE '\\'
                           OR unaccent_vi(nickname) LIKE unaccent_vi(:pat) ESCAPE '\\'
-                          OR unaccent_vi(group_name) LIKE unaccent_vi(:pat) ESCAPE '\\'
                           OR spc_u ILIKE :pat ESCAPE '\\'
                       )
                     ORDER BY updated_at DESC, created_at DESC
@@ -1319,7 +1144,6 @@ async def command_search(
                 id=r["id"],
                 name=str(r["name"]),
                 username=str(r["username"] or ""),
-                group_name=str(r["group_name"] or ""),
                 cookie_status=str(r["cookie_status"] or "UNKNOWN"),
                 spc_u=str(r["spc_u"] or ""),
             )
@@ -1376,10 +1200,11 @@ async def list_events(
     level: str | None = Query(default=None, max_length=32),
     area: str | None = Query(default=None, max_length=64),
     search: str | None = Query(default=None, max_length=200),
+    days: int | None = Query(default=None, ge=1, le=365),
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> EventsListResponse:
-    """Paginated tenant activity logs with level, area, and Vietnamese unaccent search."""
+    """Paginated tenant activity logs with level, area, time-range, and Vietnamese unaccent search."""
     conditions = ["user_id = :uid"]
     params: dict[str, Any] = {
         "uid": current_user.id,
@@ -1394,8 +1219,13 @@ async def list_events(
 
     norm_area = (area or "").strip().lower()
     if norm_area and norm_area != "all":
-        conditions.append("LOWER(area) = :area")
+        conditions.append("LOWER(COALESCE(NULLIF(area, ''), 'system')) = :area")
         params["area"] = norm_area
+
+    if days is not None:
+        cutoff = datetime.now(UTC) - timedelta(days=days)
+        conditions.append("created_at >= :cutoff")
+        params["cutoff"] = cutoff
 
     norm_search = (search or "").strip()
     if norm_search:
@@ -1404,7 +1234,9 @@ async def list_events(
             "(unaccent_vi(message) LIKE unaccent_vi(:pat) ESCAPE '\\' "
             "OR unaccent_vi(account_name) LIKE unaccent_vi(:pat) ESCAPE '\\' "
             "OR unaccent_vi(action_status) LIKE unaccent_vi(:pat) ESCAPE '\\' "
-            "OR video_id ILIKE :pat ESCAPE '\\')"
+            "OR video_id ILIKE :pat ESCAPE '\\' "
+            "OR CAST(job_id AS TEXT) ILIKE :pat ESCAPE '\\' "
+            "OR CAST(response_code AS TEXT) ILIKE :pat ESCAPE '\\')"
         )
 
     where_sql = " AND ".join(conditions)
@@ -1435,7 +1267,7 @@ async def list_events(
             ActivityEventItem(
                 id=int(r["id"]),
                 level=str(r["level"]),
-                area=str(r["area"]),
+                area=str(r["area"] or "system"),
                 action_status=str(r["action_status"]),
                 message=str(r["message"]),
                 account_name=str(r["account_name"] or ""),
@@ -1454,85 +1286,74 @@ async def list_events(
 
 @router.get("/events/summary", response_model=EventsSummaryResponse)
 async def get_events_summary(
+    request: Request,
+    days: int | None = Query(default=None, ge=1, le=365),
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> EventsSummaryResponse:
-    """Return event counts grouped by area & level plus currently active background tasks."""
+    """Return event counts grouped by area & level (optionally filtered by `days`) plus active tasks."""
+    now = datetime.now(UTC)
+    ev_params: dict[str, Any] = {"uid": current_user.id}
+    date_clause = ""
+    if days is not None:
+        ev_params["cutoff"] = now - timedelta(days=days)
+        date_clause = " AND created_at >= :cutoff"
+
     async with with_tenant_tx(session, current_user.id):
         level_rows = (
             await session.execute(
                 text(
-                    """
+                    f"""
                     SELECT UPPER(level) AS lvl, COUNT(*) AS cnt
                     FROM activity_events
-                    WHERE user_id = :uid
+                    WHERE user_id = :uid{date_clause}
                     GROUP BY UPPER(level)
                     """
                 ),
-                {"uid": current_user.id},
+                ev_params,
             )
         ).mappings().all()
 
         area_rows = (
             await session.execute(
                 text(
-                    """
+                    f"""
                     SELECT LOWER(COALESCE(NULLIF(area, ''), 'system')) AS ar, COUNT(*) AS cnt
                     FROM activity_events
-                    WHERE user_id = :uid
+                    WHERE user_id = :uid{date_clause}
                     GROUP BY LOWER(COALESCE(NULLIF(area, ''), 'system'))
                     """
                 ),
-                {"uid": current_user.id},
+                ev_params,
             )
         ).mappings().all()
 
-        downloads_active = int(
-            (
-                await session.execute(
-                    select(func.count(DownloadJob.id)).where(
-                        DownloadJob.user_id == current_user.id,
-                        DownloadJob.status.in_(("QUEUED", "DOWNLOADING")),
-                    )
-                )
-            ).scalar_one()
-            or 0
-        )
+    all_tasks, counts = await build_unified_tasks_for_user(
+        session,
+        current_user.id,
+        auto_prepare_mgr=getattr(request.app.state, "auto_prepare_manager", None),
+        recover_stale_downloads=False,
+    )
 
-        mix_active = int(
-            (
-                await session.execute(
-                    select(func.count(RenderJob.id)).where(
-                        RenderJob.user_id == current_user.id,
-                        RenderJob.status.in_(("QUEUED", "RUNNING")),
-                    )
-                )
-            ).scalar_one()
-            or 0
-        )
-
-        publish_running = int(
-            (
-                await session.execute(
-                    select(func.count(PublishJob.id)).where(
-                        PublishJob.user_id == current_user.id,
-                        PublishJob.status == "RUNNING",
-                    )
-                )
-            ).scalar_one()
-            or 0
-        )
-
-        publish_scheduled = int(
-            (
-                await session.execute(
-                    select(func.count(PublishJob.id)).where(
-                        PublishJob.user_id == current_user.id,
-                        PublishJob.status.in_(ACTIVE_PUBLISH_STATUSES),
-                    )
-                )
-            ).scalar_one()
-            or 0
+    live_tasks: list[LiveTaskItem] = []
+    for t in all_tasks:
+        st_val = str(t["status"])
+        if st_val not in ("queued", "running"):
+            continue
+        try:
+            upd_dt = datetime.fromisoformat(str(t["updated_at"]))
+        except ValueError:
+            upd_dt = now
+        live_tasks.append(
+            LiveTaskItem(
+                id=str(t["id"]),
+                kind=t["kind"],
+                label=str(t["label"]),
+                detail=str(t["detail"]),
+                status="queued" if st_val == "queued" else "running",
+                progress=int(t["progress"]),
+                updated_at=upd_dt,
+            )
         )
 
     level_counts: dict[str, int] = {"ALL": 0, "INFO": 0, "SUCCESS": 0, "WARNING": 0, "ERROR": 0}
@@ -1552,24 +1373,92 @@ async def get_events_summary(
         "matching": 0,
         "tiktok": 0,
         "account": 0,
+        "auth": 0,
         "system": 0,
     }
     for r in area_rows:
         ar = str(r["ar"])
         area_counts[ar] = int(r["cnt"])
 
+    extra_ap_running = sum(1 for t in live_tasks if t.kind == "pipeline" and t.status == "running")
+
     return EventsSummaryResponse(
         total=total,
         area_counts=area_counts,
         level_counts=level_counts,
         active_tasks=ActiveTasksSummary(
-            downloads_active=downloads_active,
-            mix_active=mix_active,
-            publish_running=publish_running,
-            publish_scheduled=publish_scheduled,
-            total_running=downloads_active + mix_active + publish_running,
+            downloads_active=counts["downloads_active"],
+            downloads_queued=counts["downloads_queued"],
+            downloads_running=counts["downloads_running"],
+            mix_active=counts["mix_active"],
+            mix_queued=counts["mix_queued"],
+            mix_running=counts["mix_running"],
+            publish_running=counts["publish_running"],
+            publish_queued=counts["publish_queued"],
+            publish_scheduled=counts["publish_scheduled"],
+            total_running=counts["total_running"] + extra_ap_running,
+            total_queued=counts["total_queued"],
+            live_tasks=live_tasks[:40],
         ),
     )
+
+
+@router.get("/tasks", response_model=TasksListResponse)
+async def list_tasks_endpoint(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> TasksListResponse:
+    """Unified Single-Source-of-Truth endpoint for the 3-tab Progress Dialog (queued / running / done / error)."""
+    now = datetime.now(UTC)
+    all_tasks, _counts = await build_unified_tasks_for_user(
+        session,
+        current_user.id,
+        auto_prepare_mgr=getattr(request.app.state, "auto_prepare_manager", None),
+        recover_stale_downloads=True,
+    )
+    items: list[TaskProgressItem] = []
+    for t in all_tasks:
+        try:
+            upd_dt = datetime.fromisoformat(str(t["updated_at"]))
+        except ValueError:
+            upd_dt = now
+        items.append(
+            TaskProgressItem(
+                id=str(t["id"]),
+                kind=t["kind"],
+                label=str(t["label"]),
+                detail=str(t["detail"]),
+                status=t["status"],
+                progress=int(t["progress"]),
+                updated_at=upd_dt,
+                updated_ms=int(t["updated_ms"]),
+            )
+        )
+    queued_cnt = sum(1 for i in items if i.status == "queued")
+    running_cnt = sum(1 for i in items if i.status == "running")
+    finished_cnt = sum(1 for i in items if i.status in ("done", "error"))
+    error_cnt = sum(1 for i in items if i.status == "error")
+    return TasksListResponse(
+        items=items,
+        queued_count=queued_cnt,
+        running_count=running_cnt,
+        finished_count=finished_cnt,
+        error_count=error_cnt,
+    )
+
+
+@router.delete("/tasks/finished", response_model=ClearFinishedTasksResponse)
+async def clear_finished_tasks_endpoint(
+    request: Request,
+    current_user: User = Depends(get_current_user),
+) -> ClearFinishedTasksResponse:
+    """Atomically clear ONLY `done` & `error` tasks in Redis for the current user and sync across tabs."""
+    cleared = await clear_finished_tasks(
+        current_user.id,
+        realtime=getattr(request.app.state, "realtime_hub", None),
+    )
+    return ClearFinishedTasksResponse(ok=True, cleared_count=cleared)
 
 
 def _coerce_bounded_int(raw: Any, default: int, lo: int, hi: int) -> int:
@@ -1586,7 +1475,7 @@ async def load_user_concurrency_limits(
     session: AsyncSession,
     user_id: uuid.UUID,
 ) -> dict[str, int]:
-    """Load clamped `(download, mix, upload, sync)` concurrency limits from `user_settings`."""
+    """Load clamped per-module concurrency limits from `user_settings`."""
     async with with_tenant_tx(session, user_id):
         rows = (
             await session.execute(
@@ -1596,7 +1485,10 @@ async def load_user_concurrency_limits(
                         (
                             "download.max_concurrency",
                             "mix.max_concurrency",
+                            "matching.max_concurrency",
                             "publish.max_concurrency",
+                            "tiktok.sync_max_concurrency",
+                            "shopee.sync_max_concurrency",
                             "sync.max_concurrency",
                         )
                     ),
@@ -1604,11 +1496,17 @@ async def load_user_concurrency_limits(
             )
         ).all()
     kv = {str(k): v for k, v in rows}
+    legacy_sync = _coerce_bounded_int(kv.get("sync.max_concurrency"), 2, 1, 4)
+    tiktok_sync = _coerce_bounded_int(kv.get("tiktok.sync_max_concurrency"), legacy_sync, 1, 4)
+    shopee_sync = _coerce_bounded_int(kv.get("shopee.sync_max_concurrency"), legacy_sync, 1, 4)
     return {
         "download": _coerce_bounded_int(kv.get("download.max_concurrency"), 3, 1, 8),
         "mix": _coerce_bounded_int(kv.get("mix.max_concurrency"), 2, 1, 6),
+        "matching": _coerce_bounded_int(kv.get("matching.max_concurrency"), 2, 1, 4),
         "upload": _coerce_bounded_int(kv.get("publish.max_concurrency"), 2, 1, 4),
-        "sync": _coerce_bounded_int(kv.get("sync.max_concurrency"), 2, 1, 4),
+        "tiktok_sync": tiktok_sync,
+        "shopee_sync": shopee_sync,
+        "sync": shopee_sync,
     }
 
 
@@ -1666,7 +1564,7 @@ async def push_concurrency_to_desktops(
 async def get_settings_schema(
     current_user: User = Depends(get_current_user),
 ) -> SettingsSchemaResponse:
-    """Return the complete 45-setting schema across 7 sections."""
+    """Return the complete 27-setting schema across 5 unified sections."""
     _ = current_user
     return SettingsSchemaResponse(
         total=len(ACTIVE_SETTINGS_SCHEMA),
@@ -1675,21 +1573,39 @@ async def get_settings_schema(
     )
 
 
+_INTERNAL_HIDDEN_SETTING_KEYS: frozenset[str] = frozenset({"tiktok.fallback_cookie_enc"})
+
+
 async def _load_user_settings(session: AsyncSession, user: User) -> SettingsResponse:
     values = default_settings_values()
     revision = 1
+    db_keys: set[str] = set()
     async with with_tenant_tx(session, user.id):
         rows = (
             await session.execute(
                 select(UserSetting.key, UserSetting.value_json, UserSetting.revision).where(
-                    UserSetting.user_id == user.id
+                    UserSetting.user_id == user.id,
+                    UserSetting.key.notin_(_INTERNAL_HIDDEN_SETTING_KEYS),
                 )
             )
         ).all()
         for key, val_json, rev in rows:
-            values[str(key)] = val_json
+            k_str = str(key)
+            db_keys.add(k_str)
+            values[k_str] = val_json
             if int(rev) > revision:
                 revision = int(rev)
+    # Graceful migration for legacy DB values
+    if values.get("accounts.default_perf_range") == "yesterday":
+        values["accounts.default_perf_range"] = "2d"
+    if values.get("ffmpeg.preset") == "faster":
+        values["ffmpeg.preset"] = "fast"
+    legacy_sync = values.get("sync.max_concurrency")
+    if isinstance(legacy_sync, int) and not isinstance(legacy_sync, bool) and 1 <= legacy_sync <= 4:
+        if "tiktok.sync_max_concurrency" not in db_keys:
+            values["tiktok.sync_max_concurrency"] = legacy_sync
+        if "shopee.sync_max_concurrency" not in db_keys:
+            values["shopee.sync_max_concurrency"] = legacy_sync
     return SettingsResponse(revision=revision, values=values)
 
 
@@ -1723,10 +1639,11 @@ async def patch_user_settings(
                     SELECT key, revision
                     FROM user_settings
                     WHERE user_id = :uid
+                      AND NOT (key = ANY(:hidden_keys))
                     FOR UPDATE
                     """
                 ),
-                {"uid": current_user.id},
+                {"uid": current_user.id, "hidden_keys": list(_INTERNAL_HIDDEN_SETTING_KEYS)},
             )
         ).mappings().all()
 
@@ -1765,19 +1682,33 @@ async def patch_user_settings(
                 )
                 await session.execute(stmt)
 
+            changed_labels = [
+                SETTINGS_SCHEMA_INDEX[k].label if k in SETTINGS_SCHEMA_INDEX else k
+                for k in list(patch.keys())[:4]
+            ]
+            suffix = f" (+{len(patch) - 4} mục khác)" if len(patch) > 4 else ""
             session.add(
                 ActivityEvent(
                     user_id=current_user.id,
                     level="INFO",
                     area="system",
                     action_status="SETTINGS_SAVED",
-                    message=f"Đã lưu {len(patch)} thay đổi trong Cài đặt chung",
+                    message=f"Đã lưu {len(patch)} mục cài đặt: {', '.join(changed_labels)}{suffix}",
                     created_at=now,
                 )
             )
 
     if session.in_transaction():
         await session.commit()
+
+    if patch:
+        await emit_event_logged(
+            current_user.id,
+            area="system",
+            level="INFO",
+            action_status="SETTINGS_SAVED",
+            realtime=getattr(request.app.state, "realtime_hub", None),
+        )
 
     if patch and any(k in CONCURRENCY_SETTING_KEYS for k in patch):
         tunnel_hub = getattr(request.app.state, "tunnel_hub", None)
@@ -1791,6 +1722,7 @@ async def patch_user_settings(
 @router.get("/system/diagnostics", response_model=SystemDiagnosticsResponse)
 async def get_system_diagnostics(
     request: Request,
+    refresh: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> SystemDiagnosticsResponse:
@@ -1836,18 +1768,31 @@ async def get_system_diagnostics(
     renders_bytes = 0
     total_bytes = 0
     orphan_parts_count = 0
+    data_dir = ""
+    hardware_diag: HardwareDiagnostics | None = None
 
     if hub is not None and desktop_online:
-        try:
-            rpc_res = await _dispatch_tunnel_action(
+        gather_results: tuple[Any, Any] = await asyncio.gather(
+            _dispatch_tunnel_action(
                 hub,
                 user_id=str(current_user.id),
                 action="disk_stats",
                 payload={},
                 timeout_sec=5.0,
-            )
-            data = rpc_res.get("data", rpc_res) if isinstance(rpc_res, dict) else {}
-            if isinstance(data, dict) and rpc_res.get("ok", True):
+            ),
+            _dispatch_tunnel_action(
+                hub,
+                user_id=str(current_user.id),
+                action="hardware_profile",
+                payload={"refresh": bool(refresh)},
+                timeout_sec=8.0,
+            ),
+            return_exceptions=True,
+        )
+        disk_res, hw_res = gather_results
+        if isinstance(disk_res, dict):
+            data = disk_res.get("data", disk_res)
+            if isinstance(data, dict) and disk_res.get("ok", True):
                 ffmpeg_ok = bool(data.get("ffmpeg_ok", False))
                 ffprobe_ok = bool(data.get("ffprobe_ok", False))
                 ffmpeg_path = str(data.get("ffmpeg_path", "") or "")
@@ -1855,8 +1800,39 @@ async def get_system_diagnostics(
                 renders_bytes = int(data.get("renders_bytes", 0) or 0)
                 total_bytes = int(data.get("total_bytes", 0) or 0)
                 orphan_parts_count = int(data.get("orphan_parts_count", 0) or 0)
-        except Exception:
-            ffmpeg_ok = False
+                raw_data_dir = str(data.get("data_dir", "") or "").strip()
+                if not raw_data_dir:
+                    raw_bin = str(data.get("ffmpeg_bin_dir", "") or "").strip().rstrip("/\\")
+                    if raw_bin:
+                        sep = "\\" if "\\" in raw_bin else "/"
+                        if sep in raw_bin:
+                            raw_data_dir = raw_bin.rsplit(sep, 1)[0]
+                data_dir = raw_data_dir
+        if isinstance(hw_res, dict):
+            hw_data = hw_res.get("data", hw_res)
+            if isinstance(hw_data, dict) and hw_res.get("ok", True) and hw_data.get("cpu_cores"):
+                rec_candidate = hw_data.get("recommended")
+                rec_raw: dict[str, Any] = rec_candidate if isinstance(rec_candidate, dict) else {}
+                hardware_diag = HardwareDiagnostics(
+                    os=str(hw_data.get("os") or ""),
+                    arch=str(hw_data.get("arch") or ""),
+                    cpu_model=str(hw_data.get("cpu_model") or ""),
+                    cpu_cores=int(hw_data.get("cpu_cores") or 0),
+                    ram_gb=float(hw_data.get("ram_gb") or 0.0),
+                    gpu_name=str(hw_data.get("gpu_name") or ""),
+                    gpu_vendor=str(hw_data.get("gpu_vendor") or "unknown"),
+                    gpus=[str(g) for g in (hw_data.get("gpus") or []) if str(g).strip()],
+                    ffmpeg_ok=bool(hw_data.get("ffmpeg_ok", ffmpeg_ok)),
+                    available_encoders=[str(e) for e in (hw_data.get("available_encoders") or []) if str(e).strip()],
+                    recommended=HardwareRecommendationSchema(
+                        hw_accel=str(rec_raw.get("hw_accel") or "cpu"),
+                        preset=str(rec_raw.get("preset") or "veryfast"),
+                        threads=int(rec_raw.get("threads") or 0),
+                        mix_concurrency=int(rec_raw.get("mix_concurrency") or 2),
+                        download_concurrency=int(rec_raw.get("download_concurrency") or 3),
+                        reason=str(rec_raw.get("reason") or ""),
+                    ),
+                )
 
     return SystemDiagnosticsResponse(
         ok=bool(pg_ok and rq_ok and rc_ok),
@@ -1871,12 +1847,14 @@ async def get_system_diagnostics(
         ffmpeg_path=ffmpeg_path,
         ffprobe_ok=ffprobe_ok,
         storage=StorageDiagnostics(
+            data_dir=data_dir,
             media_bytes=media_bytes,
             renders_bytes=renders_bytes,
             total_bytes=total_bytes,
             orphan_parts_count=orphan_parts_count,
             events_count=events_count,
         ),
+        hardware=hardware_diag,
         checked_at=datetime.now(UTC),
     )
 
@@ -1891,7 +1869,7 @@ async def cleanup_storage(
 ) -> CleanupStorageResponse:
     """Dispatch `cleanup_storage` to an online Desktop Companion via `tunnel_hub`, or report offline status."""
     resolved_days = retention_days
-    if resolved_days is None or resolved_days <= 0:
+    if resolved_days is None:
         async with with_tenant_tx(session, current_user.id):
             saved_days = (
                 await session.execute(
@@ -1901,16 +1879,28 @@ async def cleanup_storage(
                     )
                 )
             ).scalar_one_or_none()
-        resolved_days = saved_days if isinstance(saved_days, int) and saved_days > 0 else 14
+        if isinstance(saved_days, int) and not isinstance(saved_days, bool) and 0 <= saved_days <= 365:
+            resolved_days = saved_days
+        else:
+            resolved_days = 14
 
+    rt_hub = getattr(request.app.state, "realtime_hub", None)
     hub = getattr(request.app.state, "tunnel_hub", None)
     online_devices = _get_online_desktop_devices(request, str(current_user.id))
     if hub is None or not online_devices:
+        await log_activity(
+            current_user.id,
+            area="system",
+            level="WARNING",
+            action_status="CLEANUP_FAILED",
+            message="Không thể dọn bộ nhớ tạm vì App máy tính ShopeeVideo.exe đang tắt.",
+            realtime=rt_hub,
+        )
         return CleanupStorageResponse(
             ok=False,
             desktop_online=False,
             status="desktop_offline",
-            message="Chưa có máy tính ShopeeVideo.exe nào đang trực tuyến để dọn bộ nhớ.",
+            message="App máy tính chưa kết nối. Hãy mở ShopeeVideo.exe để dọn bộ nhớ.",
             retention_days=resolved_days,
         )
 
@@ -1924,83 +1914,90 @@ async def cleanup_storage(
         if ordered_devices:
             effective_machine_id = str(ordered_devices[0]["machine_id"]).strip()
 
-    try:
-        rpc_res = await _dispatch_tunnel_action(
-            hub,
-            user_id=str(current_user.id),
-            action="cleanup_storage",
-            payload={
-                "retention_days": resolved_days,
-                "clean_parts": True,
-                "protected_asset_ids": protected_ids,
-            },
-            target_machine_id=effective_machine_id or target_machine_id,
-            timeout_sec=20.0,
-        )
-    except Exception as exc:
-        async with with_tenant_tx(session, current_user.id):
-            session.add(
-                ActivityEvent(
-                    user_id=current_user.id,
-                    level="ERROR",
-                    area="system",
-                    action_status="CLEANUP_FAILED",
-                    message=f"Dọn bộ nhớ trên PC thất bại: {exc}",
-                )
+    cleanup_task_id = f"cleanup_{effective_machine_id or 'pc'}"
+    async with track_task(
+        current_user.id,
+        task_id=cleanup_task_id,
+        kind="system",
+        label="Dọn bộ nhớ trên máy tính",
+        detail=f"Đang xóa file tạm và bản Mix cũ hơn {resolved_days} ngày...",
+        initial_progress=35,
+        timeout_sec=120,
+        realtime=rt_hub,
+    ) as task_handle:
+        try:
+            rpc_res = await _dispatch_tunnel_action(
+                hub,
+                user_id=str(current_user.id),
+                action="cleanup_storage",
+                payload={
+                    "retention_days": resolved_days,
+                    "clean_parts": True,
+                    "protected_asset_ids": protected_ids,
+                },
+                target_machine_id=effective_machine_id or target_machine_id,
+                timeout_sec=20.0,
             )
-        if session.in_transaction():
-            await session.commit()
-        return CleanupStorageResponse(
-            ok=False,
-            desktop_online=True,
-            status="cleanup_failed",
-            message=f"Không thể hoàn tất lệnh dọn bộ nhớ trên PC: {exc}",
-            retention_days=resolved_days,
-        )
-
-    if rpc_res.get("ok") is False:
-        err_msg = str(rpc_res.get("error") or "Dọn bộ nhớ trên PC thất bại.")
-        async with with_tenant_tx(session, current_user.id):
-            session.add(
-                ActivityEvent(
-                    user_id=current_user.id,
-                    level="ERROR",
-                    area="system",
-                    action_status="CLEANUP_FAILED",
-                    message=err_msg,
-                )
-            )
-        if session.in_transaction():
-            await session.commit()
-        return CleanupStorageResponse(
-            ok=False,
-            desktop_online=True,
-            status="cleanup_failed",
-            message=err_msg,
-            retention_days=resolved_days,
-        )
-
-    raw_data = rpc_res.get("data")
-    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else rpc_res
-    parts_removed = int(data.get("parts_removed", 0) or 0)
-    renders_removed = int(data.get("renders_removed", 0) or 0)
-    freed_bytes = int(data.get("freed_bytes", 0) or 0)
-    raw_removed_ids = data.get("removed_asset_ids")
-    removed_asset_ids = [str(aid) for aid in raw_removed_ids] if isinstance(raw_removed_ids, list) else []
-    freed_mb = freed_bytes / (1024 * 1024)
-
-    async with with_tenant_tx(session, current_user.id):
-        session.add(
-            ActivityEvent(
-                user_id=current_user.id,
-                level="INFO",
+        except Exception as exc:
+            err_detail = f"Dọn bộ nhớ trên PC thất bại: {exc}"
+            await task_handle.fail(err_detail)
+            await log_activity(
+                current_user.id,
                 area="system",
-                action_status="CLEANED",
-                message=f"Đã dọn bộ nhớ tạm trên ShopeeVideo.exe (giải phóng {freed_mb:.1f} MB)",
+                level="ERROR",
+                action_status="CLEANUP_FAILED",
+                message=err_detail,
+                realtime=rt_hub,
             )
+            return CleanupStorageResponse(
+                ok=False,
+                desktop_online=True,
+                status="cleanup_failed",
+                message=f"Không thể hoàn tất lệnh dọn bộ nhớ trên PC: {exc}",
+                retention_days=resolved_days,
+            )
+
+        if rpc_res.get("ok") is False:
+            err_msg = str(rpc_res.get("error") or "Dọn bộ nhớ trên PC thất bại.")
+            await task_handle.fail(err_msg)
+            await log_activity(
+                current_user.id,
+                area="system",
+                level="ERROR",
+                action_status="CLEANUP_FAILED",
+                message=err_msg,
+                realtime=rt_hub,
+            )
+            return CleanupStorageResponse(
+                ok=False,
+                desktop_online=True,
+                status="cleanup_failed",
+                message=err_msg,
+                retention_days=resolved_days,
+            )
+
+        raw_data = rpc_res.get("data")
+        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else rpc_res
+        parts_removed = int(data.get("parts_removed", 0) or 0)
+        renders_removed = int(data.get("renders_removed", 0) or 0)
+        freed_bytes = int(data.get("freed_bytes", 0) or 0)
+        raw_removed_ids = data.get("removed_asset_ids")
+        removed_asset_ids = [str(aid) for aid in raw_removed_ids] if isinstance(raw_removed_ids, list) else []
+        freed_mb = freed_bytes / (1024 * 1024)
+
+        summary_msg = (
+            f"Đã dọn {parts_removed} file tạm và {renders_removed} bản Mix cũ "
+            f"trên ShopeeVideo.exe (giải phóng {freed_mb:.1f} MB)."
         )
-    if session.in_transaction():
-        await session.commit()
+        await task_handle.complete(summary_msg)
+        await log_activity(
+            current_user.id,
+            area="system",
+            level="SUCCESS",
+            action_status="CLEANED",
+            message=summary_msg,
+            realtime=rt_hub,
+        )
 
     # M5: Auto-sync media_assets + video status + emit WS `library.synced` when renders were removed
     if (renders_removed > 0 or len(removed_asset_ids) > 0) and effective_machine_id:
@@ -2008,7 +2005,7 @@ async def cleanup_storage(
             hub,
             user_id=current_user.id,
             machine_id=effective_machine_id,
-            realtime_hub=getattr(request.app.state, "realtime_hub", None),
+            realtime_hub=rt_hub,
         )
 
     return CleanupStorageResponse(
@@ -2025,6 +2022,7 @@ async def cleanup_storage(
 
 @router.post("/system/prune-logs", response_model=PruneLogsResponse)
 async def prune_logs(
+    request: Request,
     days: int = Query(default=30, ge=1, le=365),
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
@@ -2047,16 +2045,28 @@ async def prune_logs(
     if session.in_transaction():
         await session.commit()
 
+    if deleted_count > 0:
+        await log_activity(
+            current_user.id,
+            area="system",
+            level="INFO",
+            action_status="PRUNED",
+            message=f"Đã xóa {deleted_count} dòng nhật ký cũ hơn {days} ngày.",
+            realtime=getattr(request.app.state, "realtime_hub", None),
+        )
+
     return PruneLogsResponse(ok=True, days=days, deleted_count=deleted_count)
 
 
 @router.post("/system/test-webhook", response_model=TestWebhookResponse)
 async def test_webhook(
+    request: Request,
     payload: TestWebhookRequest | None = None,
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> TestWebhookResponse:
     """Validate webhook URL with strict HTTPS + post-DNS SSRF guard and send a test alert."""
+    rt_hub = getattr(request.app.state, "realtime_hub", None)
     raw_url = (payload.webhook_url or "").strip() if payload is not None else ""
     if not raw_url:
         async with with_tenant_tx(session, current_user.id):
@@ -2075,27 +2085,36 @@ async def test_webhook(
         raise AppError(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
-            message="Bạn chưa nhập alerts.webhook_url để kiểm tra.",
+            message="Bạn chưa nhập Link Webhook báo lỗi để kiểm tra.",
         )
 
     try:
         validated_url = await async_validate_public_url(raw_url, require_https=True)
     except SSRFBlockedError as exc:
+        await log_activity(
+            current_user.id,
+            area="system",
+            level="WARNING",
+            action_status="WEBHOOK_FAILED",
+            message="Kiểm tra Webhook bị chặn: chỉ chấp nhận đường dẫn HTTPS công khai.",
+            response_code=422,
+            realtime=rt_hub,
+        )
         raise AppError(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
-            message=f"Webhook URL bị chặn bởi SSRF Guard: {exc}",
+            message="Link Webhook báo lỗi không hợp lệ (chỉ chấp nhận đường dẫn HTTPS công khai).",
             details={"reason": exc.reason},
         ) from exc
 
-    msg = "[Shopee Video Studio V3] Kiểm tra kết nối Webhook thành công!"
+    msg = "[Shopee Video Studio] Kiểm tra kết nối Webhook thành công!"
     body_payload: dict[str, Any] = {
         "content": msg,
         "text": msg,
-        "title": "Test Webhook",
+        "title": "Kiểm tra Webhook",
         "message": msg,
         "level": "INFO",
-        "source": "ShopeeVideoStudioV3",
+        "source": "ShopeeVideoStudio",
     }
 
     try:
@@ -2108,27 +2127,63 @@ async def test_webhook(
             json_body=body_payload,
         )
     except SSRFBlockedError as exc:
+        await log_activity(
+            current_user.id,
+            area="system",
+            level="WARNING",
+            action_status="WEBHOOK_FAILED",
+            message="Kiểm tra Webhook bị chặn ở bước chuyển hướng không hợp lệ.",
+            response_code=422,
+            realtime=rt_hub,
+        )
         raise AppError(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
-            message=f"Chuyển hướng Webhook bị chặn bởi SSRF Guard: {exc}",
+            message="Link chuyển hướng Webhook không hợp lệ (chỉ chấp nhận đường dẫn công khai).",
             details={"reason": exc.reason},
         ) from exc
     except Exception as exc:
+        await log_activity(
+            current_user.id,
+            area="system",
+            level="ERROR",
+            action_status="WEBHOOK_FAILED",
+            message=f"Không thể kết nối tới Link Webhook: {exc}",
+            response_code=502,
+            realtime=rt_hub,
+        )
         raise AppError(
             status_code=502,
             code=ErrorCode.BAD_REQUEST,
-            message=f"Không thể kết nối tới Webhook đích: {exc}",
+            message=f"Không thể kết nối tới Link Webhook: {exc}",
         ) from exc
 
     if resp.status_code >= 300:
+        await log_activity(
+            current_user.id,
+            area="system",
+            level="ERROR",
+            action_status="WEBHOOK_FAILED",
+            message=f"Gửi thử Webhook thất bại (HTTP {resp.status_code}).",
+            response_code=resp.status_code,
+            realtime=rt_hub,
+        )
         return TestWebhookResponse(
             ok=False,
             status_code=resp.status_code,
-            detail=f"Webhook trả về HTTP {resp.status_code}",
+            detail=f"Webhook phản hồi lỗi (HTTP {resp.status_code})",
             target_url=validated_url,
         )
 
+    await log_activity(
+        current_user.id,
+        area="system",
+        level="SUCCESS",
+        action_status="WEBHOOK_OK",
+        message=f"Kiểm tra kết nối Webhook thành công (HTTP {resp.status_code}).",
+        response_code=resp.status_code,
+        realtime=rt_hub,
+    )
     return TestWebhookResponse(
         ok=True,
         status_code=resp.status_code,

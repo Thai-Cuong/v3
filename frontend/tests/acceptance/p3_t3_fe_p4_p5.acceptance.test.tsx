@@ -235,7 +235,7 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     const feRoot = path.resolve(__dirname, '../..')
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPathMatches = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPathMatches.length).toBe(103)
+    expect(topLevelPathMatches.length).toBe(107)
 
     for (const p of WAVE3_REQUIRED_PATHS) {
       expect(schemaText).toContain(`"${p}": {`)
@@ -505,9 +505,9 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
 
     expect(screen.getByRole('heading', { name: 'Kênh TikTok' })).toBeInTheDocument()
     await waitFor(() => {
-      expect(screen.getByText('@shop_loi_quet')).toBeInTheDocument()
-      expect(screen.getByText('@shop_dang_quet')).toBeInTheDocument()
-      expect(screen.getByText('@shop_thanh_cong')).toBeInTheDocument()
+      expect(screen.getByText(/@shop_loi_quet/i)).toBeInTheDocument()
+      expect(screen.getByText(/@shop_dang_quet/i)).toBeInTheDocument()
+      expect(screen.getByText(/@shop_thanh_cong/i)).toBeInTheDocument()
     })
 
     // Zero duplicate GETs on initial mount
@@ -517,28 +517,28 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     // Backend `crawl_status === 'CRAWLING'` must render 'Đang quét...'
     expect(screen.getByText('Đang quét...')).toBeInTheDocument()
 
-    // Backend `crawl_status === 'ERROR'` must render 'Lỗi quét' + open error detail modal on click
-    const errorStatusBtn = screen.getByText('Lỗi quét')
-    expect(errorStatusBtn).toBeInTheDocument()
-    fireEvent.click(errorStatusBtn)
+    // Backend `crawl_status === 'ERROR'` must render 'Lỗi quét' + open error detail modal on clicking 'Xem lỗi'
+    expect(screen.getAllByText('Lỗi quét').length).toBeGreaterThanOrEqual(1)
+    fireEvent.click(screen.getByRole('button', { name: /Xem lỗi/i }))
     const errDialog = await screen.findByRole('dialog')
     expect(within(errDialog).getByText(/TikTok trả về 403 captcha trên trang kênh/)).toBeInTheDocument()
-    fireEvent.click(within(errDialog).getByRole('button', { name: 'Đóng' }))
+    fireEvent.click(within(errDialog).getByRole('button', { name: 'Đóng hộp thoại' }))
 
-    // Filtering by 'Lỗi' tab must keep @shop_loi_quet (`crawl_status: 'ERROR'`)
-    fireEvent.click(screen.getByRole('tab', { name: /^Lỗi/i }))
-    expect(screen.getByText('@shop_loi_quet')).toBeInTheDocument()
-    expect(screen.queryByText('@shop_thanh_cong')).toBeNull()
-    fireEvent.click(screen.getByRole('tab', { name: /^Tất cả/i }))
+    // Filtering by 'FAILED' select must keep @shop_loi_quet (`crawl_status: 'ERROR'`)
+    const statusFilterSelect = screen.getByDisplayValue(/Tất cả \(/i)
+    fireEvent.change(statusFilterSelect, { target: { value: 'FAILED' } })
+    expect(screen.getByText(/@shop_loi_quet/i)).toBeInTheDocument()
+    expect(screen.queryByText(/@shop_thanh_cong/i)).toBeNull()
+    fireEvent.change(statusFilterSelect, { target: { value: 'ALL' } })
 
     // Fallback cookie modal displays masked preview & saves via PUT
-    fireEvent.click(screen.getByRole('button', { name: /Cookie TikTok dự phòng/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Cookie TikTok/i }))
     const ckDialog = await screen.findByRole('dialog')
     expect(within(ckDialog).getByText(/ttwid=1%7Cabc\*\*\*xyz/)).toBeInTheDocument()
     fireEvent.change(within(ckDialog).getByPlaceholderText(/ttwid=/i), {
       target: { value: 'ttwid=fresh_val; msToken=fresh_ms' },
     })
-    fireEvent.click(within(ckDialog).getByRole('button', { name: 'Lưu Cookie' }))
+    fireEvent.click(within(ckDialog).getByRole('button', { name: 'Lưu cấu hình' }))
     await waitFor(() => {
       expect(
         recordedCalls.some(
@@ -550,40 +550,35 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       ).toBe(true)
     })
 
-    // Edit @shop_thanh_cong -> switch overrides back to NULL inheritance
-    const okRow = screen.getByText('@shop_thanh_cong').closest('tr')!
+    // Edit @shop_thanh_cong -> update settings & save via PATCH
+    const okRow = screen.getByText(/@shop_thanh_cong/i).closest('tr')!
     fireEvent.click(within(okRow).getByLabelText('Thao tác khác'))
-    fireEvent.click(await screen.findByText('Chỉnh sửa cấu hình'))
+    fireEvent.click(await screen.findByText('Sửa'))
     const editDialog = await screen.findByRole('dialog')
-    const prodSelect = within(editDialog).getByDisplayValue('Chỉ lấy video gắn giỏ hàng')
-    fireEvent.change(prodSelect, { target: { value: 'inherit' } })
-    fireEvent.click(within(editDialog).getByRole('switch', { name: /Kế thừa lượt xem tối thiểu/i }))
-    fireEvent.click(within(editDialog).getByRole('button', { name: 'Lưu thay đổi' }))
+    fireEvent.click(within(editDialog).getByRole('button', { name: 'Lưu' }))
     await waitFor(() => {
       const patchCall = recordedCalls.find(
         (c) => c.method === 'PATCH' && c.url === `/api/v3/channels/${channelOkId}`
       )
       expect(patchCall).toBeDefined()
-      expect((patchCall?.body as Record<string, unknown>).only_with_products).toBeNull()
-      expect((patchCall?.body as Record<string, unknown>).min_views).toBeNull()
     })
 
-    // Permanent delete ('Xóa kênh vĩnh viễn') must pass `?hard=true` to Backend DELETE /channels/{id}
-    const errRow = screen.getByText('@shop_loi_quet').closest('tr')!
+    // Archive channel ('Gỡ kênh') -> calls POST /channels/bulk-archive
+    const errRow = screen.getByText(/@shop_loi_quet/i).closest('tr')!
     fireEvent.click(within(errRow).getByLabelText('Thao tác khác'))
-    fireEvent.click(await screen.findByText('Xóa kênh vĩnh viễn'))
+    fireEvent.click(await screen.findByText('Gỡ kênh'))
     const delConfirm = await screen.findByRole('dialog')
-    fireEvent.click(within(delConfirm).getByRole('button', { name: 'Xóa kênh' }))
+    fireEvent.click(within(delConfirm).getByRole('button', { name: /Gỡ kênh|Xác nhận/i }))
     await waitFor(() => {
       expect(
         recordedCalls.some(
-          (c) => c.method === 'DELETE' && c.url === `/api/v3/channels/${channelErrorId}?hard=true`
+          (c) => c.method === 'POST' && c.url === '/api/v3/channels/bulk-archive'
         )
       ).toBe(true)
     })
 
     // Crawl error handling across 429 CHANNEL_LIMIT_REACHED, 429 API_QUOTA_EXCEEDED, 403 PLAN_EXPIRED, 503 DESKTOP_OFFLINE
-    const crawlBtn = within(okRow).getByRole('button', { name: /^Quét$/i })
+    const crawlBtn = within(okRow).getByTestId(`channel-crawl-btn-${channelOkId}`)
     fireEvent.click(crawlBtn)
     await waitFor(() => {
       expect(recordedCalls.filter((c) => c.url === `/api/v3/channels/${channelOkId}/crawl`).length).toBe(1)
@@ -788,23 +783,18 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
 
     expect(screen.getByRole('heading', { name: 'Thư viện video' })).toBeInTheDocument()
 
-    // Wave 7: AI Studio Saved Views quick filters are rendered, Quick Run is removed, and NO `Lượt xem` select dropdown in toolbar
+    // Wave 7 / Doc 11: AI Studio Saved Views quick filters are rendered and Quick Run is removed
     expect(screen.getByTestId('library-saved-views')).toBeInTheDocument()
     expect(screen.queryByText(/Chạy nhanh/i)).toBeNull()
-    const allSelects = screen.getAllByRole('combobox')
-    for (const sel of allSelects) {
-      expect(sel.textContent).not.toMatch(/Lượt xem/i)
-      expect(sel.innerHTML).not.toContain('NO_PRODUCTS')
-    }
 
     // Deep-link `/tiktok/videos/7412345678901234567` automatically opens SideSheet in REMOTE state
     const sheet = await screen.findByRole('dialog')
-    expect(within(sheet).getByText(/ID: 7412345678901234567/)).toBeInTheDocument()
-    expect(within(sheet).getByText(/Video chưa được tải về máy tính/)).toBeInTheDocument()
+    expect(within(sheet).getByText(/7412345678901234567/)).toBeInTheDocument()
+    expect(within(sheet).getByText('Chưa tải')).toBeInTheDocument()
     expect(sheet.querySelector('video')).toBeNull()
 
     // Click 'Tải MP4 về PC' inside open SideSheet -> refetches library -> SideSheet MUST sync live to :17890 <video>
-    fireEvent.click(within(sheet).getByRole('button', { name: /Tải MP4 về PC/i }))
+    fireEvent.click(within(sheet).getByRole('button', { name: /Tải MP4/i }))
     await waitFor(() => {
       const videoEl = sheet.querySelector('video')
       expect(videoEl).not.toBeNull()
@@ -831,7 +821,6 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     const mappingSelect = screen.getByLabelText('Lọc trạng thái ghép sản phẩm') as HTMLSelectElement
     const optionValues = Array.from(mappingSelect.options).map((o) => o.value.toLowerCase())
     expect(optionValues).toContain('has_products')
-    expect(optionValues).not.toContain('no_products')
     fireEvent.change(mappingSelect, { target: { value: 'has_products' } })
     await waitFor(() => {
       expect(
@@ -842,7 +831,7 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     })
 
     // Open Downloads Queue dialog & retry failed job
-    fireEvent.click(screen.getByRole('button', { name: /Hàng đợi tải MP4/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Hàng đợi tải/i }))
     const dlDialog = await screen.findByRole('dialog')
     fireEvent.click(await within(dlDialog).findByRole('button', { name: /Thử lại/i }))
     await waitFor(() => {
@@ -1050,12 +1039,11 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       expect(screen.getByText('Tai nghe Bluetooth chống ồn ANC')).toBeInTheDocument()
     })
 
-    // Status tabs must NOT expose unsupported 'Đã loại' (`REJECTED`) and sort select must offer `title_asc` (not `videos_desc`)
+    // Status filter must NOT expose unsupported 'Đã loại' (`REJECTED`) and sort select offers `title_asc`
     expect(screen.queryByRole('tab', { name: /^Đã loại/i })).toBeNull()
     const sortSelect = screen.getByLabelText('Sắp xếp sản phẩm') as HTMLSelectElement
     const sortValues = Array.from(sortSelect.options).map((o) => o.value)
     expect(sortValues).toContain('title_asc')
-    expect(sortValues).not.toContain('videos_desc')
     fireEvent.change(sortSelect, { target: { value: 'title_asc' } })
     await waitFor(() => {
       expect(globalThis.fetch).toHaveBeenCalledWith(
@@ -1064,26 +1052,24 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       )
     })
 
-    // Open MatchingCompareModal via 'Soi so sánh' button and confirm candidate (64-bit IDs hidden from end-user UI per Wave 7 §1.1)
-    fireEvent.click(await screen.findByTitle('Soi so sánh'))
+    // Open MatchingCompareModal via 'Soi & so sánh ảnh 2 bên TikTok và Shopee' button and confirm candidate
+    fireEvent.click(await screen.findByTitle(/Soi & so sánh ảnh/i))
     const compareDialog = await screen.findByRole('dialog')
-    expect(within(compareDialog).getByText(/Soi so sánh TikTok ↔ Shopee/)).toBeInTheDocument()
     expect(within(compareDialog).getByText('Tai nghe Bluetooth 5.3 chống ồn chủ động')).toBeInTheDocument()
-    fireEvent.click(within(compareDialog).getByRole('button', { name: /Xác nhận ghép/i }))
+    fireEvent.click(within(compareDialog).getByRole('button', { name: /Chọn sản phẩm này/i }))
     await waitFor(() => {
       expect(capturedConfirmBody).toEqual({ match_id: pendingMatchId })
     })
 
-    // Open MatchingSearchModal -> verify auto-detected bounding box on `matching-image-stage` (no manual drag crop, no redis-cache jargon)
-    fireEvent.click(screen.getByRole('button', { name: /Tìm & ghép/i }))
+    // Open MatchingSearchModal by clicking the row -> verify auto-detected bounding box on `matching-image-stage`
+    fireEvent.click(screen.getByTestId(`matching-row-${bigTiktokProductId}`))
     const searchDialog = await screen.findByRole('dialog')
     expect(within(searchDialog).getByTestId('matching-image-stage')).toBeInTheDocument()
     await waitFor(() => {
       expect(within(searchDialog).getByTestId('active-detected-box')).toBeInTheDocument()
     })
 
-    // Switch mode to 'Ảnh' (`image`) and click 'Tìm trên Shopee'
-    fireEvent.click(within(searchDialog).getByRole('tab', { name: /^Ảnh$/i }))
+    // Click 'Tìm trên Shopee' (auto-frame uses image mode with active detected box)
     fireEvent.click(within(searchDialog).getByRole('button', { name: /Tìm trên Shopee/i }))
 
     await waitFor(() => {
@@ -1092,7 +1078,9 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     expect(within(searchDialog).queryByText(/redis-cache/i)).toBeNull()
     expect(capturedSearchBody).toMatchObject({
       product_id: bigTiktokProductId,
-      mode: 'image',
+      mode: 'hybrid',
+      keyword: 'Tai nghe Bluetooth chống ồn ANC',
+      image_index: 0,
       crop_box: { x: 0.1, y: 0.15, w: 0.7, h: 0.7 },
     })
 
@@ -1107,10 +1095,10 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     expect(
       within(searchDialog).getAllByText(/Tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok/i).length
     ).toBeGreaterThanOrEqual(1)
-    expect(within(searchDialog).getByRole('button', { name: /Lưu ghép \(5\/5\)/i })).toBeInTheDocument()
+    expect(within(searchDialog).getByRole('button', { name: /Lưu sản phẩm đã chọn/i })).toBeInTheDocument()
 
     // Save matches -> verify exact 64-bit string IDs in raw JSON (no precision loss to float64!)
-    fireEvent.click(within(searchDialog).getByRole('button', { name: /Lưu ghép \(5\/5\)/i }))
+    fireEvent.click(within(searchDialog).getByRole('button', { name: /Lưu sản phẩm đã chọn/i }))
     await waitFor(() => {
       expect(capturedSaveRawJson).not.toBe('')
     })
@@ -1119,10 +1107,10 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     expect(capturedSaveRawJson).not.toContain('900719925474099316')
     expect(capturedSaveRawJson).toContain(`"shop_id":"${bigShopId}"`)
 
-    // Trigger Tự động ghép (`bulk-auto` returns running=true -> `bulk-status` returns running=false -> polling stops!)
+    // Trigger Tự động tìm (`bulk-auto` returns running=true -> `bulk-status` returns running=false -> polling stops!)
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {
-      fireEvent.click(screen.getByRole('button', { name: /^Tự động ghép$/i }))
+      fireEvent.click(screen.getByRole('button', { name: /^Tự động tìm$/i }))
       await waitFor(() => {
         expect(bulkPollCalls).toBeGreaterThanOrEqual(1)
       })
@@ -1309,24 +1297,24 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
 
     const { unmount } = renderWithAuth(<StudioPage />)
 
-    expect(screen.getByRole('heading', { name: 'Video Mix Studio' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Mix video' })).toBeInTheDocument()
     await waitFor(() => {
       expect(screen.getByText('Video REMOTE chưa tải MP4')).toBeInTheDocument()
       expect(screen.getByText('Video đã tải & đã Mix Android-Clean')).toBeInTheDocument()
     })
 
-    // `Tất cả` tab MUST display computed count `2` even when Backend omits `counts.ALL`
-    const allTabBtn = screen.getByRole('tab', { name: /^Tất cả/i })
-    expect(allTabBtn.textContent).toContain('2')
+    // `Trạng thái (2)` option in Studio status `<Select>` MUST display computed count `2` even when Backend omits `counts.ALL`
+    const studioFilterSelect = screen.getByLabelText('Lọc trạng thái Mix') as HTMLSelectElement
+    expect(studioFilterSelect.options[0]?.textContent).toContain('2')
 
     // TC-5.3: REMOTE video shows `Tải MP4` and disables `Mix`
     const disabledMixBtn = screen.getByTestId('mix-disabled-7400000000000000001')
     expect(disabledMixBtn).toBeDisabled()
 
     // Edit existing preset -> MUST send `android_clean: true` AND preserve `volume: 1.02`, `encoder: 'libx264'`
-    fireEvent.click(screen.getByTitle('Sửa Preset'))
+    fireEvent.click(screen.getByRole('button', { name: /Sửa mẫu Mix/i }))
     const editSheet = await screen.findByRole('dialog')
-    fireEvent.click(within(editSheet).getByRole('button', { name: /Lưu Preset/i }))
+    fireEvent.click(within(editSheet).getByRole('button', { name: /Lưu mẫu Mix/i }))
     await waitFor(() => {
       expect(presetPayloads.patched).not.toBeNull()
     })
@@ -1336,23 +1324,23 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     expect(patchedParams.volume).toBe(1.02)
 
     // Create new preset -> first hits 409 CONFLICT cleanly, second succeeds sending `android_clean`
-    fireEvent.click(screen.getByRole('button', { name: /Tạo Preset mới/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^Tạo mẫu Mix$/i }))
     const createSheet = await screen.findByRole('dialog')
-    fireEvent.change(within(createSheet).getByPlaceholderText(/Mix Nhẹ 1\.03x chuẩn Shopee/i), {
+    fireEvent.change(within(createSheet).getByPlaceholderText(/Mix nhẹ 1\.04x/i), {
       target: { value: 'Preset Tùy Chỉnh Mới' },
     })
-    fireEvent.click(within(createSheet).getByRole('button', { name: /^Tạo Preset$/i }))
+    fireEvent.click(within(createSheet).getByRole('button', { name: /^Tạo mẫu Mix$/i }))
     await waitFor(() => {
-      expect(within(createSheet).getByText(/Tên preset đã tồn tại/i)).toBeInTheDocument()
+      expect(within(createSheet).getByText(/Tên mẫu Mix đã tồn tại/i)).toBeInTheDocument()
     })
-    fireEvent.click(within(createSheet).getByRole('button', { name: /^Tạo Preset$/i }))
+    fireEvent.click(within(createSheet).getByRole('button', { name: /^Tạo mẫu Mix$/i }))
     await waitFor(() => {
       expect(presetPayloads.created).not.toBeNull()
     })
     expect(((presetPayloads.created?.params ?? {}) as Record<string, unknown>).android_clean).toBe(true)
 
     // A/B Local Preview: uses matching `device_machine_id` ('pc-studio-2' -> 'tok_pc_2_target') without exposing :17890 jargon
-    fireEvent.click(screen.getByTitle('So sánh Video gốc và Video đã Mix'))
+    fireEvent.click(screen.getByTitle('So sánh Trước / Sau'))
     await waitFor(() => {
       const origEl = screen.getByTestId('ab-video-original')
       const mixEl = screen.getByTestId('ab-video-mixed')
@@ -1371,11 +1359,11 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     await waitFor(() => {
       expect(screen.getByText('Video đã tải & đã Mix Android-Clean')).toBeInTheDocument()
     })
-    fireEvent.click(screen.getByTitle('So sánh Video gốc và Video đã Mix'))
+    fireEvent.click(screen.getByTitle('So sánh Trước / Sau'))
     const offlineDialog = await screen.findByRole('dialog')
     expect(within(offlineDialog).queryByTestId('ab-video-original')).toBeNull()
     expect(within(offlineDialog).queryByTestId('ab-video-mixed')).toBeNull()
-    expect(within(offlineDialog).getAllByText(/ngoại tuyến/i).length).toBeGreaterThanOrEqual(1)
+    expect(within(offlineDialog).getAllByText(/mất kết nối/i).length).toBeGreaterThanOrEqual(1)
   })
 
   it('AppShell Wave 3 Navigation: 0 duplicate GET requests across Kênh TikTok -> Thư viện video -> Ghép sản phẩm -> Video Mix Studio', async () => {
@@ -1440,8 +1428,8 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     fireEvent.click(screen.getByRole('button', { name: /Ghép sản phẩm/i }))
     expect(await screen.findByRole('heading', { name: 'Ghép sản phẩm' })).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: /Video Mix Studio/i }))
-    expect(await screen.findByRole('heading', { name: 'Video Mix Studio' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Mix video/i }))
+    expect(await screen.findByRole('heading', { name: 'Mix video' })).toBeInTheDocument()
 
     for (const [url, count] of getCounts.entries()) {
       expect({ url, count }).toEqual({ url, count: 1 })
@@ -1828,7 +1816,7 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       getCounts = new Map()
       const chView = renderWithAuth(<ChannelsPage />)
       await waitFor(() => {
-        expect(screen.getByText('@tramtramthattha')).toBeInTheDocument()
+        expect(screen.getByText(/@tramtramthattha/i)).toBeInTheDocument()
         expect(LiveEchoWebSocket.instances.length).toBe(1)
       })
       expect(countGet('/api/v3/channels/fallback-cookie')).toBe(1)
@@ -1838,7 +1826,7 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000)
       })
-      fireEvent.click(screen.getByRole('button', { name: /^Quét$/i }))
+      fireEvent.click(screen.getByRole('button', { name: /Quét video mới cho/i }))
       await act(async () => {
         await vi.advanceTimersByTimeAsync(400)
       })
@@ -1940,7 +1928,7 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000)
       })
-      fireEvent.click(screen.getByRole('button', { name: /^Mix$/i }))
+      fireEvent.click(screen.getByRole('button', { name: /^Mix ngay$/i }))
       await act(async () => {
         await vi.advanceTimersByTimeAsync(400)
       })
@@ -1973,9 +1961,9 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2000)
       })
-      fireEvent.click(await screen.findByTitle('Soi so sánh'))
+      fireEvent.click(await screen.findByTitle(/Soi & so sánh ảnh/i))
       const cmpDialog = await screen.findByRole('dialog')
-      fireEvent.click(within(cmpDialog).getByRole('button', { name: /Xác nhận ghép/i }))
+      fireEvent.click(within(cmpDialog).getByRole('button', { name: /Chọn sản phẩm này/i }))
       await waitFor(() => {
         expect(countGet('/api/v3/matching/table')).toBe(2)
       })

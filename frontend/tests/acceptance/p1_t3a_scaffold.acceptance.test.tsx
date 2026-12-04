@@ -512,8 +512,8 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
       'Kênh TikTok',
       'Thư viện video',
       'Ghép sản phẩm',
-      'Video Mix Studio',
-      'Đăng & Lịch',
+      'Mix video',
+      'Lịch đăng',
       'Nhật ký',
       'Cài đặt',
     ]
@@ -536,7 +536,7 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
     for (const label of expectedNine) {
       fireEvent.click(within(sidebar).getByText(label))
       await waitFor(() => {
-        expect(screen.getByRole('heading', { name: label })).toBeInTheDocument()
+        expect(screen.getByRole('heading', { level: 1, name: label })).toBeInTheDocument()
       })
     }
 
@@ -589,20 +589,20 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
     const adminBtn = within(sidebar).getByText('Quản trị')
     fireEvent.click(adminBtn)
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: 'Quản trị' })).toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: /Quản trị/i })).toBeInTheDocument()
     })
 
     // Press '/' to open GlobalCommandPalette -> Admin item is visible for admin
     fireEvent.keyDown(window, { key: '/' })
     const dialog = await screen.findByRole('dialog')
-    expect(within(dialog).getByText('Tìm kiếm & Điều hướng nhanh')).toBeInTheDocument()
+    expect(dialog).toHaveAttribute('aria-label', 'Tìm kiếm và điều hướng nhanh')
     expect(within(dialog).getByText('Quản trị')).toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'Escape' })
 
     // Open Quota modal via user menu and verify expired VIP warning + TikTok/Shopee counters
     const menuTrigger = screen.getByRole('button', { name: /Quản Trị Viên/i })
     fireEvent.click(menuTrigger)
-    fireEvent.click(screen.getByRole('menuitem', { name: /Quota & Gói dịch vụ/i }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /Gói dịch vụ/i }))
 
     const quotaDialog = await screen.findByRole('dialog')
     expect(within(quotaDialog).getAllByText(/hết hạn/i).length).toBeGreaterThan(0)
@@ -746,8 +746,8 @@ describe('P1_T3a R1 Acceptance — LocalPreview, Realtime 250ms Debounce & Share
       vi.advanceTimersByTime(260)
     })
 
-    // 'publish.progress' maps to ['publishing', 'accounts', 'dashboard'] -> exactly 3 calls, not 15!
-    expect(invalidateSpy).toHaveBeenCalledTimes(3)
+    // 'publish.progress' maps to ['publishing', 'accounts', 'dashboard', 'auth'] -> exactly 4 calls, not 20!
+    expect(invalidateSpy).toHaveBeenCalledTimes(4)
   })
 
   it('validates router helpers, <=150-char Shopee caption trimmer, and auto-schedule generator', () => {
@@ -760,7 +760,8 @@ describe('P1_T3a R1 Acceptance — LocalPreview, Realtime 250ms Debounce & Share
 
     const cap = formatShopeeCaption({
       template: '{product_title} — mua ngay {hashtags}',
-      productTitle: 'Máy sấy tóc ion âm công suất lớn gấp gọn du lịch siêu êm bảo hành 24 tháng chính hãng cao cấp bản mới nhất năm nay cực đẹp',
+      productTitle:
+        'Máy sấy tóc ion âm công suất lớn gấp gọn du lịch siêu êm tốc độ cao công nghệ chăm sóc tóc mềm mượt tự nhiên kèm đầu tạo kiểu chuyên nghiệp cho gia đình',
       defaultHashtags: 'shopeevideo, dealsoc, reviewthat',
     })
     expect(cap.length).toBeLessThanOrEqual(SHOPEE_CAPTION_MAX_LEN)

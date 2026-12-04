@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64
+import asyncio
 import contextlib
 import hashlib
 import io
@@ -15,14 +15,16 @@ from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Query, Request
 from PIL import Image
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, text, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db_session, get_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
-from app.core.redis_client import get_redis_cache
+from app.core.quota import vn_today
+from app.core.redis_client import check_rate_limit, get_redis_cache, get_redis_queue
+from app.core.security_guard import record_abuse_event
 from app.models.auth import User
 from app.models.matching import MatchAudit, ProductMatch, ShopeeProduct
 from app.models.publishing import UserSetting
@@ -54,6 +56,7 @@ from app.schemas.matching import (
     SaveProductMatchesResponse,
     ShopeeItemImagesResponse,
 )
+from app.services.activity_log import log_activity
 from app.services.auto_prepare import AutoPrepareManager, get_auto_prepare_manager
 from app.services.egress_client import TunnelHubProtocol
 from app.services.matcher_engine import (
@@ -68,6 +71,7 @@ from app.services.matcher_engine import (
 )
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
 from app.services.shopee_gateway import ShopeeGateway
+from app.services.task_tracker import track_task
 from app.services.tiktok_crawler import (
     MAX_PRODUCT_IMAGES,
     PLACEHOLDER_SHOP_ICON_SUBSTR,
@@ -344,7 +348,6 @@ async def _resolve_shopee_account(
                     .limit(1)
                 )
             ).scalar_one_or_none()
-    await session.commit()
     if acc is None:
         raise AppError(
             status_code=400,
@@ -459,6 +462,17 @@ async def get_matching_table(
 
         if sort == "title_asc":
             stmt = stmt.order_by(TiktokProduct.title.asc())
+        elif sort == "videos_desc":
+            vid_cnt_sub = (
+                select(func.count(TiktokVideoProduct.video_id))
+                .where(
+                    TiktokVideoProduct.user_id == user.id,
+                    TiktokVideoProduct.product_id == TiktokProduct.product_id,
+                )
+                .correlate(TiktokProduct)
+                .scalar_subquery()
+            )
+            stmt = stmt.order_by(vid_cnt_sub.desc(), TiktokProduct.updated_at.desc())
         else:
             stmt = stmt.order_by(TiktokProduct.updated_at.desc())
 
@@ -564,13 +578,16 @@ async def search_matching_products(
     matcher: MatcherEngine = Depends(get_matcher_dep),
     crawler: TiktokCrawlerService = Depends(get_crawler_dep),
 ) -> MatchingSearchResponse:
-    """Search Shopee products via Group 4 SEARCH_H2 + Pillow crop + 20-min `redis-cache`."""
+    """Workflow-bound Shopee product search (Group 4 SEARCH_H2 + Pillow crop + 20-min `redis-cache`)."""
     account = await _resolve_shopee_account(session, user, body.account_id)
 
     tp: TiktokProduct | None = None
+    vid: TiktokVideo | None = None
     crop_dict = body.crop_box.model_dump() if body.crop_box is not None else None
     eff_mode: Literal["hybrid", "image", "text"] = body.mode
     eff_limit = body.limit
+    tp_ref = (body.tiktok_product_id or body.product_id or "").strip()
+    vid_ref = (body.video_id or "").strip()
 
     async with with_tenant_tx(session, user.id):
         if "mode" not in body.model_fields_set or "limit" not in body.model_fields_set:
@@ -589,43 +606,52 @@ async def search_matching_products(
                     eff_mode = cast(Literal["hybrid", "image", "text"], cand_mode)
             if "limit" not in body.model_fields_set and kv.get("shopee.search_result_limit") is not None:
                 with contextlib.suppress(TypeError, ValueError):
-                    eff_limit = max(1, min(40, int(kv["shopee.search_result_limit"])))
+                    eff_limit = max(1, min(50, int(kv["shopee.search_result_limit"])))
 
-        if body.product_id:
-            tp = await _find_tiktok_product(session, user.id, body.product_id)
-            if tp is not None:
-                tp.selected_image_index = body.image_index
-                if crop_dict is not None:
-                    tp.crop_box_json = crop_dict
-                tp.updated_at = datetime.now(UTC)
-                await session.flush()
+        if tp_ref:
+            tp = await _find_tiktok_product(session, user.id, tp_ref)
+            if tp is None:
+                raise AppError(
+                    status_code=404,
+                    code=ErrorCode.NOT_FOUND,
+                    message="Không tìm thấy sản phẩm TikTok thuộc không gian làm việc của bạn.",
+                )
+            tp.selected_image_index = body.image_index
+            if crop_dict is not None:
+                tp.crop_box_json = crop_dict
+            tp.updated_at = datetime.now(UTC)
+            await session.flush()
+        elif vid_ref:
+            vid = (
+                await session.execute(
+                    select(TiktokVideo).where(
+                        TiktokVideo.user_id == user.id,
+                        TiktokVideo.video_id == vid_ref,
+                    )
+                )
+            ).scalar_one_or_none()
+            if vid is None:
+                raise AppError(
+                    status_code=404,
+                    code=ErrorCode.NOT_FOUND,
+                    message="Không tìm thấy video TikTok thuộc không gian làm việc của bạn.",
+                )
     await session.commit()
 
-    keyword = body.keyword.strip() or (tp.title if tp is not None else "")
-    image_url = body.image_url.strip()
-    if not image_url and tp is not None:
-        imgs = tp.images_json or []
-        image_url = str(imgs[body.image_index]) if 0 <= body.image_index < len(imgs) else tp.cover_url
-
-    image_bytes: bytes | None = None
-    if body.image_b64.strip():
-        raw_b64 = body.image_b64.strip()
-        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
-            raw_b64 = raw_b64.split(",", 1)[1]
-        try:
-            image_bytes = base64.b64decode(raw_b64, validate=True)
-        except Exception as exc:
-            raise AppError(
-                status_code=422,
-                code=ErrorCode.VALIDATION_ERROR,
-                message="Chuỗi image_b64 không hợp lệ.",
-            ) from exc
+    keyword = body.keyword.strip() or (
+        tp.title if tp is not None else (vid.description if vid is not None else "")
+    )
+    image_url = ""
+    if tp is not None:
+        clean_cover, clean_images = _clean_product_images(tp.images_json, tp.cover_url)
+        image_url = _pick_image_at_index(clean_images, clean_cover, body.image_index)
+    elif vid is not None:
+        image_url = (vid.cover_url or "").strip()
 
     # M4: Pre-flight 1-time auto-rescue if product image is empty or legacy fake cart icon
     did_media_rescue = False
     if (
         eff_mode in ("hybrid", "image")
-        and image_bytes is None
         and tp is not None
         and _needs_image_rescue(image_url)
     ):
@@ -642,11 +668,11 @@ async def search_matching_products(
             if rescued_url:
                 image_url = rescued_url
 
-    if not keyword and not image_bytes and not (eff_mode in ("hybrid", "image") and image_url):
+    if not keyword and not (eff_mode in ("hybrid", "image") and image_url):
         raise AppError(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
-            message="Cần cung cấp keyword, image_url hoặc image_b64 để tìm kiếm sản phẩm Shopee.",
+            message="Sản phẩm/video chưa có từ khóa hoặc ảnh hợp lệ để tìm kiếm trên Shopee.",
         )
 
     try:
@@ -657,7 +683,7 @@ async def search_matching_products(
             mode=eff_mode,
             keyword=keyword,
             image_url=image_url,
-            image_bytes=image_bytes,
+            image_bytes=None,
             image_index=body.image_index,
             crop_box=crop_dict,
             limit=eff_limit,
@@ -669,7 +695,6 @@ async def search_matching_products(
         if (
             not did_media_rescue
             and eff_mode in ("hybrid", "image")
-            and image_bytes is None
             and tp is not None
             and is_image_fetch_recoverable_error(exc)
         ):
@@ -724,7 +749,7 @@ async def search_matching_products(
         for c in result.candidates
     ]
     return MatchingSearchResponse(
-        product_id=str(tp.product_id) if tp is not None else body.product_id,
+        product_id=str(tp.product_id) if tp is not None else (tp_ref or None),
         mode=eff_mode,
         cached=result.cached,
         requests_made=result.requests_made,
@@ -742,25 +767,26 @@ async def detect_image_boxes(
     matcher: MatcherEngine = Depends(get_matcher_dep),
     crawler: TiktokCrawlerService = Depends(get_crawler_dep),
 ) -> DetectImageBoxesResponse:
-    """Detect candidate object bounding boxes via Shopee `get_image_bounding_box` with 20-min redis-cache."""
-    resolved_url = (body.image_url or "").strip()
+    """Workflow-bound bounding box detection via Shopee `get_image_bounding_box` with 20-min redis-cache."""
+    resolved_url = ""
     tp: TiktokProduct | None = None
     did_media_rescue = False
+    tp_ref = (body.tiktok_product_id or "").strip()
+    vid_ref = (body.video_id or "").strip()
 
     async with with_tenant_tx(session, user.id):
-        if body.tiktok_product_id:
-            tp = await _find_tiktok_product(session, user.id, body.tiktok_product_id)
+        if tp_ref:
+            tp = await _find_tiktok_product(session, user.id, tp_ref)
             if tp is None:
                 raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy sản phẩm TikTok.")
-            if not resolved_url:
-                clean_cover, clean_images = _clean_product_images(tp.images_json, tp.cover_url)
-                resolved_url = _pick_image_at_index(clean_images, clean_cover, body.image_index)
-        elif body.video_id and not resolved_url:
+            clean_cover, clean_images = _clean_product_images(tp.images_json, tp.cover_url)
+            resolved_url = _pick_image_at_index(clean_images, clean_cover, body.image_index)
+        elif vid_ref:
             vid = (
                 await session.execute(
                     select(TiktokVideo).where(
                         TiktokVideo.user_id == user.id,
-                        TiktokVideo.video_id == body.video_id.strip(),
+                        TiktokVideo.video_id == vid_ref,
                     )
                 )
             ).scalar_one_or_none()
@@ -784,7 +810,7 @@ async def detect_image_boxes(
         raise AppError(
             status_code=422,
             code=ErrorCode.VALIDATION_ERROR,
-            message="Cần cung cấp tiktok_product_id, video_id hoặc image_url hợp lệ để nhận diện vật thể.",
+            message="Sản phẩm hoặc video TikTok này chưa có ảnh hợp lệ để nhận diện vật thể.",
         )
 
     url_hash = hashlib.sha256(resolved_url.encode("utf-8")).hexdigest()
@@ -837,12 +863,15 @@ async def detect_image_boxes(
         else:
             raise
 
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            img_w, img_h = img.size
+    def _decode_to_jpeg(raw_img: bytes) -> tuple[int, int, bytes]:
+        with Image.open(io.BytesIO(raw_img)) as img:
+            w, h = img.size
             rgb_buf = io.BytesIO()
             img.convert("RGB").save(rgb_buf, format="JPEG", quality=90)
-            jpeg_bytes = rgb_buf.getvalue()
+            return w, h, rgb_buf.getvalue()
+
+    try:
+        img_w, img_h, jpeg_bytes = await asyncio.to_thread(_decode_to_jpeg, image_bytes)
     except Exception as exc:
         raise AppError(
             status_code=422,
@@ -905,15 +934,22 @@ async def get_shopee_item_images(
                 )
             )
         ).scalar_one_or_none()
-        if sp is not None:
-            db_sp_id = sp.id
-            raw_imgs = sp.images_json if isinstance(sp.images_json, list) else []
-            db_images = extract_shopee_images({"images": raw_imgs}, primary_url=sp.image_url)
+        if sp is None:
+            raise AppError(
+                status_code=403,
+                code=ErrorCode.FORBIDDEN,
+                message="Sản phẩm Shopee này chưa có trong kho ghép của tài khoản bạn.",
+                details={"shop_id": clean_shop, "item_id": clean_item},
+            )
+        db_sp_id = sp.id
+        raw_imgs = sp.images_json if isinstance(sp.images_json, list) else []
+        db_images = extract_shopee_images({"images": raw_imgs}, primary_url=sp.image_url)
 
     if len(db_images) >= 2:
         return ShopeeItemImagesResponse(shop_id=clean_shop, item_id=clean_item, images=db_images, source="db")
 
-    cache_key = get_settings().prefixed_key(f"shopee_pdp_imgs:{clean_shop}:{clean_item}")
+    settings = get_settings()
+    cache_key = settings.prefixed_key(f"shopee_pdp_imgs:{clean_shop}:{clean_item}")
     rc = get_redis_cache()
     cached_raw = await rc.get(cache_key)
     if isinstance(cached_raw, str) and cached_raw:
@@ -936,6 +972,30 @@ async def get_shopee_item_images(
                         images=norm_cached,
                         source="cache",
                     )
+
+    # Wave 8 Pillar 1: Live PDP uses pure-Python MD5 (0 Qiling, 0 daily_api_units_limit deduction)
+    # guarded by lightweight Redis rate-limit (30 live req/min/user) + telemetry counter.
+    redis_q = get_redis_queue(settings)
+    rl_res = await check_rate_limit(
+        key=f"pdp_live:{user.id}",
+        limit=30,
+        window_seconds=60,
+        redis_client=redis_q,
+        settings=settings,
+    )
+    if not rl_res.allowed:
+        await record_abuse_event(user.id, "replay_or_rl", settings=settings)
+        raise AppError(
+            status_code=429,
+            code=ErrorCode.RATE_LIMIT_EXCEEDED,
+            message="Bạn soi ảnh Shopee trực tiếp quá nhanh (tối đa 30 lượt/phút). Vui lòng thử lại sau.",
+            details={"limit": rl_res.limit, "retry_after_sec": rl_res.retry_after_sec},
+        )
+    with contextlib.suppress(Exception):
+        stat_key = settings.prefixed_key(f"pdp_live_stats:{user.id}:{vn_today().isoformat()}")
+        cnt = int(await redis_q.incr(stat_key))
+        if cnt == 1:
+            await redis_q.expire(stat_key, 48 * 3600)
 
     account: ShopeeAccount | None = None
     with contextlib.suppress(AppError):
@@ -981,26 +1041,42 @@ async def bulk_auto_match(
     crawler: TiktokCrawlerService = Depends(get_crawler_dep),
     realtime: RealtimeHub = Depends(get_realtime_dep),
 ) -> BulkAutoMatchStatusResponse:
-    """Auto-match pending TikTok products against Shopee using `matching.high_confidence` threshold."""
+    """Method A bulk search: reuse always-on product memory or find & rank Shopee candidates for 1-click user review."""
     account = await _resolve_shopee_account(session, user, body.account_id)
 
+    eff_mode: Literal["hybrid", "image", "text"] = body.mode
+    eff_limit = 30
+    match_conc = 2
     async with with_tenant_tx(session, user.id):
-        setting_row = (
+        s_rows = (
             await session.execute(
                 select(UserSetting).where(
                     UserSetting.user_id == user.id,
-                    UserSetting.key == "matching.high_confidence",
+                    UserSetting.key.in_(
+                        (
+                            "matching.default_mode",
+                            "matching.max_concurrency",
+                            "shopee.search_result_limit",
+                        )
+                    ),
                 )
             )
-        ).scalar_one_or_none()
-        threshold_pct = body.high_confidence_pct
-        if threshold_pct is None:
-            raw_val = setting_row.value_json if setting_row is not None else 85
-            try:
-                threshold_pct = max(1, min(100, int(raw_val)))
-            except (TypeError, ValueError):
-                threshold_pct = 85
-        threshold = threshold_pct / 100.0
+        ).scalars().all()
+        kv = {r.key: r.value_json for r in s_rows}
+        if "mode" not in body.model_fields_set and isinstance(kv.get("matching.default_mode"), str):
+            cand_mode = str(kv["matching.default_mode"]).strip().lower()
+            if cand_mode in ("hybrid", "image", "text"):
+                eff_mode = cast(Literal["hybrid", "image", "text"], cand_mode)
+
+        raw_conc = kv.get("matching.max_concurrency")
+        if raw_conc is not None and not isinstance(raw_conc, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                match_conc = max(1, min(4, int(raw_conc)))
+
+        raw_lim = kv.get("shopee.search_result_limit")
+        if raw_lim is not None and not isinstance(raw_lim, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                eff_limit = max(5, min(50, int(raw_lim)))
 
         stmt = select(TiktokProduct).where(TiktokProduct.user_id == user.id)
         if body.product_ids:
@@ -1010,22 +1086,46 @@ async def bulk_auto_match(
         targets = list((await session.execute(stmt)).scalars().all())
     await session.commit()
 
-    processed = 0
-    auto_confirmed = 0
-    review_needed = 0
-    errors = 0
-
-    for tp in targets:
+    async def _process_one(work_session: AsyncSession, target_id: uuid.UUID) -> tuple[int, int, int]:
+        """Returns `(reused_confirmed, review_needed, error_inc)` for a single TikTok product."""
         try:
+            async with with_tenant_tx(work_session, user.id):
+                tp = await work_session.get(TiktokProduct, target_id)
+                if tp is None or tp.user_id != user.id:
+                    return 0, 0, 0
+                # Always-on product matching memory: if already confirmed across any channel/video, mark MATCHED immediately.
+                confirmed_now = int(
+                    (
+                        await work_session.execute(
+                            select(func.count(ProductMatch.id)).where(
+                                ProductMatch.user_id == user.id,
+                                ProductMatch.tiktok_product_id == tp.id,
+                                ProductMatch.status == "CONFIRMED",
+                            )
+                        )
+                    ).scalar_one()
+                    or 0
+                )
+                if confirmed_now > 0:
+                    tp.auto_match_status = "MATCHED"
+                    tp.updated_at = datetime.now(UTC)
+                    await work_session.flush()
+                    reused = True
+                else:
+                    reused = False
+            await work_session.commit()
+            if reused:
+                return 1, 0, 0
+
             kw = (tp.title or tp.anchor_keyword or "").strip()
-            imgs = tp.images_json or []
-            tp_image_url = (str(imgs[0]).strip() if imgs else "") or (tp.cover_url or "").strip()
+            clean_cover, clean_imgs = _clean_product_images(tp.images_json, tp.cover_url)
+            tp_image_url = _pick_image_at_index(clean_imgs, clean_cover, 0)
             did_rescue = False
-            if body.mode in ("hybrid", "image") and _needs_image_rescue(tp_image_url):
+            if eff_mode in ("hybrid", "image") and _needs_image_rescue(tp_image_url):
                 did_rescue = True
                 with contextlib.suppress(AppError):
                     refreshed = await _refresh_product_media_from_source_video(
-                        session,
+                        work_session,
                         user,
                         tp.product_id,
                         crawler=crawler,
@@ -1034,29 +1134,29 @@ async def bulk_auto_match(
                     rescued = _pick_image_at_index(refreshed.images, refreshed.cover_url, 0)
                     if rescued:
                         tp_image_url = rescued
-            if not kw and not (body.mode in ("hybrid", "image") and tp_image_url):
-                processed += 1
-                continue
+            if not kw and not (eff_mode in ("hybrid", "image") and tp_image_url):
+                return 0, 0, 0
+
             try:
                 res = await matcher.search_and_rank(
-                    session,
+                    work_session,
                     user,
                     account,
-                    mode=body.mode,
+                    mode=eff_mode,
                     keyword=kw,
-                    image_url=tp_image_url if body.mode in ("hybrid", "image") else "",
-                    limit=5,
+                    image_url=tp_image_url if eff_mode in ("hybrid", "image") else "",
+                    limit=eff_limit,
                     tiktok_product=tp,
                     target_machine_id=body.target_machine_id,
                 )
             except AppError as exc:
                 if (
                     not did_rescue
-                    and body.mode in ("hybrid", "image")
+                    and eff_mode in ("hybrid", "image")
                     and is_image_fetch_recoverable_error(exc)
                 ):
                     refreshed = await _refresh_product_media_from_source_video(
-                        session,
+                        work_session,
                         user,
                         tp.product_id,
                         crawler=crawler,
@@ -1066,103 +1166,188 @@ async def bulk_auto_match(
                     if not rescued or _needs_image_rescue(rescued):
                         raise
                     res = await matcher.search_and_rank(
-                        session,
+                        work_session,
                         user,
                         account,
-                        mode=body.mode,
+                        mode=eff_mode,
                         keyword=kw,
                         image_url=rescued,
-                        limit=5,
+                        limit=eff_limit,
                         tiktok_product=tp,
                         target_machine_id=body.target_machine_id,
                     )
                 else:
                     raise
-            async with with_tenant_tx(session, user.id):
-                db_tp = await session.get(TiktokProduct, tp.id)
-                top = res.candidates[0] if res.candidates else None
-                did_confirm_or_matched = False
-                if top is not None and top.confidence >= threshold:
-                    confirmed_now = int(
-                        (
-                            await session.execute(
-                                select(func.count(ProductMatch.id)).where(
-                                    ProductMatch.user_id == user.id,
-                                    ProductMatch.tiktok_product_id == tp.id,
-                                    ProductMatch.status == "CONFIRMED",
-                                )
-                            )
-                        ).scalar_one()
-                        or 0
-                    )
-                    if confirmed_now < MAX_CONFIRMED_MATCHES:
-                        sp = (
-                            await session.execute(
-                                select(ShopeeProduct).where(
-                                    ShopeeProduct.user_id == user.id,
-                                    ShopeeProduct.external_id == top.external_id,
-                                )
-                            )
-                        ).scalar_one_or_none()
-                        if sp is not None:
-                            pm = (
-                                await session.execute(
-                                    select(ProductMatch).where(
-                                        ProductMatch.user_id == user.id,
-                                        ProductMatch.tiktok_product_id == tp.id,
-                                        ProductMatch.shopee_product_id == sp.id,
-                                    )
-                                )
-                            ).scalar_one_or_none()
-                            if pm is not None and pm.status != "CONFIRMED":
-                                old_st = pm.status
-                                pm.status = "CONFIRMED"
-                                pm.updated_at = datetime.now(UTC)
-                                session.add(
-                                    MatchAudit(
-                                        user_id=user.id,
-                                        tiktok_product_id=tp.id,
-                                        shopee_product_id=sp.id,
-                                        action="AUTO_CONFIRM",
-                                        old_status=old_st,
-                                        new_status="CONFIRMED",
-                                        meta_json={"confidence": top.confidence, "threshold": threshold},
-                                    )
-                                )
-                                auto_confirmed += 1
-                                did_confirm_or_matched = True
-                            elif pm is not None and pm.status == "CONFIRMED":
-                                did_confirm_or_matched = True
-                    if db_tp is not None:
-                        if did_confirm_or_matched:
-                            db_tp.auto_match_status = "MATCHED"
-                        else:
-                            review_needed += 1
-                            db_tp.auto_match_status = "REVIEW"
-                else:
-                    review_needed += 1
-                    if db_tp is not None:
-                        db_tp.auto_match_status = "REVIEW"
-                await session.flush()
-            await session.commit()
-        except Exception:
-            errors += 1
-        processed += 1
 
-    status_payload = BulkAutoMatchStatusResponse(
-        running=False,
-        total=len(targets),
-        processed=processed,
-        auto_confirmed=auto_confirmed,
-        review_needed=review_needed,
-        errors=errors,
-        updated_at=datetime.now(UTC).isoformat(),
-    )
+            # Best-effort enrich commission for top image candidates lacking comm_rate so user can compare quickly.
+            missing_comm_pairs = [
+                (c.item_id, c.shop_id)
+                for c in res.candidates[:10]
+                if c.comm_rate <= 0 and c.item_id.isdigit() and c.shop_id.isdigit()
+            ]
+            if missing_comm_pairs:
+                with contextlib.suppress(Exception):
+                    await matcher.refresh_commissions(
+                        work_session,
+                        user,
+                        account,
+                        missing_comm_pairs,
+                        target_machine_id=body.target_machine_id,
+                    )
+
+            # Method A: NEVER blind auto-confirm by rank position. Always move candidates to REVIEW for fast user verification.
+            async with with_tenant_tx(work_session, user.id):
+                db_tp = await work_session.get(TiktokProduct, tp.id)
+                if db_tp is not None:
+                    db_tp.auto_match_status = "REVIEW"
+                    db_tp.updated_at = datetime.now(UTC)
+                    await work_session.flush()
+            await work_session.commit()
+            return 0, 1, 0
+        except Exception:
+            if work_session.in_transaction():
+                with contextlib.suppress(Exception):
+                    await work_session.rollback()
+            return 0, 0, 1
+
+    uid = user.id
+    target_ids = [tp.id for tp in targets]
+    total_targets = len(target_ids)
     rc = get_redis_cache()
-    key = get_settings().prefixed_key(f"match_bulk:{user.id}")
-    await rc.set(key, status_payload.model_dump_json(), ex=3600)
-    await realtime.emit(user.id, "matching.updated", status_payload.model_dump())
-    return status_payload
+    key = get_settings().prefixed_key(f"match_bulk:{uid}")
+
+    done_counter = 0
+    outcomes: list[tuple[int, int, int]] = []
+    batch_finished = False
+
+    async with track_task(
+        uid,
+        task_id="matching_batch",
+        kind="matching",
+        label="Ghép sản phẩm tự động",
+        detail=f"Đang tìm ghép tự động {total_targets} sản phẩm Shopee...",
+        initial_progress=5,
+        timeout_sec=900,
+        enabled=total_targets > 0,
+        realtime=realtime,
+    ) as match_task:
+        try:
+            if total_targets > 0:
+                start_payload = BulkAutoMatchStatusResponse(
+                    running=True,
+                    total=total_targets,
+                    processed=0,
+                    auto_confirmed=0,
+                    review_needed=0,
+                    errors=0,
+                    updated_at=datetime.now(UTC).isoformat(),
+                )
+                await rc.set(key, start_payload.model_dump_json(), ex=3600)
+                await realtime.emit(
+                    uid,
+                    "matching.updated",
+                    {
+                        **start_payload.model_dump(),
+                        "status": "RUNNING",
+                        "progress": 5,
+                        "message": f"Đang tìm ghép tự động {total_targets} sản phẩm Shopee...",
+                    },
+                )
+
+            async def _track_progress(tid: uuid.UUID, work_session: AsyncSession) -> tuple[int, int, int]:
+                nonlocal done_counter
+                res_tuple = await _process_one(work_session, tid)
+                done_counter += 1
+                if total_targets > 1 and done_counter < total_targets:
+                    pct = max(10, min(95, int((done_counter / total_targets) * 100)))
+                    prog_msg = f"Đang tìm ghép sản phẩm ({done_counter}/{total_targets})..."
+                    await match_task.update(progress=pct, detail=prog_msg)
+                    await realtime.emit(
+                        uid,
+                        "matching.updated",
+                        {
+                            "running": True,
+                            "status": "RUNNING",
+                            "total": total_targets,
+                            "processed": done_counter,
+                            "progress": pct,
+                            "message": prog_msg,
+                            "updated_at": datetime.now(UTC).isoformat(),
+                        },
+                    )
+                return res_tuple
+
+            if len(target_ids) <= 1 or match_conc <= 1:
+                outcomes = [await _track_progress(tid, session) for tid in target_ids]
+            else:
+                sem = asyncio.Semaphore(match_conc)
+                factory = get_session_factory()
+
+                async def _worker(tid: uuid.UUID) -> tuple[int, int, int]:
+                    async with sem, factory() as worker_session:
+                        return await _track_progress(tid, worker_session)
+
+                outcomes = list(await asyncio.gather(*(_worker(tid) for tid in target_ids)))
+
+            processed = len(outcomes)
+            auto_confirmed = sum(o[0] for o in outcomes)
+            review_needed = sum(o[1] for o in outcomes)
+            errors = sum(o[2] for o in outcomes)
+
+            summary_msg = (
+                f"Tìm ghép tự động {processed} sản phẩm: "
+                f"{auto_confirmed} tự khớp, {review_needed} chờ duyệt, {errors} lỗi."
+            )
+            status_payload = BulkAutoMatchStatusResponse(
+                running=False,
+                total=len(targets),
+                processed=processed,
+                auto_confirmed=auto_confirmed,
+                review_needed=review_needed,
+                errors=errors,
+                updated_at=datetime.now(UTC).isoformat(),
+            )
+            await rc.set(key, status_payload.model_dump_json(), ex=3600)
+            batch_finished = True
+            if total_targets > 0:
+                is_all_failed = errors > 0 and auto_confirmed == 0 and review_needed == 0
+                if is_all_failed:
+                    await match_task.fail(summary_msg)
+                else:
+                    await match_task.complete(summary_msg)
+                await realtime.emit(
+                    uid,
+                    "matching.updated",
+                    {
+                        **status_payload.model_dump(),
+                        "status": "FAILED" if is_all_failed else "COMPLETED",
+                        "progress": 100,
+                        "message": summary_msg,
+                    },
+                )
+                lvl = "SUCCESS" if errors == 0 else ("ERROR" if is_all_failed else "WARNING")
+                await log_activity(
+                    uid,
+                    area="matching",
+                    level=lvl,
+                    action_status="MATCHED" if lvl != "ERROR" else "FAILED",
+                    message=summary_msg,
+                    realtime=realtime,
+                )
+            return status_payload
+        finally:
+            if not batch_finished and total_targets > 0:
+                with contextlib.suppress(Exception):
+                    aborted_payload = BulkAutoMatchStatusResponse(
+                        running=False,
+                        total=total_targets,
+                        processed=done_counter,
+                        auto_confirmed=0,
+                        review_needed=0,
+                        errors=max(1, total_targets - done_counter),
+                        updated_at=datetime.now(UTC).isoformat(),
+                    )
+                    await rc.set(key, aborted_payload.model_dump_json(), ex=3600)
 
 
 @router.get("/bulk-status", response_model=BulkAutoMatchStatusResponse)
@@ -1187,17 +1372,77 @@ async def refresh_commissions(
     session: AsyncSession = Depends(get_db_session),
     matcher: MatcherEngine = Depends(get_matcher_dep),
 ) -> RefreshCommissionsResponse:
-    """Batch refresh commissions (20 SP/req) via `commission/01` Group 2 UNSIGNED_MOBILE."""
-    account = await _resolve_shopee_account(session, user, body.account_id)
+    """Workflow-bound batch refresh commissions (only for `(shop_id, item_id)` in user's `shopee_products`)."""
     pairs = [(it.item_id.strip(), it.shop_id.strip()) for it in body.items]
-    updated = await matcher.refresh_commissions(
-        session,
-        user,
-        account,
-        pairs,
-        target_machine_id=body.target_machine_id,
-    )
-    entries = [RefreshedCommissionEntry(**row) for row in updated]
+    requested_pairs = {(sid, iid) for iid, sid in pairs if iid and sid}
+
+    async with with_tenant_tx(session, user.id):
+        owned_rows = (
+            await session.execute(
+                select(ShopeeProduct.shop_id, ShopeeProduct.item_id).where(
+                    ShopeeProduct.user_id == user.id,
+                    tuple_(ShopeeProduct.shop_id, ShopeeProduct.item_id).in_(list(requested_pairs)),
+                )
+            )
+        ).all()
+        owned_pairs = {(str(row[0]), str(row[1])) for row in owned_rows}
+    await session.commit()
+
+    unauthorized = sorted(f"{sid}:{iid}" for (sid, iid) in (requested_pairs - owned_pairs))
+    if unauthorized or not owned_pairs:
+        raise AppError(
+            status_code=403,
+            code=ErrorCode.FORBIDDEN,
+            message="Chỉ được làm mới hoa hồng cho các sản phẩm Shopee đã có trong kho của tài khoản bạn.",
+            details={"unauthorized_items": unauthorized[:20]},
+        )
+
+    account = await _resolve_shopee_account(session, user, body.account_id)
+    uid = user.id
+    acc_name = account.name
+    comm_task_id = f"refresh_comm_{len(pairs)}"
+    async with track_task(
+        uid,
+        task_id=comm_task_id,
+        kind="matching",
+        label=f"Cập nhật hoa hồng ({len(pairs)} SP)",
+        detail=f"Đang tra cứu tỷ lệ hoa hồng mới nhất cho {len(pairs)} sản phẩm...",
+        initial_progress=40,
+        timeout_sec=300,
+        enabled=len(pairs) >= 5,
+    ) as comm_task:
+        try:
+            updated = await matcher.refresh_commissions(
+                session,
+                user,
+                account,
+                pairs,
+                target_machine_id=body.target_machine_id,
+            )
+        except Exception as exc:
+            err_msg = exc.message if isinstance(exc, AppError) else str(exc)
+            await comm_task.fail(f"Cập nhật hoa hồng thất bại: {err_msg[:200]}")
+            await log_activity(
+                uid,
+                area="matching",
+                level="ERROR",
+                action_status="FAILED",
+                message=f"Làm mới hoa hồng cho {len(pairs)} sản phẩm thất bại: {err_msg[:250]}",
+                account_name=acc_name,
+            )
+            raise
+        entries = [RefreshedCommissionEntry(**row) for row in updated]
+        done_comm_msg = f"Đã cập nhật hoa hồng cho {len(entries)}/{len(pairs)} sản phẩm."
+        await comm_task.complete(done_comm_msg)
+        if len(pairs) >= 5:
+            await log_activity(
+                uid,
+                area="matching",
+                level="SUCCESS",
+                action_status="SYNCED",
+                message=f"Đã làm mới hoa hồng cho {len(entries)}/{len(pairs)} sản phẩm Shopee.",
+                account_name=acc_name,
+            )
     return RefreshCommissionsResponse(updated_count=len(entries), items=entries)
 
 
@@ -1220,6 +1465,11 @@ async def confirm_match(
         ).scalar_one_or_none()
         if pm is None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy cặp ghép sản phẩm.")
+
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended('plan_cap:confirm_match:' || :uid || ':' || :tpid, 0))"),
+            {"uid": str(user.id), "tpid": str(pm.tiktok_product_id)},
+        )
 
         confirmed_count = int(
             (
@@ -1249,6 +1499,15 @@ async def confirm_match(
                         meta_json={"max_matches": MAX_CONFIRMED_MATCHES, "current_confirmed": confirmed_count},
                     )
                 )
+            await log_activity(
+                user.id,
+                area="matching",
+                level="WARNING",
+                action_status="MATCH_BLOCKED",
+                message=f"Bị chặn duyệt sản phẩm: mỗi sản phẩm TikTok chỉ được khóa tối đa {MAX_CONFIRMED_MATCHES} sản phẩm Shopee.",
+                response_code=409,
+                realtime=realtime,
+            )
             raise AppError(
                 status_code=409,
                 code=MATCH_LIMIT_ERROR_CODE,
@@ -1279,7 +1538,7 @@ async def confirm_match(
         confirmed_tp_id = pm.tiktok_product_id
         await session.flush()
     await session.commit()
-    await realtime.emit(user.id, "matching.updated", {"match_id": str(mid), "status": "CONFIRMED"})
+    await realtime.emit(user.id, "matching.updated", {"match_id": str(mid), "status": "CONFIRMED", "silent_tray": True})
     with contextlib.suppress(Exception):
         await auto_prepare.schedule_for_confirmed_products(
             user=user,
@@ -1317,6 +1576,12 @@ async def bulk_confirm_matches(
             .scalars()
             .all()
         )
+        # Lock per (user_id, tiktok_product_id) in deterministic sorted order to prevent MAX_CONFIRMED_MATCHES races & deadlocks
+        for tpid in sorted({str(pm.tiktok_product_id) for pm in rows}):
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended('plan_cap:confirm_match:' || :uid || ':' || :tpid, 0))"),
+                {"uid": str(user.id), "tpid": tpid},
+            )
         for pm in rows:
             if pm.status == "CONFIRMED":
                 confirmed_ids.append(str(pm.id))
@@ -1363,7 +1628,16 @@ async def bulk_confirm_matches(
             confirmed_ids.append(str(pm.id))
             confirmed_tp_uuids.append(pm.tiktok_product_id)
     await session.commit()
-    await realtime.emit(user.id, "matching.updated", {"bulk_confirmed": len(confirmed_ids)})
+    await realtime.emit(user.id, "matching.updated", {"bulk_confirmed": len(confirmed_ids), "silent_tray": True})
+    if confirmed_ids:
+        await log_activity(
+            user.id,
+            area="matching",
+            level="SUCCESS",
+            action_status="MATCHED",
+            message=f"Đã duyệt hàng loạt {len(confirmed_ids)} sản phẩm ghép Shopee.",
+            realtime=realtime,
+        )
     if confirmed_tp_uuids:
         with contextlib.suppress(Exception):
             await auto_prepare.schedule_for_confirmed_products(
@@ -1417,7 +1691,16 @@ async def reject_matches(
             rejected_ids.append(str(pm.id))
         await session.flush()
     await session.commit()
-    await realtime.emit(user.id, "matching.updated", {"rejected": len(rejected_ids)})
+    await realtime.emit(user.id, "matching.updated", {"rejected": len(rejected_ids), "silent_tray": True})
+    if rejected_ids:
+        await log_activity(
+            user.id,
+            area="matching",
+            level="INFO",
+            action_status="UPDATED",
+            message=f"Đã từ chối {len(rejected_ids)} gợi ý sản phẩm Shopee.",
+            realtime=realtime,
+        )
     return MatchActionResponse(updated=len(rejected_ids), match_ids=rejected_ids)
 
 
@@ -1459,6 +1742,15 @@ async def save_product_matches(
             )
             await session.flush()
         await session.commit()
+        await log_activity(
+            user.id,
+            area="matching",
+            level="WARNING",
+            action_status="MATCH_BLOCKED",
+            message=f"Bị chặn khóa {len(unique_items)} sản phẩm: tối đa {MAX_CONFIRMED_MATCHES} sản phẩm Shopee/SP TikTok.",
+            response_code=409,
+            realtime=realtime,
+        )
         raise AppError(
             status_code=409,
             code=MATCH_LIMIT_ERROR_CODE,
@@ -1607,7 +1899,15 @@ async def save_product_matches(
     await realtime.emit(
         user.id,
         "matching.updated",
-        {"product_id": str(tp.product_id), "confirmed_count": len(saved_matches)},
+        {"product_id": str(tp.product_id), "confirmed_count": len(saved_matches), "silent_tray": True},
+    )
+    await log_activity(
+        user.id,
+        area="matching",
+        level="SUCCESS",
+        action_status="MATCHED",
+        message=f"Đã khóa {len(saved_matches)} sản phẩm Shopee cho sản phẩm TikTok #{tp.product_id}.",
+        realtime=realtime,
     )
     if saved_matches:
         with contextlib.suppress(Exception):

@@ -177,3 +177,45 @@ func TestExtractFrameJPEGRejectsNaNAndInf(t *testing.T) {
 		t.Fatal("expected error for -Inf sec")
 	}
 }
+
+func TestBuildMixFFmpegArgsGPUAndThreads(t *testing.T) {
+	meta := VideoMeta{Width: 1080, Height: 1920, DurationMS: 10000, HasAudio: true}
+
+	nvArgs, _, err := BuildMixFFmpegArgs("in.mp4", "out.mp4", meta, MixOptions{
+		HWAccel: "nvenc",
+		Preset:  "veryfast",
+		CRF:     22,
+		Threads: 4,
+	})
+	if err != nil {
+		t.Fatalf("nvenc args error: %v", err)
+	}
+	nvJoined := strings.Join(nvArgs, " ")
+	for _, must := range []string{"-threads 4", "-c:v h264_nvenc", "-preset p3", "-rc vbr", "-cq 22", "-bf 0", "filter_units=remove_types=6"} {
+		if !strings.Contains(nvJoined, must) {
+			t.Errorf("nvenc args missing %q:\n%s", must, nvJoined)
+		}
+	}
+
+	qsvArgs, _, _ := BuildMixFFmpegArgs("in.mp4", "out.mp4", meta, MixOptions{HWAccel: "qsv", Preset: "superfast", CRF: 24})
+	qsvJoined := strings.Join(qsvArgs, " ")
+	for _, must := range []string{"-c:v h264_qsv", "-preset veryfast", "-global_quality 24"} {
+		if !strings.Contains(qsvJoined, must) {
+			t.Errorf("qsv args missing %q:\n%s", must, qsvJoined)
+		}
+	}
+
+	amfArgs, _, _ := BuildMixFFmpegArgs("in.mp4", "out.mp4", meta, MixOptions{HWAccel: "amf", Preset: "medium", CRF: 23})
+	amfJoined := strings.Join(amfArgs, " ")
+	for _, must := range []string{"-c:v h264_amf", "-quality balanced", "-rc cqp", "-qp_i 23", "-qp_p 23"} {
+		if !strings.Contains(amfJoined, must) {
+			t.Errorf("amf args missing %q:\n%s", must, amfJoined)
+		}
+	}
+
+	cpuArgs, _, _ := BuildMixFFmpegArgs("in.mp4", "out.mp4", meta, MixOptions{HWAccel: "cpu", Preset: "faster", Threads: 20})
+	cpuJoined := strings.Join(cpuArgs, " ")
+	if !strings.Contains(cpuJoined, "-threads 16") || !strings.Contains(cpuJoined, "-c:v libx264") {
+		t.Errorf("expected clamped -threads 16 and libx264, got:\n%s", cpuJoined)
+	}
+}

@@ -24,7 +24,13 @@ from app.models.publishing import PublishJob, UserSetting
 from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import PrewarmedProfile, ShopeeAccount, ShopeeUidRegistry
 from app.routers import accounts as accounts_router_mod
-from app.services.egress_client import EgressClient, ProxySSRFError, validate_proxy_url
+from app.services.egress_client import (
+    EgressClient,
+    ProxySSRFError,
+    ProxyTestResult,
+    normalize_proxy_input,
+    validate_proxy_url,
+)
 from app.services.shopee_gateway import ShopeeGateway
 from app.services.shopee_headers import (
     DeviceInfo,
@@ -150,6 +156,15 @@ class FakeTunnelHub:
         )
         if self.offline:
             raise RuntimeError("desktop_offline")
+
+        if action == "check_ip":
+            return {
+                "ok": True,
+                "ip": "113.161.42.99",
+                "isp": "VNPT",
+                "country": "Vietnam",
+                "latency_ms": 42,
+            }
 
         url = str(payload.get("url") or "")
         body_obj: dict[str, Any] = {"code": 0, "msg": "Success", "data": {}}
@@ -870,8 +885,8 @@ async def test_r1_regression_settings_inheritance_dup_name_fallback_validation_a
     assert r_fb.status_code == 201
     fb_acc = r_fb.json()
     assert fb_acc["device_android_id"] == "aid_fallback_001"
-    # BUG-DOM-01: default settings without UserSetting -> daily_quota=5 (min(5, 50)), perf_range="7d"
-    assert fb_acc["daily_quota"] == 5
+    # Default settings without UserSetting -> daily_quota=50 (min(50, plan_cap)), perf_range="7d"
+    assert fb_acc["daily_quota"] == 50
     assert fb_acc["perf_range"] == "7d"
 
     r_del = await domain_client.delete(f"/api/v3/accounts/{fb_acc['id']}", headers=hdr)
@@ -1031,3 +1046,95 @@ async def test_r2_fallback_provision_passes_valid_32bit_int_seed_id_for_large_ui
         sid = call["seed_id"]
         assert isinstance(sid, int) and not isinstance(sid, bool)
         assert 1 <= sid <= 2_147_483_647
+
+
+def test_normalize_proxy_input_formats_and_ssrf_guard() -> None:
+    assert normalize_proxy_input("203.113.148.22:8080") == "http://203.113.148.22:8080"
+    assert (
+        normalize_proxy_input("203.113.148.22:8080:user1:pass:word")
+        == "http://user1:pass%3Aword@203.113.148.22:8080"
+    )
+    assert (
+        normalize_proxy_input("http://user1:pass1@203.113.148.22:8080")
+        == "http://user1:pass1@203.113.148.22:8080"
+    )
+    assert validate_proxy_url("203.113.148.22:8080:u:p") == "http://u:p@203.113.148.22:8080"
+    with pytest.raises(ProxySSRFError):
+        validate_proxy_url("127.0.0.1:8080:u:p")
+
+
+@pytest.mark.asyncio
+async def test_account_check_ip_pc_tunnel_online_offline_and_proxy_format(
+    domain_client: AsyncClient,
+    domain_app_and_mocks: tuple[FastAPI, FakeTunnelHub, FakeSignerClient],
+    create_verified_user: UserFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify check-ip uses Desktop RPC when online, never falls back when offline, and formats ip:port:user:pass."""
+    _, fake_hub, _ = domain_app_and_mocks
+    _, token, _ = await create_verified_user(email="checkip_ux@test.local", plan_code="vip1")
+    hdr = {"Authorization": f"Bearer {token}"}
+
+    # 1. No proxy (pc_tunnel) account -> group_name removed from schema
+    r_pc = await domain_client.post(
+        "/api/v3/accounts",
+        json={"name": "PC Tunnel Acc", "cookie": SAMPLE_COOKIE_A, "egress_mode": "pc_tunnel"},
+        headers=hdr,
+    )
+    assert r_pc.status_code == 201, r_pc.text
+    pc_body = r_pc.json()
+    assert "group_name" not in pc_body
+    pc_id = pc_body["id"]
+
+    # Online PC -> dispatches check_ip through Desktop tunnel
+    fake_hub.offline = False
+    fake_hub.dispatches.clear()
+    r_ip_on = await domain_client.post(f"/api/v3/accounts/{pc_id}/check-ip", headers=hdr)
+    assert r_ip_on.status_code == 200, r_ip_on.text
+    ip_on = r_ip_on.json()
+    assert ip_on["ok"] is True
+    assert ip_on["ip"] == "113.161.42.99"
+    assert ip_on["desktop_offline"] is False
+    assert any(d["action"] == "check_ip" for d in fake_hub.dispatches)
+
+    # Offline PC -> strictly refuses to check IP (no server/browser fallback)
+    fake_hub.offline = True
+    r_ip_off = await domain_client.post(f"/api/v3/accounts/{pc_id}/check-ip", headers=hdr)
+    assert r_ip_off.status_code == 200, r_ip_off.text
+    ip_off = r_ip_off.json()
+    assert ip_off["ok"] is False
+    assert ip_off["desktop_offline"] is True
+    assert ip_off["ip"] == ""
+    fake_hub.offline = False
+
+    # 2. Proxy account entered as ip:port:user:pass -> stored normalized, displayed as ip:port:user:pass
+    r_px = await domain_client.post(
+        "/api/v3/accounts",
+        json={
+            "name": "Proxy Acc",
+            "cookie": SAMPLE_COOKIE_B,
+            "egress_mode": "proxy",
+            "proxy_url": "203.113.148.55:8080:myuser:mypass",
+        },
+        headers=hdr,
+    )
+    assert r_px.status_code == 201, r_px.text
+    px_body = r_px.json()
+    assert px_body["proxy_url"] == "203.113.148.55:8080:myuser:mypass"
+
+    async def _fake_test_proxy(self: EgressClient, proxy_url: str, *, timeout_sec: float = 10.0) -> ProxyTestResult:
+        assert proxy_url == "http://myuser:mypass@203.113.148.55:8080"
+        return ProxyTestResult(
+            ok=True,
+            proxy_status="OK",
+            proxy_ip="203.113.148.55",
+            proxy_isp="FPT",
+            proxy_country="VN",
+            proxy_latency_ms=88,
+        )
+
+    monkeypatch.setattr(EgressClient, "test_proxy", _fake_test_proxy)
+    r_px_ip = await domain_client.post(f"/api/v3/accounts/{px_body['id']}/check-ip", headers=hdr)
+    assert r_px_ip.status_code == 200, r_px_ip.text
+    assert r_px_ip.json()["ok"] is True
+    assert r_px_ip.json()["ip"] == "203.113.148.55"

@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 from types import ModuleType
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from arq.connections import RedisSettings
 from arq.cron import CronJob, cron
@@ -20,6 +20,8 @@ from app.core.database import (
     init_db,
 )
 from app.core.redis_client import close_redis, init_redis
+from app.services.activity_log import set_worker_realtime_proxy
+from app.services.tunnel_proxy_client import TunnelProxyClient
 from app.workers.scheduler import (
     SCHEDULER_CRON_JOBS,
     SCHEDULER_FUNCTIONS,
@@ -52,12 +54,14 @@ def parse_arq_redis_settings(redis_url: str | None = None, settings: Settings | 
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 6379
     database = int(parsed.path.lstrip("/") or "0")
-    password = parsed.password or None
+    username = unquote(parsed.username) if parsed.username is not None else None
+    password = unquote(parsed.password) if parsed.password is not None else None
     ssl_enabled = parsed.scheme == "rediss"
     return RedisSettings(
         host=host,
         port=port,
         database=database,
+        username=username,
         password=password,
         ssl=ssl_enabled,
     )
@@ -75,6 +79,9 @@ async def on_worker_startup(ctx: dict[str, Any]) -> None:
     init_db(cfg)
     init_redis(cfg)
     ctx["settings"] = cfg
+    proxy = TunnelProxyClient(settings=cfg)
+    ctx["tunnel_proxy_client"] = proxy
+    set_worker_realtime_proxy(proxy)
     try:
         recovery = await run_stale_recovery_tick(ctx)
         logger.info("Worker startup stale recovery complete: %s", recovery)
@@ -84,6 +91,12 @@ async def on_worker_startup(ctx: dict[str, Any]) -> None:
 
 async def on_worker_shutdown(ctx: dict[str, Any]) -> None:
     _ = ctx
+    set_worker_realtime_proxy(None)
+    signer_mod = _try_import_optional_worker_module("app.services.signer_client")
+    if signer_mod is not None:
+        close_signer = getattr(signer_mod, "close_signer_client", None)
+        if callable(close_signer):
+            await close_signer()
     await close_redis()
     await close_db()
 

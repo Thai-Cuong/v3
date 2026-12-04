@@ -395,7 +395,7 @@ def test_compose_dual_redis_postgres_and_dependency_graph_tc74() -> None:
     services = compose["services"]
 
     rq_cmd = _normalize_cmd_tokens(services["redis-queue"].get("command"))
-    assert rq_cmd == [
+    assert rq_cmd[:7] == [
         "redis-server",
         "--appendonly",
         "yes",
@@ -404,10 +404,11 @@ def test_compose_dual_redis_postgres_and_dependency_graph_tc74() -> None:
         "--maxmemory-policy",
         "noeviction",
     ]
+    assert "--requirepass" in rq_cmd
     assert services["redis-queue"]["volumes"] == ["svs_v3_redis_queue:/data"]
 
     rc_cmd = _normalize_cmd_tokens(services["redis-cache"].get("command"))
-    assert rc_cmd == [
+    assert rc_cmd[:9] == [
         "redis-server",
         "--save",
         "",
@@ -418,6 +419,7 @@ def test_compose_dual_redis_postgres_and_dependency_graph_tc74() -> None:
         "--maxmemory-policy",
         "allkeys-lru",
     ]
+    assert "--requirepass" in rc_cmd
 
     pg_svc = services["postgres"]
     assert pg_svc.get("image") == "postgres:16"

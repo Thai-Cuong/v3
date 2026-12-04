@@ -12,6 +12,7 @@ All worker executions run `PublishExecutor(..., execution_mode="worker")`, dispa
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import uuid
 from collections.abc import Callable
@@ -28,7 +29,9 @@ from app.core.database import (
     with_tenant_tx,
 )
 from app.models.publishing import PublishJob, UserSetting
+from app.services.activity_log import log_activity
 from app.services.publish_executor import PublishExecutor
+from app.services.task_tracker import enqueue_task, finish_task
 
 logger = logging.getLogger(__name__)
 
@@ -198,11 +201,52 @@ async def run_publish_scheduler_tick(
                     if acc_id is not None:
                         enqueued_accounts.add(acc_id)
                     enqueued_per_user[user_id] = enqueued_per_user.get(user_id, 0) + 1
+                    with contextlib.suppress(Exception):
+                        proxy_cli = _resolve_worker_executor(ctx)._tunnel_proxy_client
+                        await enqueue_task(
+                            user_id,
+                            task_id=f"publish_{job_id}",
+                            kind="publish",
+                            label=f"Đăng bài #{str(job_id)[:8]}",
+                            detail="Đã tới giờ đăng — đang chờ luồng xử lý...",
+                            tunnel_proxy_client=proxy_cli,
+                        )
+                        await proxy_cli.emit_realtime_event(
+                            user_id=user_id,
+                            event="publish.progress",
+                            data={
+                                "job_id": str(job_id),
+                                "stage": "queued",
+                                "status": "QUEUED",
+                                "progress": 0,
+                                "message": "Đã tới giờ đăng — đang chờ luồng xử lý...",
+                            },
+                        )
                 else:
                     summary["deduped"] += 1
             except Exception as exc:
                 logger.exception("Scheduler tick failed enqueuing job %s: %s", job_id, exc)
                 summary["errors"].append({"job_id": str(job_id), "error": str(exc)})
+                proxy_cli = _resolve_worker_executor(ctx)._tunnel_proxy_client
+                await finish_task(
+                    user_id,
+                    task_id=f"publish_{job_id}",
+                    kind="publish",
+                    label=f"Đăng bài #{str(job_id)[:8]}",
+                    status="error",
+                    detail=f"Không thể đưa bài đăng vào hàng đợi: {exc}",
+                    tunnel_proxy_client=proxy_cli,
+                )
+                await log_activity(
+                    user_id,
+                    area="publish",
+                    level="ERROR",
+                    action_status="FAILED",
+                    message=f"Không thể đưa bài đăng #{str(job_id)[:8]} vào hàng đợi: {exc}",
+                    job_id=job_id,
+                    session_factory=factory,
+                    tunnel_proxy_client=proxy_cli,
+                )
         return summary
 
     # Direct execution mode (unit tests / local worker without ARQ pool):
@@ -254,6 +298,26 @@ async def run_publish_scheduler_tick(
         except Exception as exc:
             logger.exception("Scheduler tick failed executing job %s: %s", job_id, exc)
             summary["errors"].append({"job_id": str(job_id), "error": str(exc)})
+            proxy_cli = executor._tunnel_proxy_client
+            await finish_task(
+                user_id,
+                task_id=f"publish_{job_id}",
+                kind="publish",
+                label=f"Đăng bài #{str(job_id)[:8]}",
+                status="error",
+                detail=f"Lỗi bất ngờ khi chạy bài đăng: {exc}",
+                tunnel_proxy_client=proxy_cli,
+            )
+            await log_activity(
+                user_id,
+                area="publish",
+                level="ERROR",
+                action_status="FAILED",
+                message=f"Lỗi bất ngờ khi chạy bài đăng #{str(job_id)[:8]}: {exc}",
+                job_id=job_id,
+                session_factory=factory,
+                tunnel_proxy_client=proxy_cli,
+            )
 
     await asyncio.gather(
         *(_run_one(jid, uid, aid, busy) for jid, uid, aid, busy, _ in enriched)
@@ -296,23 +360,47 @@ async def execute_publish_job(
     executor = _resolve_worker_executor(ctx)
     uid = uuid.UUID(str(user_id))
     jid = uuid.UUID(str(job_id))
-    acc_id, _, _ = await _inspect_job_account_and_running(factory, uid, jid)
-    if acc_id is not None:
-        async with get_account_publish_lock(acc_id), factory() as session:
-            res = await executor.execute_job(
-                session,
-                user_id=uid,
-                job_id=jid,
-                dry_run=dry_run,
-            )
-    else:
-        async with factory() as session:
-            res = await executor.execute_job(
-                session,
-                user_id=uid,
-                job_id=jid,
-                dry_run=dry_run,
-            )
+    try:
+        acc_id, _, _ = await _inspect_job_account_and_running(factory, uid, jid)
+        if acc_id is not None:
+            async with get_account_publish_lock(acc_id), factory() as session:
+                res = await executor.execute_job(
+                    session,
+                    user_id=uid,
+                    job_id=jid,
+                    dry_run=dry_run,
+                )
+        else:
+            async with factory() as session:
+                res = await executor.execute_job(
+                    session,
+                    user_id=uid,
+                    job_id=jid,
+                    dry_run=dry_run,
+                )
+    except Exception as exc:
+        logger.exception("Worker execute_publish_job failed unexpectedly for job %s: %s", job_id, exc)
+        proxy_cli = executor._tunnel_proxy_client
+        await finish_task(
+            uid,
+            task_id=f"publish_{jid}",
+            kind="publish",
+            label=f"Đăng bài #{str(jid)[:8]}",
+            status="error",
+            detail=f"Lỗi bất ngờ khi thực thi bài đăng: {exc}",
+            tunnel_proxy_client=proxy_cli,
+        )
+        await log_activity(
+            uid,
+            area="publish",
+            level="ERROR",
+            action_status="FAILED",
+            message=f"Lỗi bất ngờ khi thực thi bài đăng #{str(jid)[:8]}: {exc}",
+            job_id=jid,
+            session_factory=factory,
+            tunnel_proxy_client=proxy_cli,
+        )
+        raise
     return {
         "ok": res.ok,
         "job_id": str(res.job_id),

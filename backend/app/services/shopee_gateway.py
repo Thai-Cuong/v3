@@ -7,7 +7,7 @@ import importlib
 import json
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 from urllib.parse import quote, urlencode
 
@@ -159,12 +159,36 @@ def _decrypt_account_secrets(account: ShopeeAccount) -> tuple[str, str]:
     return cookie_str, proxy_url
 
 
-def _range_to_seconds(perf_range: str) -> int:
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def _range_timestamps_gmt7(perf_range: str, now_ts: int | None = None) -> tuple[int, int]:
+    """Compute exact GMT+7 (Asia/Ho_Chi_Minh) calendar window `(start_ts, end_ts)`.
+
+    Shopee Affiliate settles conversions with a 24-48h lag, so `2d` spans D-2 00:00 -> now
+    to capture both yesterday and the day before yesterday cleanly.
+    """
+    cur_ts = int(time.time()) if now_ts is None else int(now_ts)
+    now_vn = datetime.fromtimestamp(cur_ts, tz=_VN_TZ)
+    today_start = now_vn.replace(hour=0, minute=0, second=0, microsecond=0)
     if perf_range == "yesterday":
-        return 86400
+        y_start = today_start - timedelta(days=1)
+        y_end = today_start - timedelta(seconds=1)
+        return int(y_start.timestamp()), int(y_end.timestamp())
+    if perf_range == "2d":
+        start_dt = today_start - timedelta(days=2)
+        return int(start_dt.timestamp()), cur_ts
     if perf_range == "7d":
-        return 7 * 86400
-    return 30 * 86400
+        start_dt = today_start - timedelta(days=6)
+        return int(start_dt.timestamp()), cur_ts
+    # Default 30d
+    start_dt = today_start - timedelta(days=29)
+    return int(start_dt.timestamp()), cur_ts
+
+
+def _range_to_seconds(perf_range: str) -> int:
+    start_ts, end_ts = _range_timestamps_gmt7(perf_range)
+    return max(86400, end_ts - start_ts)
 
 
 class ShopeeGateway:
@@ -482,18 +506,18 @@ class ShopeeGateway:
         user: User,
         account: ShopeeAccount,
         *,
-        perf_range: str = "30d",
-        max_pages: int = 3,
+        perf_range: str = "7d",
+        max_pages: int = 10,
         target_machine_id: str | None = None,
     ) -> dict[str, Any]:
-        """commission/04: report/list (paginated) + click_report/list (Unsigned Mobile)."""
-        now_ts = int(time.time())
-        start_ts = now_ts - _range_to_seconds(perf_range)
+        """commission/04: report/list (paginated up to 10 pages) + click_report/list (Unsigned Mobile)."""
+        start_ts, end_ts = _range_timestamps_gmt7(perf_range)
 
         orders = 0
         gmv_vnd = 0.0
         est_comm_vnd = 0.0
         net_comm_vnd = 0.0
+        latest_data_ts = 0
 
         for page_num in range(1, max_pages + 1):
             qs = urlencode(
@@ -501,7 +525,7 @@ class ShopeeGateway:
                     "page_size": 20,
                     "page_num": page_num,
                     "purchase_time_s": start_ts,
-                    "purchase_time_e": now_ts,
+                    "purchase_time_e": end_ts,
                     "version": 1,
                 }
             )
@@ -529,13 +553,16 @@ class ShopeeGateway:
                     continue
                 if total_count == 0:
                     orders += 1
+                item_ts = _safe_int(item.get("purchase_time") or item.get("checkout_time") or item.get("complete_time"), 0)
+                if item_ts > latest_data_ts:
+                    latest_data_ts = item_ts
                 gmv_vnd += _safe_float(item.get("purchase_value"), 0.0) / 100_000.0
                 est_comm_vnd += _safe_float(item.get("estimated_total_commission"), 0.0) / 100_000.0
                 net_comm_vnd += _safe_float(item.get("net_commission"), 0.0) / 100_000.0
             if len(items) < 20:
                 break
 
-        click_qs = urlencode({"click_time_s": start_ts, "click_time_e": now_ts})
+        click_qs = urlencode({"click_time_s": start_ts, "click_time_e": end_ts})
         resp_c, data_c = await self._request_for_account(
             session,
             user,
@@ -549,7 +576,24 @@ class ShopeeGateway:
         clicks = 0
         if resp_c.status_code == 200 and data_c.get("code") == 0:
             c_inner = _as_dict(data_c.get("data"))
-            clicks = _safe_int(c_inner.get("total_count"), 0)
+            clicks = _safe_int(c_inner.get("total_count") or c_inner.get("totalClicks") or c_inner.get("total_clicks"), 0)
+            c_list = _as_list(c_inner.get("list"))
+            if clicks == 0 and c_list:
+                clicks = sum(
+                    _safe_int(row.get("clicks") or row.get("click_count") or row.get("count"), 1)
+                    for row in c_list
+                    if isinstance(row, dict)
+                )
+            for row in c_list:
+                if not isinstance(row, dict):
+                    continue
+                c_ts = _safe_int(row.get("click_time") or row.get("timestamp") or row.get("time"), 0)
+                if c_ts > latest_data_ts:
+                    latest_data_ts = c_ts
+
+        latest_data_date = ""
+        if latest_data_ts > 0:
+            latest_data_date = datetime.fromtimestamp(latest_data_ts, tz=_VN_TZ).strftime("%Y-%m-%d")
 
         return {
             "range": perf_range,
@@ -558,6 +602,7 @@ class ShopeeGateway:
             "gmv": round(gmv_vnd, 2),
             "est_commission": round(est_comm_vnd, 2),
             "net_commission": round(net_comm_vnd, 2),
+            "latest_data_date": latest_data_date,
         }
 
     async def mcn_reply(
@@ -957,7 +1002,7 @@ class ShopeeGateway:
         user: User,
         account: ShopeeAccount,
         *,
-        perf_range: str = "30d",
+        perf_range: str = "7d",
         target_machine_id: str | None = None,
     ) -> dict[str, Any]:
         """Full account sync: auth/01 (Signed), auth/03 (Unsigned), commission/03+04 (Unsigned),
@@ -985,7 +1030,7 @@ class ShopeeGateway:
             user,
             account,
             perf_range=perf_range,
-            max_pages=2,
+            max_pages=10,
             target_machine_id=target_machine_id,
         )
 

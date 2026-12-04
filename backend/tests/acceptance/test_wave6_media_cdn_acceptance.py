@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import with_tenant_tx
 from app.core.quota import vn_today
 from app.core.security import encrypt_secret
+from app.core.security_guard import clear_crawl_cooldown
 from app.main import create_app
 from app.models.publishing import PublishJob
 from app.models.shopee import ShopeeAccount
@@ -597,7 +598,7 @@ async def test_r1_w6_schema_zero_migrations_and_svs_app_nobypassrls(
     assert role_row[2] is False
 
     ver = (await migrator_session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert ver == "001_initial_v3_schema"
+    assert ver == "004_drop_account_group_name"
 
     force_rls_count = (
         await migrator_session.execute(
@@ -954,7 +955,16 @@ async def test_r1_tc_w6_3_and_w6_4_m2_two_tier_refresh_and_safe_channel_upsert(
     assert esc_body["followed_redirects"] is False
     assert esc_body["cover_url"] == tunnel.video_page_cover
     assert esc_body["products_refreshed"] == 1
-    assert esc_body["play_url"].endswith("_page_fresh.mp4")
+    assert "play_url" not in esc_body
+    assert "play_api_url" not in esc_body
+    assert esc_body["has_playable_url"] is True
+    async with with_tenant_tx(db_session, user.id):
+        refreshed_play_url = (
+            await db_session.execute(
+                select(TiktokVideo.play_url).where(TiktokVideo.user_id == user.id, TiktokVideo.video_id == R1_VID_1)
+            )
+        ).scalar_one()
+        assert str(refreshed_play_url).endswith("_page_fresh.mp4")
     assert tunnel.play_api_calls == 2  # 1 failed Tier 1 + 1 resolved Tier 2
     assert tunnel.video_page_calls == 1
     assert tunnel.creator_list_calls == 0
@@ -1066,6 +1076,8 @@ async def test_r1_tc_w6_3_and_w6_4_m2_two_tier_refresh_and_safe_channel_upsert(
             }
         ],
     }
+    # Simulate cooldown expiry before Pass 2 crawl test
+    await clear_crawl_cooldown(user.id, ch_id)
     c_pass2 = await client.post(f"/api/v3/channels/{ch_id}/crawl", headers=headers, json={})
     assert c_pass2.status_code == 200, c_pass2.text
 
@@ -1641,13 +1653,13 @@ async def test_r1_tc_w6_10_two_tenant_force_rls_isolation_under_svs_app(
     mt_b = await client.get("/api/v3/matching/table?page=1&page_size=20", headers=headers_b)
     assert mt_b.status_code == 200 and mt_b.json()["items"] == []
 
-    # User B passing User A's product_id in `/matching/search(mode="image")` cannot resolve User A's product (422 no image)
+    # User B passing User A's product_id in `/matching/search(mode="image")` cannot resolve User A's product (404 under FORCE RLS)
     s_b = await client.post(
         "/api/v3/matching/search",
         headers=headers_b,
         json={"product_id": R1_PROD_1, "mode": "image", "account_id": str(acc_b.id)},
     )
-    assert s_b.status_code == 422
+    assert s_b.status_code == 404
 
     cl_b = await client.post("/api/v3/system/cleanup-storage?target_machine_id=pc-a", headers=headers_b)
     assert cl_b.status_code == 200 and cl_b.json()["desktop_online"] is False

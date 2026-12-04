@@ -2,9 +2,16 @@
 .qa_evidence/
 .venv/
 .devdata/
-.env
-.env.local
-.env.*.local
+.env*
+!.env.example
+
+# Backups, certificates & generated runtime binaries/profiles
+*.sql.gz
+*.dump
+*.pem
+*.key
+downloads/
+signer-pool/generated_profiles/
 
 # Python
 __pycache__/

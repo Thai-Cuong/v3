@@ -8,7 +8,7 @@ export interface CaptionVariableChip {
 
 export const CAPTION_VARIABLE_CHIPS: CaptionVariableChip[] = [
   { token: '{product_name}', label: 'Tên sản phẩm' },
-  { token: '{hashtags}', label: 'Hashtag mặc định' },
+  { token: '{hashtags}', label: 'Hashtag' },
   { token: '{video_desc}', label: 'Mô tả gốc' },
 ]
 
@@ -57,7 +57,7 @@ export function CaptionVariableChips({
       aria-label="Chèn nhanh biến mô tả"
       data-testid="caption-variable-chips"
     >
-      <span className="text-[11.5px] font-medium text-ink-muted">Chèn nhanh:</span>
+      <span className="text-[11.5px] font-medium text-ink-muted">Chèn biến:</span>
       {CAPTION_VARIABLE_CHIPS.map((chip) => (
         <button
           key={chip.token}

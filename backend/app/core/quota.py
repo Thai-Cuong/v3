@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -24,6 +24,81 @@ from app.models.tiktok import TiktokChannel
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 ACTIVE_PUBLISH_STATUSES = ("SCHEDULED", "PREPARING_MIX", "READY", "RUNNING", "RETRY_WAIT")
+
+DEFAULT_EXTRA_LIMITS_BY_PLAN: dict[str, dict[str, int]] = {
+    "free": {"max_new_channels_per_day": 3, "tiktok_crawl_cooldown_sec": 180, "tiktok_crawls_per_hour": 10},
+    "vip1": {"max_new_channels_per_day": 10, "tiktok_crawl_cooldown_sec": 180, "tiktok_crawls_per_hour": 20},
+    "vip2": {"max_new_channels_per_day": 25, "tiktok_crawl_cooldown_sec": 120, "tiktok_crawls_per_hour": 40},
+    "vip3": {"max_new_channels_per_day": 50, "tiktok_crawl_cooldown_sec": 60, "tiktok_crawls_per_hour": 60},
+}
+FALLBACK_EXTRA_LIMITS: dict[str, int] = {
+    "max_new_channels_per_day": 3,
+    "tiktok_crawl_cooldown_sec": 180,
+    "tiktok_crawls_per_hour": 10,
+}
+CUSTOM_LIMIT_KEYS: tuple[str, ...] = (
+    "max_shopee_accounts",
+    "daily_publish_per_account",
+    "daily_api_units_limit",
+    "max_tiktok_channels",
+    "max_desktop_devices",
+    "max_new_channels_per_day",
+    "tiktok_crawls_per_hour",
+)
+
+
+def extract_plan_extra_limits(plan_code: str, raw_extra: Any) -> dict[str, int]:
+    defaults = DEFAULT_EXTRA_LIMITS_BY_PLAN.get(plan_code, FALLBACK_EXTRA_LIMITS)
+    src = raw_extra if isinstance(raw_extra, dict) else {}
+
+    def _pick(key: str, *, allow_zero: bool = False) -> int:
+        val = src.get(key)
+        if isinstance(val, bool) or val is None:
+            return defaults[key]
+        try:
+            iv = int(val)
+        except (TypeError, ValueError):
+            return defaults[key]
+        if allow_zero:
+            return iv if iv >= 0 else defaults[key]
+        return iv if iv > 0 else defaults[key]
+
+    return {
+        "max_new_channels_per_day": _pick("max_new_channels_per_day"),
+        "tiktok_crawl_cooldown_sec": _pick("tiktok_crawl_cooldown_sec", allow_zero=True),
+        "tiktok_crawls_per_hour": _pick("tiktok_crawls_per_hour"),
+    }
+
+
+def extract_plan_duration_days(raw_extra: Any) -> int | None:
+    """Return positive duration in days for a plan, or None when unlimited (permanent)."""
+    if not isinstance(raw_extra, dict):
+        return None
+    val = raw_extra.get("duration_days")
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError):
+        return None
+    return iv if iv > 0 else None
+
+
+def sanitize_custom_limits(raw_custom: Any) -> dict[str, int]:
+    if not isinstance(raw_custom, dict):
+        return {}
+    clean: dict[str, int] = {}
+    for key in CUSTOM_LIMIT_KEYS:
+        val = raw_custom.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        try:
+            iv = int(val)
+        except (TypeError, ValueError):
+            continue
+        if iv > 0:
+            clean[key] = iv
+    return clean
 
 
 def vn_now() -> datetime:
@@ -61,6 +136,12 @@ class EffectivePlan:
     daily_api_units_limit: int
     max_tiktok_channels: int
     max_desktop_devices: int
+    max_new_channels_per_day: int = 3
+    tiktok_crawl_cooldown_sec: int = 180
+    tiktok_crawls_per_hour: int = 10
+    duration_days: int | None = None
+    hard_expired: bool = False
+    custom_limits: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -111,16 +192,24 @@ class QuotaGuard:
         was_in_tx = session.in_transaction()
         try:
             now = now_utc or datetime.now(UTC)
-            is_expired = (
-                user.plan_code != "free"
-                and user.plan_expires_at is not None
-                and user.plan_expires_at < now
-            )
-            effective_code = "free" if is_expired else user.plan_code
 
-            plan = await session.get(Plan, effective_code)
+            effective_user = user
+            if user not in session.dirty and user not in session.new:
+                db_user = await session.get(User, user.id, populate_existing=True)
+                if db_user is not None:
+                    effective_user = db_user
+
+            has_past_expiry = (
+                effective_user.plan_expires_at is not None
+                and effective_user.plan_expires_at < now
+            )
+            is_expired = has_past_expiry
+            hard_expired = has_past_expiry and effective_user.plan_code == "free"
+            effective_code = "free" if is_expired else effective_user.plan_code
+
+            plan = await session.get(Plan, effective_code, populate_existing=True)
             if plan is None:
-                plan = await session.get(Plan, "free")
+                plan = await session.get(Plan, "free", populate_existing=True)
             if plan is None:
                 raise AppError(
                     status_code=500,
@@ -128,17 +217,38 @@ class QuotaGuard:
                     message="Không tìm thấy cấu hình gói dịch vụ trong hệ thống.",
                 )
 
+            raw_extra = getattr(plan, "extra_limits_json", None)
+            extra = extract_plan_extra_limits(plan.code, raw_extra)
+            duration_days = extract_plan_duration_days(raw_extra)
+            overrides = (
+                {}
+                if is_expired
+                else sanitize_custom_limits(getattr(effective_user, "custom_limits_json", None))
+            )
+
             result = EffectivePlan(
-                plan_code=user.plan_code,
+                plan_code=effective_user.plan_code,
                 effective_plan_code=plan.code,
                 display_name=plan.display_name,
                 plan_expired=is_expired,
-                plan_expires_at=user.plan_expires_at,
-                max_shopee_accounts=plan.max_shopee_accounts,
-                daily_publish_per_account=plan.daily_publish_per_account,
-                daily_api_units_limit=plan.daily_api_units_limit,
-                max_tiktok_channels=plan.max_tiktok_channels,
-                max_desktop_devices=plan.max_desktop_devices,
+                plan_expires_at=effective_user.plan_expires_at,
+                max_shopee_accounts=overrides.get("max_shopee_accounts", plan.max_shopee_accounts),
+                daily_publish_per_account=overrides.get(
+                    "daily_publish_per_account", plan.daily_publish_per_account
+                ),
+                daily_api_units_limit=overrides.get("daily_api_units_limit", plan.daily_api_units_limit),
+                max_tiktok_channels=overrides.get("max_tiktok_channels", plan.max_tiktok_channels),
+                max_desktop_devices=overrides.get("max_desktop_devices", plan.max_desktop_devices),
+                max_new_channels_per_day=overrides.get(
+                    "max_new_channels_per_day", extra["max_new_channels_per_day"]
+                ),
+                tiktok_crawl_cooldown_sec=extra["tiktok_crawl_cooldown_sec"],
+                tiktok_crawls_per_hour=overrides.get(
+                    "tiktok_crawls_per_hour", extra["tiktok_crawls_per_hour"]
+                ),
+                duration_days=duration_days,
+                hard_expired=hard_expired,
+                custom_limits=overrides,
             )
             if not was_in_tx and session.in_transaction():
                 await session.commit()
@@ -169,6 +279,16 @@ class QuotaGuard:
             was_in_tx = False if is_independent else q_session.in_transaction()
             try:
                 effective = await self.resolve_effective_plan(q_session, user)
+                if effective.hard_expired:
+                    raise AppError(
+                        status_code=403,
+                        code=ErrorCode.PLAN_EXPIRED,
+                        message="Gói dịch vụ của bạn đã hết hạn sử dụng. Vui lòng liên hệ quản trị viên để gia hạn.",
+                        details={
+                            "plan_code": effective.plan_code,
+                            "plan_expired": True,
+                        },
+                    )
                 target_day = usage_date or vn_today()
 
                 async with with_tenant_tx(q_session, user.id):
@@ -201,24 +321,10 @@ class QuotaGuard:
 
                     tiktok_used = int(row["tiktok_requests_used"])
                     shopee_used = int(row["shopee_requests_used"])
-                    total_used = tiktok_used + shopee_used
-
-                    if total_used + units > effective.daily_api_units_limit:
-                        raise AppError(
-                            status_code=429,
-                            code=ErrorCode.API_QUOTA_EXCEEDED,
-                            message="Bạn đã dùng hết hạn mức lượt gọi TikTok + Shopee trong ngày hôm nay.",
-                            details={
-                                "tiktok_used": tiktok_used,
-                                "shopee_used": shopee_used,
-                                "total_used": total_used,
-                                "limit": effective.daily_api_units_limit,
-                                "reset_at": next_vn_midnight_iso(target_day),
-                                "plan_expired": effective.plan_expired,
-                            },
-                        )
 
                     if provider == "tiktok":
+                        # Wave 8 Pillar 2: TikTok calls are tracked for Admin analytics ONLY and never deducted
+                        # or blocked against `daily_api_units_limit` (protected by 3 Redis Fair-Use gates instead).
                         await q_session.execute(
                             text(
                                 """
@@ -231,6 +337,20 @@ class QuotaGuard:
                             {"units": units, "uid": user.id, "d": target_day},
                         )
                     else:
+                        if shopee_used + units > effective.daily_api_units_limit:
+                            raise AppError(
+                                status_code=429,
+                                code=ErrorCode.API_QUOTA_EXCEEDED,
+                                message="Bạn đã dùng hết hạn mức lượt gọi Shopee trong ngày hôm nay.",
+                                details={
+                                    "tiktok_used": tiktok_used,
+                                    "shopee_used": shopee_used,
+                                    "total_used": shopee_used,
+                                    "limit": effective.daily_api_units_limit,
+                                    "reset_at": next_vn_midnight_iso(target_day),
+                                    "plan_expired": effective.plan_expired,
+                                },
+                            )
                         sign_inc = units if is_signed else 0
                         await q_session.execute(
                             text(
@@ -362,6 +482,17 @@ class QuotaGuard:
         was_in_tx = session.in_transaction()
         try:
             effective = await self.resolve_effective_plan(session, user)
+            if effective.hard_expired:
+                raise AppError(
+                    status_code=403,
+                    code=ErrorCode.PLAN_EXPIRED,
+                    message="Gói dịch vụ của bạn đã hết hạn sử dụng. Vui lòng liên hệ quản trị viên để gia hạn.",
+                    details={
+                        "account_id": str(account_id),
+                        "plan_code": effective.plan_code,
+                        "plan_expired": True,
+                    },
+                )
             target_day = vn_date_of(scheduled_at_or_date)
 
             configured = account_daily_quota if account_daily_quota is not None else user_setting_daily_quota
@@ -397,7 +528,7 @@ class QuotaGuard:
                         raise AppError(
                             status_code=403,
                             code=ErrorCode.PLAN_EXPIRED,
-                            message="Gói VIP đã hết hạn. Chỉ tài khoản Shopee đầu tiên được phép đăng theo trần gói Dùng thử.",
+                            message="Gói VIP đã hết hạn. Chỉ tài khoản đầu tiên được đăng theo giới hạn gói Dùng thử.",
                             details={
                                 "account_id": str(account_id),
                                 "allowed_account_id": str(first_acc_id),
@@ -563,8 +694,11 @@ class QuotaGuard:
             "tiktok_requests_used": tiktok_used,
             "shopee_requests_used": shopee_used,
             "shopee_signs_used": signs_used,
-            "total_api_units_used": tiktok_used + shopee_used,
+            "total_api_units_used": shopee_used,
             "daily_api_units_limit": effective.daily_api_units_limit,
+            "max_new_channels_per_day": effective.max_new_channels_per_day,
+            "tiktok_crawl_cooldown_sec": effective.tiktok_crawl_cooldown_sec,
+            "tiktok_crawls_per_hour": effective.tiktok_crawls_per_hour,
             "publish_total_used": publish_used,
             "reset_at": next_vn_midnight_iso(today),
         }

@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 ShopeeCookieStatus = Literal["LIVE", "NO_SPC_ST", "EXPIRED", "UNVERIFIED", "UNKNOWN", "ERROR"]
 ShopeeNoCartPolicy = Literal["inherit", "block", "post_without_cart"]
 ShopeePaymentStatus = Literal["UNKNOWN", "APPROVED", "PENDING", "UNSUBMITTED", "REJECTED"]
-AccountPerfRange = Literal["yesterday", "7d", "30d"]
+AccountPerfRange = Literal["2d", "yesterday", "7d", "30d"]
 EgressMode = Literal["pc_tunnel", "proxy"]
 ProxyStatus = Literal["DIRECT", "OK", "ERROR", "UNCHECKED"]
 
@@ -96,12 +96,11 @@ class ShopeeAccountRow(BaseModel):
     unread_notifications: int = 0
     last_checked_at: str | None = None
     last_synced_at: str = ""
-    daily_quota: int = 2
-    perf_range: AccountPerfRange = "30d"
+    daily_quota: int = 50
+    perf_range: AccountPerfRange = "7d"
     custom_overrides: AccountCustomOverrides = Field(default_factory=AccountCustomOverrides)
     published_today: int = 0
     scheduled_pending: int = 0
-    group_name: str = ""
 
 
 class AccountSummary(BaseModel):
@@ -155,12 +154,22 @@ class TestProxyResponse(BaseModel):
     error: str = ""
 
 
+class AccountCheckIpResponse(BaseModel):
+    ok: bool
+    egress_mode: EgressMode
+    ip: str = ""
+    country: str = ""
+    isp: str = ""
+    latency_ms: int | None = None
+    desktop_offline: bool = False
+    error: str = ""
+
+
 class CreateAccountRequest(BaseModel):
     name: str = Field(default="", max_length=120)
     cookie: str = Field(..., min_length=1, max_length=65536)
     egress_mode: EgressMode = "pc_tunnel"
     proxy_url: str | None = Field(default=None, max_length=1024)
-    group_name: str = Field(default="", max_length=80)
     notes: str = Field(default="", max_length=2000)
     daily_quota: int | None = Field(default=None, ge=1, le=500)
     perf_range: AccountPerfRange | None = None
@@ -194,7 +203,6 @@ class UpdateAccountRequest(BaseModel):
     cookie: str | None = Field(default=None, min_length=1, max_length=65536)
     egress_mode: EgressMode | None = None
     proxy_url: str | None = Field(default=None, max_length=1024)
-    group_name: str | None = Field(default=None, max_length=80)
     notes: str | None = Field(default=None, max_length=2000)
     daily_quota: int | None = Field(default=None, ge=1, le=500)
     clear_daily_quota: bool = False
@@ -283,6 +291,7 @@ class AccountPerformanceResponse(BaseModel):
     gmv: float = 0.0
     est_commission: float = 0.0
     net_commission: float = 0.0
+    latest_data_date: str = ""
 
 
 class McnReplyRequest(BaseModel):

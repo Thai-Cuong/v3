@@ -1,18 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   AlertTriangle,
+  Ban,
   Camera,
   Check,
+  ExternalLink,
   Image as ImageIcon,
   LoaderCircle,
   Maximize2,
-  Percent,
   RefreshCw,
   Scan,
   Search,
-  Sparkles,
-  Star,
-  Type,
+  ShoppingBag,
+  X,
   ZoomIn,
 } from 'lucide-react'
 import {
@@ -26,9 +27,17 @@ import {
   type MatchingTableRow,
   type SaveMatchShopeeItem,
 } from '@/api/queries/matching'
-import { Button, Dialog, Input, MediaThumb, SegmentedControl, Select } from '@/components/ui'
+import {
+  Button,
+  Checkbox,
+  EmptyState,
+  Input,
+  SegmentedControl,
+  Select,
+} from '@/components/ui'
 import { useStudio } from '@/shared/context'
 import { cn, fmtCompact, fmtVndFull } from '@/shared/format'
+import { safeExternalHttpUrl } from '@/shared/url'
 import { MAX_SELECTED_SHOPEE, type CompareModalState } from './MatchingCompareModal'
 
 export type ModalSearchMode = 'hybrid' | 'image' | 'text'
@@ -70,20 +79,27 @@ function toSaveItem(item: MatchedShopeeItem): SaveMatchShopeeItem {
     sold_count: Number(item.sold_count || 0),
     rating_star: Number(item.rating_star || 0),
     image_url: item.image_url || '',
+    images: Array.isArray(item.images) ? item.images.slice(0, 8) : [],
     offer_link: item.offer_link || '',
     shop_name: item.shop_name || '',
     is_mall: Boolean(item.is_mall),
-    confidence: Number(item.confidence || 1),
+    confidence: Number(item.confidence <= 1 ? item.confidence : item.confidence / 100) || 1,
   }
 }
 
 export function MatchingSearchModal({
   row,
+  defaultMode = 'hybrid',
+  defaultLimit = 20,
   onClose,
+  onRejectRow,
   onOpenCompare,
 }: {
   row: MatchingTableRow | null
+  defaultMode?: ModalSearchMode
+  defaultLimit?: number
   onClose: () => void
+  onRejectRow?: (row: MatchingTableRow) => void | Promise<void>
   onOpenCompare?: (state: CompareModalState) => void
 }) {
   const { pushToast } = useStudio()
@@ -92,7 +108,7 @@ export function MatchingSearchModal({
   const saveMut = useSaveProductMatches()
   const refreshMediaMut = useRefreshProductMedia()
 
-  const [mode, setMode] = useState<ModalSearchMode>('image')
+  const [mode, setMode] = useState<ModalSearchMode>(defaultMode)
   const [frameMode, setFrameMode] = useState<ImageFrameMode>('auto')
   const [keyword, setKeyword] = useState('')
   const [imageIndex, setImageIndex] = useState(0)
@@ -105,8 +121,10 @@ export function MatchingSearchModal({
   const [imgLoadError, setImgLoadError] = useState(false)
   const [hideZeroComm, setHideZeroComm] = useState(false)
   const [candSort, setCandSort] = useState<CandidateSort>('relevant')
+  const [lastCached, setLastCached] = useState(false)
+  const modeTouchedRef = useRef(false)
 
-  // Cache detected boxes per image URL so switching Full <-> Auto or switching Camera boxes keeps them intact
+  // Preserve detected boxes per image URL across Full <-> Auto switches and Camera jumps
   const boxesCacheRef = useRef<Record<string, DetectedBoundingBox[]>>({})
   const detectMutRef = useRef(detectMut.mutateAsync)
   detectMutRef.current = detectMut.mutateAsync
@@ -119,16 +137,22 @@ export function MatchingSearchModal({
 
   useEffect(() => {
     if (!row) return
-    setMode('image')
+    modeTouchedRef.current = false
+    setMode(defaultMode)
     setFrameMode('auto')
-    setKeyword(row.anchor_keyword || row.title || '')
-    setImageIndex(row.selected_image_index || 0)
+    setKeyword((row.title || row.anchor_keyword || '').trim())
+    const initialImgs = filterValidProductImages(row.images, row.cover_url)
+    const savedIdx = row.selected_image_index || 0
+    const useSavedIdx =
+      (row.confirmed_count || 0) > 0 && savedIdx >= 0 && savedIdx < initialImgs.length
+    setImageIndex(useSavedIdx ? savedIdx : 0)
     setActiveBoxIndex(0)
     setLimitWarning('')
     setRefreshedImages(null)
     setImgLoadError(false)
     setHideZeroComm(false)
     setCandSort('relevant')
+    setLastCached(false)
 
     const existing = Array.isArray(row.matches) ? row.matches : []
     setCandidates(existing)
@@ -137,7 +161,12 @@ export function MatchingSearchModal({
       initialSel[itemKey(m)] = m
     }
     setSelectedMap(initialSel)
-  }, [row])
+  }, [row?.product_id, defaultMode])
+
+  useEffect(() => {
+    if (!row || modeTouchedRef.current) return
+    setMode(defaultMode)
+  }, [row, defaultMode])
 
   const selectedList = useMemo(() => Object.values(selectedMap), [selectedMap])
   const atLimit = selectedList.length >= MAX_SELECTED_SHOPEE
@@ -152,7 +181,7 @@ export function MatchingSearchModal({
     setImgLoadError(false)
   }, [activeImageUrl, row?.product_id])
 
-  // Automatically detect bounding boxes when opening modal or changing TikTok image in 'auto' mode
+  // Auto-detect bounding boxes when opening modal or switching TikTok image in 'auto' mode
   useEffect(() => {
     if (!row || !activeImageUrl || frameMode !== 'auto') return
     const cached = boxesCacheRef.current[activeImageUrl]
@@ -164,7 +193,6 @@ export function MatchingSearchModal({
     let cancelled = false
     void detectMutRef
       .current({
-        image_url: activeImageUrl,
         tiktok_product_id: row.product_id,
         image_index: imageIndex,
       })
@@ -203,22 +231,44 @@ export function MatchingSearchModal({
 
       try {
         const res = await searchMut.mutateAsync({
+          tiktok_product_id: row.product_id,
           product_id: row.product_id,
           mode: resolvedMode,
           keyword: keyword.trim(),
-          image_url: activeImageUrl,
           image_index: imageIndex,
           crop_box: resolvedCrop,
-          limit: 20,
+          limit: defaultLimit,
         })
-        setCandidates(Array.isArray(res?.candidates) ? res.candidates : [])
-        pushToast('info', `Tìm thấy ${res?.candidates?.length ?? 0} sản phẩm Shopee.`)
+        const nextCands = Array.isArray(res?.candidates) ? res.candidates : []
+        setCandidates(nextCands)
+        setLastCached(Boolean(res?.cached))
+        pushToast('info', `Đã tìm thấy ${nextCands.length} sản phẩm Shopee phù hợp.`)
       } catch (err) {
         pushToast('error', err instanceof Error ? err.message : String(err))
       }
     },
-    [row, mode, frameMode, activeBox, keyword, activeImageUrl, imageIndex, searchMut, pushToast]
+    [
+      row,
+      mode,
+      frameMode,
+      activeBox,
+      keyword,
+      activeImageUrl,
+      imageIndex,
+      defaultLimit,
+      searchMut,
+      pushToast,
+    ]
   )
+
+  const resolveImageCapableMode = (): ModalSearchMode => {
+    if (mode === 'text') {
+      const next: ModalSearchMode = defaultMode === 'image' ? 'image' : 'hybrid'
+      setMode(next)
+      return next
+    }
+    return mode
+  }
 
   const handleSelectCameraBox = (boxIdx: number) => {
     if (isStageLocked) return
@@ -226,9 +276,9 @@ export function MatchingSearchModal({
     if (!targetBox) return
     setActiveBoxIndex(boxIdx)
     setFrameMode('auto')
-    setMode('image')
+    const effMode = resolveImageCapableMode()
     void runSearch({
-      modeOverride: 'image',
+      modeOverride: effMode,
       cropOverride: {
         x: targetBox.x,
         y: targetBox.y,
@@ -241,13 +291,14 @@ export function MatchingSearchModal({
   const handleSwitchFrameMode = (nextMode: ImageFrameMode) => {
     if (isStageLocked || nextMode === frameMode) return
     setFrameMode(nextMode)
+    const effMode = resolveImageCapableMode()
     if (nextMode === 'full') {
-      void runSearch({ modeOverride: 'image', useFullImage: true })
+      void runSearch({ modeOverride: effMode, useFullImage: true })
     } else if (detectedBoxes.length > 0) {
       const box = detectedBoxes[activeBoxIndex] ?? detectedBoxes[0]
       if (box) {
         void runSearch({
-          modeOverride: 'image',
+          modeOverride: effMode,
           cropOverride: { x: box.x, y: box.y, w: box.w, h: box.h },
         })
       }
@@ -307,11 +358,16 @@ export function MatchingSearchModal({
         productId: row.product_id,
         body: {
           items: selectedList.map(toSaveItem),
-          crop_box: activeBox ? { x: activeBox.x, y: activeBox.y, w: activeBox.w, h: activeBox.h } : null,
+          crop_box: activeBox
+            ? { x: activeBox.x, y: activeBox.y, w: activeBox.w, h: activeBox.h }
+            : null,
           selected_image_index: imageIndex,
         },
       })
-      pushToast('success', `Đã lưu ${res.confirmed_count} sản phẩm Shopee.`)
+      pushToast(
+        'success',
+        `Đã lưu ${res.confirmed_count} sản phẩm Shopee — tự động áp dụng cho ${row.video_count || 0} video.`
+      )
       onClose()
     } catch (err) {
       pushToast('error', err instanceof Error ? err.message : String(err))
@@ -324,120 +380,70 @@ export function MatchingSearchModal({
       base.sort((a, b) => (b.comm_rate || 0) - (a.comm_rate || 0))
     } else if (candSort === 'sold') {
       base.sort((a, b) => (b.sold_count || 0) - (a.sold_count || 0))
+    } else {
+      base.sort((a, b) => (b.confidence || 0) - (a.confidence || 0))
     }
     return base
   }, [candidates, hideZeroComm, candSort])
 
-  return (
-    <Dialog
-      open={Boolean(row)}
-      onOpenChange={(open) => {
-        if (!open) onClose()
+  useEffect(() => {
+    if (!row) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [row, onClose])
+
+  if (!row) return null
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/50 p-3 sm:p-5 backdrop-blur-[1px]"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose()
       }}
-      title="Tìm & Ghép sản phẩm Shopee"
-      description={row ? `Sản phẩm TikTok: ${row.title}` : undefined}
-      size="xl"
-      footer={
-        <div className="flex w-full flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-[12.5px]">
-            <span className="font-semibold text-ink">
-              Đã chọn:{' '}
-              <span className={cn('font-mono tabular-nums', atLimit ? 'text-brand' : 'text-ink')}>
-                {selectedList.length}/{MAX_SELECTED_SHOPEE}
-              </span>{' '}
-              SP Shopee
-            </span>
-            {(atLimit || Boolean(limitWarning)) && (
-              <span
-                role="alert"
-                data-testid="max-5-warning"
-                className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[12px] font-medium text-amber-800"
-              >
-                <AlertTriangle className="h-3.5 w-3.5" />{' '}
-                {limitWarning || 'Tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok'}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <Button variant="secondary" onClick={onClose}>
-              Hủy
-            </Button>
-            <Button
-              variant="primary"
-              loading={saveMut.isPending}
-              onClick={() => void handleSaveMatches()}
-            >
-              <Check className="h-4 w-4" /> Lưu ghép ({selectedList.length}/{MAX_SELECTED_SHOPEE})
-            </Button>
-          </div>
-        </div>
-      }
     >
-      {row && (
-        <div
-          className="grid grid-cols-1 gap-5 lg:grid-cols-[310px_1fr]"
-          data-testid="matching-search-modal"
-        >
-          {/* Left: Auto-detect frame + Camera icons on image & Search controls */}
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <div
-                className={cn(
-                  'inline-flex rounded-lg border border-line bg-surface-subtle p-0.5',
-                  isStageLocked && 'pointer-events-none opacity-60'
-                )}
-              >
-                <button
-                  type="button"
-                  data-testid="frame-mode-auto"
-                  disabled={isStageLocked}
-                  onClick={() => handleSwitchFrameMode('auto')}
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-semibold transition-colors',
-                    frameMode === 'auto'
-                      ? 'bg-surface text-brand shadow-sm'
-                      : 'text-ink-secondary hover:text-ink'
-                  )}
-                >
-                  <Scan className="h-3.5 w-3.5" />
-                  Tự bắt khung
-                </button>
-                <button
-                  type="button"
-                  data-testid="frame-mode-full"
-                  disabled={isStageLocked}
-                  onClick={() => handleSwitchFrameMode('full')}
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[12px] font-semibold transition-colors',
-                    frameMode === 'full'
-                      ? 'bg-surface text-brand shadow-sm'
-                      : 'text-ink-secondary hover:text-ink'
-                  )}
-                >
-                  <Maximize2 className="h-3.5 w-3.5" />
-                  Full ảnh
-                </button>
-              </div>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Tìm sản phẩm Shopee"
+        data-testid="matching-search-modal"
+        className="relative z-10 flex h-[92vh] max-h-[92vh] w-full max-w-[1160px] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-2xl"
+      >
+        {/* Modal Header (1:1 V2 :5178) */}
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-line px-5 py-3.5">
+          <div className="min-w-0">
+            <h2 className="text-[16px] font-bold tracking-[-0.015em] text-ink">
+              Tìm sản phẩm Shopee
+            </h2>
+            <p className="mt-0.5 truncate text-[12.5px] text-ink-muted">
+              {row.title} ·{' '}
+              <span className="font-medium text-brand">
+                Áp dụng cho {row.video_count || 0} video
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="Đóng hộp thoại"
+            onClick={onClose}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
 
-              <button
-                type="button"
-                data-testid="refresh-product-media-btn"
-                disabled={refreshMediaMut.isPending || isStageLocked}
-                onClick={() => void handleRefreshMedia()}
-                className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-brand/40 hover:text-brand disabled:opacity-50"
-                title="Lấy lại ảnh sản phẩm từ video TikTok gốc"
-              >
-                <RefreshCw className={cn('h-3 w-3', refreshMediaMut.isPending && 'animate-spin')} />
-                Làm mới ảnh
-              </button>
-            </div>
-
+        {/* Modal Main 2-Column Full-Bleed Split Body (348px_1fr — 1:1 V2 :5178) */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto lg:grid-cols-[348px_1fr] lg:overflow-hidden">
+          {/* LEFT COLUMN: Auto-detect frame + Camera icons on image + Thumbnail Strip */}
+          <div className="flex flex-col gap-3 border-b border-line bg-surface-subtle/40 p-4 lg:border-b-0 lg:border-r lg:overflow-y-auto">
             {/* Image Stage: ONLY 1 active frame + Camera icons for remaining detected boxes */}
             <div
               data-testid="matching-image-stage"
               data-locked={isStageLocked ? 'true' : 'false'}
               className={cn(
-                'relative aspect-square w-full select-none overflow-hidden rounded-xl border border-line bg-slate-950 transition-opacity',
+                'relative aspect-square w-full select-none overflow-hidden rounded-xl border border-line bg-slate-900 transition-opacity',
                 isStageLocked && 'pointer-events-none opacity-60'
               )}
             >
@@ -446,6 +452,7 @@ export function MatchingSearchModal({
                   src={activeImageUrl}
                   alt={row.title}
                   referrerPolicy="no-referrer"
+                  draggable={false}
                   onLoad={() => setImgLoadError(false)}
                   onError={() => setImgLoadError(true)}
                   className="pointer-events-none h-full w-full bg-slate-900 object-contain"
@@ -468,8 +475,12 @@ export function MatchingSearchModal({
                     width: `${activeBox.w * 100}%`,
                     height: `${activeBox.h * 100}%`,
                   }}
-                  className="pointer-events-none absolute border-2 border-[#E04322] bg-[#E04322]/10 shadow-[0_0_0_9999px_rgba(15,23,42,0.35)] transition-all duration-150"
-                />
+                  className="pointer-events-none absolute border-2 border-[#EE4D2D] bg-[#EE4D2D]/10 shadow-[0_0_0_9999px_rgba(15,23,42,0.38)] transition-all duration-150"
+                >
+                  <span className="pointer-events-none absolute left-1.5 top-1.5 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums">
+                    {Math.round(activeBox.w * 100)}% × {Math.round(activeBox.h * 100)}%
+                  </span>
+                </div>
               )}
 
               {/* Remaining detected boxes rendered as circular Camera icons directly on the image */}
@@ -491,7 +502,7 @@ export function MatchingSearchModal({
                         left: `${cx}%`,
                         top: `${cy}%`,
                       }}
-                      className="absolute z-10 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-[#E04322] bg-white/95 text-[#E04322] shadow-lg transition-transform hover:scale-110 disabled:pointer-events-none"
+                      className="absolute z-10 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-[#EE4D2D] bg-white/95 text-[#EE4D2D] shadow-lg transition-transform hover:scale-110 disabled:pointer-events-none"
                     >
                       <Camera className="h-4 w-4" />
                     </button>
@@ -506,7 +517,7 @@ export function MatchingSearchModal({
                 >
                   <span className="inline-flex items-center gap-1.5 rounded-full bg-slate-900/85 px-3 py-1 text-[11.5px] font-medium text-white shadow">
                     <LoaderCircle className="h-3.5 w-3.5 animate-spin text-brand" />
-                    {detectMut.isPending ? 'Đang bắt khung vật thể...' : 'Đang tìm sản phẩm...'}
+                    {detectMut.isPending ? 'Đang nhận diện sản phẩm...' : 'Đang tìm...'}
                   </span>
                 </div>
               )}
@@ -526,42 +537,107 @@ export function MatchingSearchModal({
               </div>
             )}
 
-            {/* TikTok source image thumbnail strip (up to 9 images) */}
-            {images.length > 1 && (
+            {/* Horizontal Multi-Image Thumbnail Strip (up to 9 images) */}
+            {images.length > 0 && (
               <div
                 className={cn(
-                  'flex flex-wrap gap-1.5',
+                  'flex gap-2 overflow-x-auto pb-1',
                   isStageLocked && 'pointer-events-none opacity-60'
                 )}
               >
-                {images.map((url, idx) => (
-                  <button
-                    key={url + idx}
-                    type="button"
-                    disabled={isStageLocked}
-                    onClick={() => setImageIndex(idx)}
-                    className={cn(
-                      'h-11 w-11 overflow-hidden rounded-lg border-2',
-                      idx === imageIndex ? 'border-brand' : 'border-line'
-                    )}
-                  >
-                    <MediaThumb src={url} alt={`Ảnh ${idx + 1}`} className="h-full w-full" />
-                  </button>
-                ))}
+                {images.map((url, idx) => {
+                  const active = idx === imageIndex
+                  return (
+                    <button
+                      key={`${url}-${idx}`}
+                      type="button"
+                      disabled={isStageLocked}
+                      onClick={() => setImageIndex(idx)}
+                      className={cn(
+                        'relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border-2 transition-all',
+                        active
+                          ? 'border-brand ring-2 ring-brand/20'
+                          : 'border-line opacity-80 hover:opacity-100'
+                      )}
+                    >
+                      <img
+                        src={url}
+                        alt={`Ảnh ${idx + 1}`}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                      <span className="absolute bottom-0.5 right-0.5 rounded bg-black/70 px-1 font-mono text-[9.5px] text-white">
+                        {idx + 1}
+                      </span>
+                    </button>
+                  )
+                })}
               </div>
             )}
 
-            <div className="flex flex-col gap-2.5 rounded-xl border border-line bg-surface-subtle/50 p-3">
-              <SegmentedControl
-                value={mode}
-                onChange={setMode}
-                options={[
-                  { value: 'image', label: 'Ảnh' },
-                  { value: 'hybrid', label: 'Kết hợp' },
-                  { value: 'text', label: 'Từ khóa' },
-                ]}
-              />
+            {/* Exact 2 Frame Mode Buttons (Tự bắt khung & Full ảnh) + Làm mới ảnh */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div
+                className={cn(
+                  'inline-flex items-center gap-1.5',
+                  isStageLocked && 'pointer-events-none opacity-60'
+                )}
+              >
+                <Button
+                  size="sm"
+                  data-testid="frame-mode-auto"
+                  variant={frameMode === 'auto' ? 'primary' : 'secondary'}
+                  disabled={isStageLocked}
+                  onClick={() => handleSwitchFrameMode('auto')}
+                >
+                  <Scan className="h-3.5 w-3.5" /> Tự chọn vùng
+                </Button>
+                <Button
+                  size="sm"
+                  data-testid="frame-mode-full"
+                  variant={frameMode === 'full' ? 'primary' : 'secondary'}
+                  disabled={isStageLocked}
+                  onClick={() => handleSwitchFrameMode('full')}
+                >
+                  <Maximize2 className="h-3.5 w-3.5" /> Cả ảnh
+                </Button>
+              </div>
 
+              <button
+                type="button"
+                data-testid="refresh-product-media-btn"
+                disabled={refreshMediaMut.isPending || isStageLocked}
+                onClick={() => void handleRefreshMedia()}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-line bg-surface px-2.5 text-[12px] font-medium text-ink-secondary transition-colors hover:border-brand/40 hover:text-brand disabled:opacity-50"
+                title="Lấy lại ảnh sản phẩm từ video TikTok gốc"
+              >
+                <RefreshCw className={cn('h-3 w-3', refreshMediaMut.isPending && 'animate-spin')} />
+                Làm mới ảnh
+              </button>
+            </div>
+
+            <p className="text-[11.5px] leading-relaxed text-ink-muted">
+              Bấm biểu tượng máy ảnh để tìm vật thể khác, hoặc chọn ảnh bên trên ({images.length} ảnh).
+            </p>
+          </div>
+
+          {/* RIGHT COLUMN: Flush Search Bar, Filter/Sort Sub-bar, Spacious 3-Column Product Card Grid */}
+          <div className="flex min-h-0 min-w-0 flex-col bg-surface lg:overflow-hidden">
+            {/* Search Controls Bar */}
+            <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line-subtle px-5 py-3.5">
+              <Select
+                aria-label="Chế độ tìm kiếm"
+                value={mode}
+                onChange={(e) => {
+                  modeTouchedRef.current = true
+                  setMode(e.target.value as ModalSearchMode)
+                }}
+                className="w-40 shrink-0"
+              >
+                <option value="hybrid">Ảnh + Từ khóa</option>
+                <option value="image">Chỉ ảnh</option>
+                <option value="text">Chỉ từ khóa</option>
+              </Select>
               <Input
                 aria-label="Từ khóa tìm sản phẩm Shopee"
                 value={keyword}
@@ -572,153 +648,255 @@ export function MatchingSearchModal({
                     void runSearch()
                   }
                 }}
-                placeholder="Nhập tên / từ khóa sản phẩm Shopee..."
+                placeholder="Nhập từ khóa tìm kiếm sản phẩm trên Shopee..."
+                className="min-w-[200px] flex-1"
               />
-
               <Button
                 variant="primary"
                 loading={searchMut.isPending}
                 disabled={isStageLocked}
                 onClick={() => void runSearch()}
               >
-                {mode === 'image' ? (
-                  <ImageIcon className="h-4 w-4" />
-                ) : mode === 'text' ? (
-                  <Type className="h-4 w-4" />
-                ) : (
-                  <Sparkles className="h-4 w-4" />
-                )}
-                Tìm trên Shopee
+                <Search className="h-3.5 w-3.5" /> Tìm trên Shopee
               </Button>
             </div>
-          </div>
 
-          {/* Right: Candidates Grid + AI Studio Filters */}
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[13px] font-semibold text-ink">
-                Kết quả tìm thấy ({visibleCandidates.length})
-              </span>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] font-medium text-ink-secondary">
-                  <input
-                    type="checkbox"
-                    checked={hideZeroComm}
-                    onChange={(e) => setHideZeroComm(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-line text-brand focus:ring-brand"
-                  />
+            {/* Result Count + Hide 0% Commission + Wide Segmented Sort Sub-bar */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line-subtle bg-surface-subtle/40 px-5 py-2.5">
+              <div className="flex flex-wrap items-center gap-4 text-[12.5px]">
+                <span className="font-mono font-semibold text-ink tabular-nums">
+                  {visibleCandidates.length} sản phẩm
+                </span>
+                {lastCached && (
+                  <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                    Đã lưu sẵn
+                  </span>
+                )}
+                <label className="inline-flex cursor-pointer items-center gap-2 text-ink-secondary select-none">
+                  <Checkbox checked={hideZeroComm} onChange={setHideZeroComm} />
                   <span>Ẩn HH 0%</span>
                 </label>
-                <Select
-                  aria-label="Sắp xếp kết quả"
-                  className="h-8 w-[145px] text-[12px]"
-                  value={candSort}
-                  onChange={(e) => setCandSort(e.target.value as CandidateSort)}
-                >
-                  <option value="relevant">Liên quan nhất</option>
-                  <option value="commission">Hoa hồng cao</option>
-                  <option value="sold">Bán chạy</option>
-                </Select>
               </div>
+
+              <SegmentedControl
+                value={candSort}
+                onChange={setCandSort}
+                options={[
+                  { value: 'relevant', label: 'Liên quan nhất' },
+                  { value: 'commission', label: 'Hoa hồng cao' },
+                  { value: 'sold', label: 'Bán chạy' },
+                ]}
+              />
             </div>
 
-            {visibleCandidates.length === 0 ? (
-              <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-line py-12 text-center">
-                <Search className="mb-2 h-6 w-6 text-ink-faint" />
-                <div className="text-[13.5px] font-semibold text-ink">Chưa có kết quả phù hợp</div>
-                <p className="mt-1 max-w-sm text-[12.5px] text-ink-muted">
-                  Chọn biểu tượng máy ảnh trên vật thể hoặc nhập từ khóa rồi bấm{' '}
-                  <strong>Tìm trên Shopee</strong>.
-                </p>
-              </div>
-            ) : (
-              <div className="grid max-h-[500px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 xl:grid-cols-3">
-                {visibleCandidates.map((cand) => {
-                  const key = itemKey(cand)
-                  const isSelected = Boolean(selectedMap[key])
-                  const isDisabled = !isSelected && atLimit
-                  return (
-                    <div
-                      key={key}
-                      role="button"
-                      tabIndex={0}
-                      aria-disabled={isDisabled}
-                      aria-pressed={isSelected}
-                      data-testid={`candidate-${String(cand.item_id)}`}
-                      onClick={() => !isDisabled && toggleSelectCandidate(cand)}
-                      onKeyDown={(e) => {
-                        if ((e.key === 'Enter' || e.key === ' ') && !isDisabled) {
-                          e.preventDefault()
-                          toggleSelectCandidate(cand)
-                        }
-                      }}
-                      className={cn(
-                        'relative flex cursor-pointer flex-col gap-2 rounded-xl border p-2.5 text-left transition-all',
-                        isSelected
-                          ? 'border-brand bg-brand-soft/35 ring-1 ring-brand/30'
-                          : 'border-line bg-surface hover:border-line-strong',
-                        isDisabled && 'cursor-not-allowed opacity-50'
-                      )}
-                    >
-                      <div className="relative aspect-square w-full overflow-hidden rounded-lg border border-line bg-surface-subtle">
-                        <MediaThumb
-                          src={cand.image_url}
-                          alt={cand.title}
-                          className="h-full w-full"
-                        />
-                        {isSelected && (
-                          <span className="absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-brand text-white shadow">
-                            <Check className="h-3 w-3" />
-                          </span>
+            {/* 3-Column Visual Product Card Grid (1:1 V2 :5178) */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+              {visibleCandidates.length === 0 ? (
+                <EmptyState
+                  icon={<ShoppingBag className="h-5 w-5" />}
+                  title="Không có sản phẩm gợi ý nào khớp bộ lọc"
+                  detail={
+                    hideZeroComm
+                      ? 'Thử bỏ chọn "Ẩn HH 0%" hoặc bấm "Tìm trên Shopee" để tải thêm kết quả.'
+                      : 'Bấm biểu tượng máy ảnh trên vật thể hoặc bấm "Tìm trên Shopee" để quét sản phẩm.'
+                  }
+                />
+              ) : (
+                <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
+                  {visibleCandidates.map((cand) => {
+                    const key = itemKey(cand)
+                    const isSelected = Boolean(selectedMap[key])
+                    const isDisabled = !isSelected && atLimit
+                    const confPct = Math.round(
+                      cand.confidence <= 1 ? cand.confidence * 100 : cand.confidence
+                    )
+                    const galleryCount =
+                      Array.isArray(cand.images) && cand.images.length > 0 ? cand.images.length : 1
+                    const safeShopeeLink = safeExternalHttpUrl(
+                      cand.offer_link ||
+                        (cand.shop_id && cand.item_id
+                          ? `https://shopee.vn/product/${cand.shop_id}/${cand.item_id}`
+                          : '')
+                    )
+
+                    return (
+                      <div
+                        key={key}
+                        role="button"
+                        tabIndex={0}
+                        aria-disabled={isDisabled}
+                        aria-pressed={isSelected}
+                        data-testid={`candidate-${String(cand.item_id)}`}
+                        onClick={() => !isDisabled && toggleSelectCandidate(cand)}
+                        onKeyDown={(e) => {
+                          if ((e.key === 'Enter' || e.key === ' ') && !isDisabled) {
+                            e.preventDefault()
+                            toggleSelectCandidate(cand)
+                          }
+                        }}
+                        className={cn(
+                          'group flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-surface transition-all',
+                          isSelected
+                            ? 'border-brand ring-2 ring-brand/20'
+                            : isDisabled
+                              ? 'cursor-not-allowed border-line opacity-65'
+                              : 'border-line hover:border-line-strong'
                         )}
-                        {onOpenCompare && (
+                      >
+                        {/* Card Image */}
+                        <div className="relative aspect-square w-full overflow-hidden bg-surface-subtle">
+                          <img
+                            src={cand.image_url}
+                            alt={cand.title}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                          />
+
+                          {/* Top-right Multi-Select Checkbox */}
                           <button
                             type="button"
-                            data-testid={`candidate-compare-${String(cand.item_id)}`}
+                            aria-label="Chọn sản phẩm Shopee"
                             onClick={(e) => {
                               e.stopPropagation()
-                              onOpenCompare({
-                                row,
-                                candidate: cand,
-                                candidates: visibleCandidates,
-                              })
+                              if (!isDisabled) toggleSelectCandidate(cand)
                             }}
-                            className="absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-md border border-line bg-white/95 px-2 py-0.5 text-[11px] font-semibold text-ink shadow-sm hover:border-brand hover:text-brand"
+                            className={cn(
+                              'absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md border shadow-sm transition-colors',
+                              isSelected
+                                ? 'border-brand bg-brand text-white'
+                                : 'border-white/80 bg-white/90 text-transparent hover:border-brand'
+                            )}
                           >
-                            <ZoomIn className="h-3 w-3" />
-                            Soi
+                            <Check className="h-3.5 w-3.5" />
                           </button>
-                        )}
-                      </div>
 
-                      <div className="min-w-0 flex-1">
-                        <div className="line-clamp-2 text-[12px] font-medium leading-snug text-ink">
-                          {cand.title}
+                          {/* Bottom-left Image Counter */}
+                          <span className="absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-white tabular-nums">
+                            1/{galleryCount}
+                          </span>
+
+                          {/* Bottom-right Side-by-Side Comparison Trigger (1:1 V2 circular ZoomIn) */}
+                          {onOpenCompare && (
+                            <button
+                              type="button"
+                              data-testid={`candidate-compare-${String(cand.item_id)}`}
+                              title="Soi & so sánh ảnh 2 bên TikTok và Shopee"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onOpenCompare({
+                                  row,
+                                  candidate: cand,
+                                  candidates: visibleCandidates,
+                                })
+                              }}
+                              className="absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-white transition-colors hover:bg-black/85"
+                            >
+                              <ZoomIn className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[12px]">
-                          <span className="font-mono font-bold text-brand tabular-nums">
-                            {fmtVndFull(cand.price_vnd)}
-                          </span>
-                          <span className="inline-flex items-center gap-0.5 font-mono text-[11.5px] font-semibold text-emerald-700">
-                            <Percent className="h-3 w-3" />
-                            {cand.comm_rate.toFixed(1)}%
-                          </span>
-                        </div>
-                        <div className="mt-1 flex items-center justify-between text-[11px] text-ink-muted">
-                          <span className="inline-flex items-center gap-1">
-                            <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
-                            {cand.rating_star.toFixed(1)} · Bán {fmtCompact(cand.sold_count)}
-                          </span>
+
+                        {/* Card Meta */}
+                        <div className="flex flex-1 flex-col justify-between gap-2 p-3">
+                          <div className="line-clamp-2 text-[12.5px] font-semibold leading-snug text-ink">
+                            {cand.title}
+                          </div>
+
+                          <div className="space-y-1.5 font-mono tabular-nums">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[14px] font-bold text-[#EE4D2D]">
+                                {fmtVndFull(cand.price_vnd)}
+                              </span>
+                              <span
+                                className={cn(
+                                  'text-[12px] font-semibold',
+                                  cand.comm_rate > 0 ? 'text-emerald-700' : 'text-ink-faint'
+                                )}
+                              >
+                                HH {cand.comm_rate.toFixed(1)}%
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 border-t border-line-subtle pt-1.5 text-[11.5px] text-ink-muted">
+                              <span>Bán {fmtCompact(cand.sold_count)}</span>
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold text-blue-700">{confPct}%</span>
+                                {safeShopeeLink && (
+                                  <a
+                                    href={safeShopeeLink}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => e.stopPropagation()}
+                                    title="Mở trang sản phẩm Shopee"
+                                    className="text-ink-muted hover:text-brand"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
+                    )
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
-      )}
-    </Dialog>
+
+        {/* Modal Footer (1:1 V2 :5178) */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line bg-surface-subtle/50 px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-4 text-[13px]">
+            {onRejectRow && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await onRejectRow(row)
+                  onClose()
+                }}
+                className="inline-flex items-center gap-1.5 font-medium text-red-600 hover:text-red-700"
+              >
+                <Ban className="h-3.5 w-3.5" /> Bỏ qua
+              </button>
+            )}
+            <span className="text-ink-secondary">
+              Đã chọn{' '}
+              <strong
+                className={cn('font-mono tabular-nums', atLimit ? 'text-brand' : 'text-ink')}
+              >
+                {selectedList.length}/{MAX_SELECTED_SHOPEE}
+              </strong>{' '}
+              sản phẩm Shopee
+            </span>
+            {(atLimit || Boolean(limitWarning)) && (
+              <span
+                role="alert"
+                data-testid="max-5-warning"
+                className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[12px] font-medium text-amber-800"
+              >
+                <AlertTriangle className="h-3.5 w-3.5" />{' '}
+                {limitWarning || 'Tối đa 5 sản phẩm Shopee cho mỗi sản phẩm TikTok'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Button variant="secondary" onClick={onClose}>
+              Đóng
+            </Button>
+            <Button
+              variant="primary"
+              loading={saveMut.isPending}
+              onClick={() => void handleSaveMatches()}
+            >
+              <Check className="h-3.5 w-3.5" /> Lưu sản phẩm đã chọn
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body
   )
 }

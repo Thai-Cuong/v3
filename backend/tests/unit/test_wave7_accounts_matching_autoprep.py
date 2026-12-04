@@ -656,3 +656,70 @@ async def test_w7_5_auto_prepare_on_confirm_cdn_expired_retry_and_unconfirmed_sk
         app.state.tunnel_hub = None
         app.state.tiktok_crawler = None
         app.state.auto_prepare_manager = None
+
+
+async def test_s0_2_channel_handle_extraction_validation_and_empty_crawl_failed(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+    create_verified_user: UserFactory,
+) -> None:
+    user_a, token_a, _ = await create_verified_user(email="s0_2_channels@test.local", plan_code="vip1")
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+
+    # 1. Accented/spaced handle WITH valid TikTok source_url -> auto-extracts @handle & preserves display_name
+    r_extract = await async_client.post(
+        "/api/v3/channels",
+        headers=headers_a,
+        json={
+            "handle": "Mỹ Phẩm Chính Hãng",
+            "source_url": "https://www.tiktok.com/@mypham.chinhhang_vn?lang=vi-VN",
+        },
+    )
+    assert r_extract.status_code == 201, r_extract.text
+    ch_extracted = r_extract.json()
+    assert ch_extracted["handle"] == "mypham.chinhhang_vn"
+    assert ch_extracted["display_name"] == "Mỹ Phẩm Chính Hãng"
+
+    # 2. Invalid handle WITHOUT TikTok source_url -> 422 Vietnamese validation error
+    r_bad = await async_client.post(
+        "/api/v3/channels",
+        headers=headers_a,
+        json={"handle": "Kênh Sai Có Dấu"},
+    )
+    assert r_bad.status_code == 422
+    assert "không hợp lệ" in r_bad.json()["error"]["message"]
+
+    # 3. Crawl non-existent / 0-video channel -> sets crawl_status="FAILED" & clear Vietnamese crawl_error
+    class _EmptyEmbedCrawler(TiktokCrawlerService):
+        async def fetch_embed_channel_info(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "http_status": 200,
+                "handle": "mypham.chinhhang_vn",
+                "user_info": {},
+                "first_video_id": "",
+                "video_ids": [],
+                "set_cookies": [],
+                "cookies": {},
+            }
+
+    app.state.tiktok_crawler = _EmptyEmbedCrawler()
+    try:
+        r_crawl = await async_client.post(
+            f"/api/v3/channels/{ch_extracted['id']}/crawl",
+            headers=headers_a,
+            json={},
+        )
+        assert r_crawl.status_code == 200, r_crawl.text
+        crawl_data = r_crawl.json()
+        assert crawl_data["crawl_status"] == "FAILED"
+        assert "Không tìm thấy kênh TikTok @mypham.chinhhang_vn" in crawl_data["crawl_error"]
+
+        db_session.expire_all()
+        async with with_tenant_tx(db_session, user_a.id):
+            db_ch = await db_session.get(TiktokChannel, uuid.UUID(ch_extracted["id"]))
+            assert db_ch is not None
+            assert db_ch.crawl_status == "FAILED"
+            assert "Không tìm thấy kênh TikTok @mypham.chinhhang_vn" in db_ch.crawl_error
+    finally:
+        app.state.tiktok_crawler = None
+

@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-ChannelCrawlStatus = Literal["IDLE", "CRAWLING", "COMPLETED", "ERROR"]
+ChannelCrawlStatus = Literal["IDLE", "CRAWLING", "COMPLETED", "FAILED", "ERROR"]
 
 
 class ChannelItem(BaseModel):
@@ -23,10 +23,13 @@ class ChannelItem(BaseModel):
     heart_count: int = 0
     profile_video_count: int = 0
     video_count_saved: int = 0
-    max_videos: int = 50
+    ec_video_count: int = 0
+    product_count: int = 0
+    downloaded_video_count: int = 0
+    max_videos: int = 30
     only_with_products: bool | None = None
     min_views: int | None = None
-    effective_only_with_products: bool = False
+    effective_only_with_products: bool = True
     effective_min_views: int = 0
     crawl_status: str = "IDLE"
     crawl_error: str = ""
@@ -46,7 +49,7 @@ class ChannelListResponse(BaseModel):
     active_count: int = 0
     max_tiktok_channels: int = 3
     plan_expired: bool = False
-    default_only_with_products: bool = False
+    default_only_with_products: bool = True
     default_min_views: int = 0
 
 
@@ -54,7 +57,7 @@ class CreateChannelRequest(BaseModel):
     handle: str = Field(..., min_length=1, max_length=255)
     source_url: str = Field(default="", max_length=512)
     display_name: str = Field(default="", max_length=255)
-    max_videos: int = Field(default=50, ge=1, le=500)
+    max_videos: int = Field(default=30, ge=1, le=500)
     only_with_products: bool | None = None
     min_views: int | None = Field(default=None, ge=0, le=2_000_000_000)
     notes: str = Field(default="", max_length=1000)
@@ -70,7 +73,7 @@ class UpdateChannelRequest(BaseModel):
 
 class BulkImportChannelsRequest(BaseModel):
     handles: list[str] = Field(..., min_length=1, max_length=100)
-    max_videos: int = Field(default=50, ge=1, le=500)
+    max_videos: int = Field(default=30, ge=1, le=500)
     only_with_products: bool | None = None
     min_views: int | None = Field(default=None, ge=0, le=2_000_000_000)
 
@@ -123,6 +126,8 @@ class CrawlChannelResponse(BaseModel):
     channel_id: str
     handle: str
     sec_uid: str = ""
+    crawl_status: str = "COMPLETED"
+    crawl_error: str = ""
     requests_made: int = 0
     total_fetched: int = 0
     new_videos: int = 0

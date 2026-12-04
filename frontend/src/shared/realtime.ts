@@ -16,7 +16,7 @@ const EVENT_TO_QUERY_KEYS: Record<string, readonly (readonly string[])[]> = {
   'matching.updated': [['matching'], ['dashboard']],
   'mix.progress': [['studio', 'videos'], ['publishing']],
   'pipeline.progress': [['library'], ['studio', 'videos'], ['publishing']],
-  'publish.progress': [['publishing'], ['accounts'], ['dashboard']],
+  'publish.progress': [['publishing'], ['accounts'], ['dashboard'], ['auth']],
   'account.updated': [['accounts'], ['dashboard']],
   'quota.updated': [['auth'], ['dashboard']],
   'event.logged': [['events']],
@@ -27,6 +27,8 @@ const PROGRESS_EVENTS_WITH_INTERMEDIATE_STATES = new Set([
   'download.progress',
   'mix.progress',
   'pipeline.progress',
+  'matching.updated',
+  'task.progress',
 ])
 
 const INTERMEDIATE_PROGRESS_STATUSES = new Set([
@@ -38,7 +40,20 @@ const INTERMEDIATE_PROGRESS_STATUSES = new Set([
   'MIXING',
 ])
 
-const IMMEDIATE_REALTIME_PREFIXES = new Set(['desktop'])
+const TERMINAL_PUBLISH_STATUSES = new Set([
+  'PUBLISHED',
+  'DRYRUN_OK',
+  'FAILED',
+  'ERROR',
+  'OUTCOME_UNKNOWN',
+  'RETRY_WAIT',
+  'CANCELLED',
+  'DONE',
+])
+
+const WS_KEEPALIVE_INTERVAL_MS = 25_000
+
+const IMMEDIATE_REALTIME_PREFIXES = new Set(['desktop', 'events'])
 
 export const REALTIME_INVALIDATE_DEBOUNCE_MS = 250
 export const REALTIME_RECENT_FETCH_GUARD_MS = 1500
@@ -59,6 +74,7 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
     let connecting = false
     let ws: WebSocket | null = null
     let timer: number | undefined
+    let pingTimer: number | undefined
     let backoffMs = 2000
     const pendingKeys = new Map<string, readonly string[]>()
     let invalidateTimer: number | undefined
@@ -97,11 +113,13 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
       }
       if (eventType === 'publish.progress') {
         const rawStatus = typeof payload?.status === 'string' ? payload.status.toUpperCase() : ''
-        if (
-          INTERMEDIATE_PROGRESS_STATUSES.has(rawStatus) ||
-          (typeof payload?.progress === 'number' && payload.progress < 95)
-        ) {
-          return
+        if (!TERMINAL_PUBLISH_STATUSES.has(rawStatus)) {
+          if (
+            INTERMEDIATE_PROGRESS_STATUSES.has(rawStatus) ||
+            (typeof payload?.progress === 'number' && payload.progress < 95)
+          ) {
+            return
+          }
         }
       }
       const queryKeys = EVENT_TO_QUERY_KEYS[eventType]
@@ -119,6 +137,13 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
       if (timer !== undefined) {
         window.clearTimeout(timer)
         timer = undefined
+      }
+    }
+
+    const clearPingTimer = () => {
+      if (pingTimer !== undefined) {
+        window.clearInterval(pingTimer)
+        pingTimer = undefined
       }
     }
 
@@ -170,6 +195,16 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
 
         sock.onopen = () => {
           backoffMs = 2000
+          clearPingTimer()
+          pingTimer = window.setInterval(() => {
+            if (ws === sock && sock.readyState === WebSocket.OPEN) {
+              try {
+                sock.send('ping')
+              } catch {
+                // ignore send race during close
+              }
+            }
+          }, WS_KEEPALIVE_INTERVAL_MS)
         }
         sock.onmessage = (e) => {
           try {
@@ -181,7 +216,10 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
           }
         }
         sock.onclose = () => {
-          if (ws === sock) ws = null
+          if (ws === sock) {
+            ws = null
+            clearPingTimer()
+          }
           if (stopped || document.hidden) return
           const shortLived = Date.now() - openedAt < 5000
           if (shortLived) {
@@ -218,6 +256,7 @@ export function useRealtime(enabled: boolean, onEvent?: (ev: RealtimeEvent) => v
       stopped = true
       document.removeEventListener('visibilitychange', onVisibility)
       clearTimer()
+      clearPingTimer()
       if (invalidateTimer !== undefined) {
         window.clearTimeout(invalidateTimer)
         invalidateTimer = undefined

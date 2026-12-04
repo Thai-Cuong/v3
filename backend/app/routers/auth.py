@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-import ipaddress
+import inspect
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -19,7 +19,7 @@ from app.core.database import (
 )
 from app.core.errors import AppError, ErrorCode
 from app.core.mailer import send_email_otp
-from app.core.quota import quota_guard
+from app.core.quota import extract_plan_duration_days, quota_guard
 from app.core.redis_client import enforce_rate_limit, get_redis_queue
 from app.core.security import (
     REFRESH_COOKIE_NAME,
@@ -34,7 +34,14 @@ from app.core.security import (
     sha256_hex,
     verify_password_async,
 )
-from app.models.auth import EmailToken, User, UserSession
+from app.core.security_guard import (
+    is_token_revoked,
+    resolve_client_ip,
+    revoke_all_user_tokens,
+    revoke_jti,
+)
+from app.models.auth import EmailToken, Plan, User, UserSession
+from app.models.publishing import ActivityEvent
 from app.schemas.auth import (
     AuthTokenResponse,
     ChangePasswordRequest,
@@ -51,74 +58,16 @@ from app.schemas.auth import (
     VerifyEmailRequest,
     WsTicketResponse,
 )
+from app.services.activity_log import emit_event_logged, log_activity
+from app.services.realtime_hub import get_realtime_hub
+from app.services.tunnel_hub import get_tunnel_hub
 
 router = APIRouter(prefix="/api/v3/auth", tags=["auth"])
 
 
-def _parse_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    cleaned = raw.strip()
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1]
-    if "%" in cleaned:
-        cleaned = cleaned.split("%", 1)[0]
-    try:
-        addr = ipaddress.ip_address(cleaned)
-    except ValueError:
-        return None
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped
-    return addr
-
-
-def _is_trusted_proxy(ip_str: str, trusted_raw: str) -> bool:
-    addr = _parse_ip(ip_str)
-    if addr is None:
-        return False
-    for entry in trusted_raw.split(","):
-        token = entry.strip()
-        if not token:
-            continue
-        try:
-            if "/" in token:
-                net = ipaddress.ip_network(token, strict=False)
-                if addr.version == net.version and addr in net:
-                    return True
-            else:
-                trusted_addr = _parse_ip(token)
-                if trusted_addr is not None and addr == trusted_addr:
-                    return True
-        except ValueError:
-            continue
-    return False
-
-
 def _client_ip(request: Request, settings: Settings | None = None) -> str:
-    """Resolve client IP safely: trust XFF only when direct peer is a configured trusted proxy,
-    selecting the right-most untrusted hop to defeat client-spoofed `X-Forwarded-For[0]`.
-    """
-    peer_ip = (request.client.host if request.client and request.client.host else "").strip()
-    if not peer_ip:
-        return "127.0.0.1"
-
-    cfg = settings or get_settings()
-    trusted_raw = cfg.trusted_proxy_ips
-    if not _is_trusted_proxy(peer_ip, trusted_raw):
-        return peer_ip[:64]
-
-    forwarded = request.headers.get("X-Forwarded-For", "").strip()
-    if forwarded:
-        hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
-        for hop in reversed(hops):
-            if not _is_trusted_proxy(hop, trusted_raw):
-                return hop[:64]
-        if hops:
-            return hops[0][:64]
-
-    real_ip = request.headers.get("X-Real-IP", "").strip()
-    if real_ip and _parse_ip(real_ip) is not None:
-        return real_ip[:64]
-
-    return peer_ip[:64]
+    """Resolve client IP via shared hardened security_guard helper (validates XFF hops with _parse_ip)."""
+    return resolve_client_ip(request, settings=settings)
 
 
 def _otp_token_hash(token_id: uuid.UUID, otp_code: str) -> str:
@@ -172,6 +121,34 @@ async def _clear_otp_verify_rate_limit(purpose: str, email: str, ip: str, settin
     await redis_q.delete(settings.prefixed_key(f"rl:{key_prefix}:{email}:{ip}"))
 
 
+async def _disconnect_user_ws(
+    request: Request,
+    user_id: uuid.UUID,
+    *,
+    include_desktop: bool = True,
+    code: int = 4003,
+    reason: str = "Account suspended",
+) -> None:
+    seen: set[int] = set()
+    candidates: list[object] = []
+    if include_desktop:
+        candidates.extend([getattr(request.app.state, "tunnel_hub", None), get_tunnel_hub()])
+    candidates.extend([getattr(request.app.state, "realtime_hub", None), get_realtime_hub()])
+    for hub in candidates:
+        if hub is None or id(hub) in seen:
+            continue
+        seen.add(id(hub))
+        fn = getattr(hub, "disconnect_user", None)
+        if callable(fn):
+            sig = inspect.signature(fn)
+            if "code" in sig.parameters and "reason" in sig.parameters:
+                res = fn(user_id, code=code, reason=reason)
+            else:
+                res = fn(user_id)
+            if inspect.isawaitable(res):
+                await res
+
+
 async def get_current_user(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_db_session),
@@ -180,24 +157,30 @@ async def get_current_user(
         raise AppError(
             status_code=401,
             code=ErrorCode.UNAUTHORIZED,
-            message="Thiếu token xác thực (Authorization Bearer).",
+            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
     raw_token = authorization[7:].strip()
     if not raw_token:
         raise AppError(
             status_code=401,
             code=ErrorCode.UNAUTHORIZED,
-            message="Token xác thực không hợp lệ.",
+            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
     payload = decode_access_token(raw_token)
+    if await is_token_revoked(payload):
+        raise AppError(
+            status_code=401,
+            code=ErrorCode.TOKEN_REVOKED,
+            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+        )
     try:
         user_id = uuid.UUID(str(payload["sub"]))
     except (KeyError, ValueError) as exc:
         raise AppError(
             status_code=401,
             code=ErrorCode.UNAUTHORIZED,
-            message="Token xác thực chứa định danh không hợp lệ.",
+            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         ) from exc
 
     was_in_tx = session.in_transaction()
@@ -217,13 +200,13 @@ async def get_current_user(
         raise AppError(
             status_code=403,
             code=ErrorCode.ACCOUNT_SUSPENDED,
-            message="Tài khoản đã bị tạm khóa bởi quản trị viên.",
+            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
         )
     if not user.email_verified:
         raise AppError(
             status_code=403,
             code=ErrorCode.EMAIL_NOT_VERIFIED,
-            message="Vui lòng xác nhận địa chỉ email trước khi sử dụng.",
+            message="Tài khoản chưa xác nhận email. Vui lòng nhập mã xác nhận để kích hoạt.",
         )
     return user
 
@@ -233,7 +216,7 @@ async def require_admin(current_user: User = Depends(get_current_user)) -> User:
         raise AppError(
             status_code=403,
             code=ErrorCode.ADMIN_REQUIRED,
-            message="Bạn không có quyền quản trị viên để thực hiện thao tác này.",
+            message="Bạn không có quyền thực hiện thao tác này.",
         )
     return current_user
 
@@ -250,7 +233,7 @@ async def register(
         key=f"register:ip:{ip}",
         limit=5,
         window_seconds=3600,
-        message="Bạn đã đăng ký quá số lần cho phép trong 1 giờ. Vui lòng thử lại sau.",
+        message="Bạn đã gửi quá nhiều yêu cầu trong 1 giờ. Vui lòng thử lại sau.",
         settings=settings,
     )
 
@@ -260,8 +243,21 @@ async def register(
         raise AppError(
             status_code=409,
             code=ErrorCode.CONFLICT,
-            message="Địa chỉ email này đã được đăng ký.",
+            message="Email này đã được đăng ký. Vui lòng đăng nhập hoặc dùng email khác.",
         )
+
+    free_plan = await session.get(Plan, "free")
+    default_days = (
+        extract_plan_duration_days(getattr(free_plan, "extra_limits_json", None))
+        if free_plan is not None
+        else None
+    )
+    now_reg = datetime.now(UTC)
+    default_expires_at = (
+        now_reg + timedelta(days=default_days)
+        if default_days is not None and default_days > 0
+        else None
+    )
 
     user = User(
         email=email,
@@ -270,6 +266,7 @@ async def register(
         role="user",
         email_verified=False,
         plan_code="free",
+        plan_expires_at=default_expires_at,
     )
     session.add(user)
     await session.flush()
@@ -281,7 +278,7 @@ async def register(
         email=user.email,
         email_verified=user.email_verified,
         plan_code=user.plan_code,
-        message="Đăng ký thành công. Vui lòng kiểm tra email để nhập mã xác nhận OTP 6 số.",
+        message="Đăng ký thành công. Mã xác nhận đã được gửi đến email của bạn.",
     )
 
 
@@ -298,16 +295,20 @@ async def verify_email(
         key=f"verify_email:{email}:{ip}",
         limit=5,
         window_seconds=900,
-        message="Bạn đã thử xác nhận email quá nhiều lần. Vui lòng yêu cầu mã mới hoặc thử lại sau 15 phút.",
+        message="Bạn đã thử quá nhiều lần. Vui lòng yêu cầu mã mới hoặc thử lại sau 15 phút.",
         settings=settings,
     )
 
     user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if user is None:
-        raise AppError(status_code=400, code=ErrorCode.INVALID_TOKEN, message="Mã xác nhận không hợp lệ hoặc đã hết hạn.")
+        raise AppError(
+            status_code=400,
+            code=ErrorCode.INVALID_TOKEN,
+            message="Mã xác nhận không đúng hoặc đã hết hạn. Vui lòng yêu cầu mã mới.",
+        )
 
     if user.email_verified:
-        return MessageResponse(ok=True, message="Email đã được xác nhận trước đó.")
+        return MessageResponse(ok=True, message="Email đã được xác nhận trước đó. Bạn có thể đăng nhập ngay.")
 
     now = datetime.now(UTC)
     token = (
@@ -329,7 +330,7 @@ async def verify_email(
         raise AppError(
             status_code=400,
             code=ErrorCode.INVALID_TOKEN,
-            message="Mã xác nhận không hợp lệ, đã hết hạn hoặc đã bị hủy.",
+            message="Mã xác nhận không đúng hoặc đã hết hạn. Vui lòng yêu cầu mã mới.",
         )
 
     expected_hash = _otp_token_hash(token.id, payload.code)
@@ -340,13 +341,22 @@ async def verify_email(
             token.consumed_at = now
             invalidated = True
         await session.commit()
+        if invalidated:
+            await log_activity(
+                user.id,
+                area="auth",
+                level="WARNING",
+                action_status="OTP_LOCKED",
+                message="Nhập sai mã xác nhận email quá 5 lần — mã OTP đã bị hủy.",
+                response_code=400,
+            )
         raise AppError(
             status_code=400,
             code=ErrorCode.INVALID_TOKEN,
             message=(
-                "Nhập sai mã OTP quá 5 lần. Mã đã bị hủy, vui lòng yêu cầu gửi lại mã mới."
+                "Bạn đã nhập sai mã quá 5 lần. Vui lòng yêu cầu mã mới."
                 if invalidated
-                else "Mã xác nhận OTP không đúng."
+                else "Mã xác nhận không đúng."
             ),
             details={
                 "failed_attempts": token.failed_attempts,
@@ -359,7 +369,14 @@ async def verify_email(
     user.email_verified_at = now
     user.updated_at = now
     await session.commit()
-    return MessageResponse(ok=True, message="Xác nhận địa chỉ email thành công.")
+    await log_activity(
+        user.id,
+        area="auth",
+        level="SUCCESS",
+        action_status="EMAIL_VERIFIED",
+        message="Đã xác nhận địa chỉ email tài khoản thành công.",
+    )
+    return MessageResponse(ok=True, message="Xác nhận email thành công. Bạn có thể đăng nhập ngay.")
 
 
 @router.post("/resend-verification", response_model=MessageResponse)
@@ -371,23 +388,46 @@ async def resend_verification(
     settings = get_settings()
     email = normalize_email(str(payload.email))
     ip = _client_ip(request)
+
     await enforce_rate_limit(
-        key=f"resend_verify:email:{email}",
-        limit=1,
-        window_seconds=60,
-        message="Vui lòng đợi 60 giây trước khi yêu cầu gửi lại mã xác nhận.",
+        key=f"resend_verify:ip:{ip}",
+        limit=10,
+        window_seconds=3600,
+        message="Bạn đã gửi quá nhiều yêu cầu trong 1 giờ. Vui lòng thử lại sau.",
         settings=settings,
     )
 
     user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    if user is not None and not user.email_verified and not user.is_suspended:
-        await _issue_email_otp(session, user=user, purpose="verify_email", settings=settings)
-        await session.commit()
-        await _clear_otp_verify_rate_limit("verify_email", email, ip, settings)
+    if user is None:
+        raise AppError(
+            status_code=404,
+            code=ErrorCode.NOT_FOUND,
+            message="Email này chưa được đăng ký trong hệ thống.",
+        )
+    if user.is_suspended:
+        raise AppError(
+            status_code=403,
+            code=ErrorCode.ACCOUNT_SUSPENDED,
+            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
+        )
+    if user.email_verified:
+        return MessageResponse(ok=True, message="Email đã được xác nhận trước đó. Bạn có thể đăng nhập ngay.")
+
+    await enforce_rate_limit(
+        key=f"resend_verify:email:{email}",
+        limit=1,
+        window_seconds=60,
+        message="Vui lòng đợi 60 giây trước khi gửi lại mã xác nhận.",
+        settings=settings,
+    )
+
+    await _issue_email_otp(session, user=user, purpose="verify_email", settings=settings)
+    await session.commit()
+    await _clear_otp_verify_rate_limit("verify_email", email, ip, settings)
 
     return MessageResponse(
         ok=True,
-        message="Nếu tài khoản hợp lệ và chưa xác nhận email, mã xác nhận mới đã được gửi.",
+        message="Đã gửi mã xác nhận mới đến email của bạn.",
     )
 
 
@@ -400,6 +440,14 @@ async def login(
 ) -> AuthTokenResponse:
     settings = get_settings()
     email = normalize_email(str(payload.email))
+    ip = _client_ip(request)
+    await enforce_rate_limit(
+        key=f"login:ip:{ip}",
+        limit=30,
+        window_seconds=60,
+        message="Quá nhiều lần đăng nhập từ địa chỉ IP này. Vui lòng thử lại sau 1 phút.",
+        settings=settings,
+    )
     now = datetime.now(UTC)
 
     user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
@@ -414,34 +462,72 @@ async def login(
         raise AppError(
             status_code=403,
             code=ErrorCode.ACCOUNT_SUSPENDED,
-            message="Tài khoản đã bị tạm khóa bởi quản trị viên.",
+            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
         )
 
     if user.locked_until is not None and user.locked_until > now:
         raise AppError(
             status_code=429,
             code=ErrorCode.ACCOUNT_LOCKED,
-            message="Tài khoản đang bị tạm khóa 15 phút do nhập sai mật khẩu quá nhiều lần.",
+            message="Tài khoản bị tạm khóa 15 phút do nhập sai mật khẩu quá 5 lần.",
             details={"locked_until": user.locked_until.isoformat()},
         )
 
-    if user.locked_until is not None and user.locked_until <= now:
-        user.failed_login_count = 0
-        user.locked_until = None
+    user_id = user.id
+    pw_hash = user.password_hash
+    # Release read transaction & clear identity map BEFORE slow Argon2id verification so FOR UPDATE reads fresh DB state
+    await session.rollback()
 
-    if not await verify_password_async(user.password_hash, payload.password):
-        user.failed_login_count += 1
-        user.updated_at = now
-        if user.failed_login_count > settings.login_max_failed_attempts:
-            user.locked_until = now + timedelta(minutes=settings.login_lockout_minutes)
+    pw_ok = await verify_password_async(pw_hash, payload.password)
+    # Lock user row with FOR UPDATE + populate_existing so concurrent bursts cannot bypass lockout via stale cache
+    locked_user = (
+        await session.execute(
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if locked_user is None:
+        raise AppError(
+            status_code=401,
+            code=ErrorCode.INVALID_CREDENTIALS,
+            message="Email hoặc mật khẩu không đúng.",
+        )
+    now = datetime.now(UTC)
+    if locked_user.locked_until is not None and locked_user.locked_until > now:
+        await session.commit()
+        raise AppError(
+            status_code=429,
+            code=ErrorCode.ACCOUNT_LOCKED,
+            message="Tài khoản bị tạm khóa 15 phút do nhập sai mật khẩu quá 5 lần.",
+            details={"locked_until": locked_user.locked_until.isoformat()},
+        )
+    if locked_user.locked_until is not None and locked_user.locked_until <= now:
+        locked_user.failed_login_count = 0
+        locked_user.locked_until = None
+
+    if not pw_ok:
+        locked_user.failed_login_count += 1
+        locked_user.updated_at = now
+        if locked_user.failed_login_count > settings.login_max_failed_attempts:
+            locked_user.locked_until = now + timedelta(minutes=settings.login_lockout_minutes)
             await session.commit()
+            await log_activity(
+                locked_user.id,
+                area="auth",
+                level="WARNING",
+                action_status="ACCOUNT_LOCKED",
+                message=f"Tài khoản bị tạm khóa 15 phút do nhập sai mật khẩu quá 5 lần (IP: {ip}).",
+                response_code=429,
+            )
             raise AppError(
                 status_code=429,
                 code=ErrorCode.ACCOUNT_LOCKED,
-                message="Bạn đã nhập sai mật khẩu quá 5 lần. Tài khoản bị khóa tạm trong 15 phút.",
+                message="Tài khoản bị tạm khóa 15 phút do nhập sai mật khẩu quá 5 lần.",
                 details={
-                    "failed_login_count": user.failed_login_count,
-                    "locked_until": user.locked_until.isoformat(),
+                    "failed_login_count": locked_user.failed_login_count,
+                    "locked_until": locked_user.locked_until.isoformat(),
                 },
             )
         await session.commit()
@@ -449,25 +535,26 @@ async def login(
             status_code=401,
             code=ErrorCode.INVALID_CREDENTIALS,
             message="Email hoặc mật khẩu không đúng.",
-            details={"failed_login_count": user.failed_login_count},
+            details={"failed_login_count": locked_user.failed_login_count},
         )
 
-    if not user.email_verified:
+    if not locked_user.email_verified:
+        await session.commit()
         raise AppError(
             status_code=403,
             code=ErrorCode.EMAIL_NOT_VERIFIED,
-            message="Vui lòng xác nhận địa chỉ email trước khi đăng nhập.",
+            message="Tài khoản chưa xác nhận email. Vui lòng nhập mã xác nhận để kích hoạt.",
         )
 
-    user.failed_login_count = 0
-    user.locked_until = None
-    user.updated_at = now
+    locked_user.failed_login_count = 0
+    locked_user.locked_until = None
+    locked_user.updated_at = now
+    user = locked_user
     await session.commit()
 
     raw_refresh = generate_opaque_token(32)
     refresh_hash = sha256_hex(raw_refresh)
     user_agent = request.headers.get("User-Agent", "")[:300]
-    ip = _client_ip(request)
 
     async with with_tenant_tx(session, user.id):
         sess_row = UserSession(
@@ -484,6 +571,15 @@ async def login(
 
     if session.in_transaction():
         await session.commit()
+
+    await log_activity(
+        user.id,
+        area="auth",
+        level="INFO",
+        action_status="LOGIN",
+        message=f"Đăng nhập thành công từ IP {ip}.",
+        emit_ws=False,
+    )
 
     access_token = create_access_token(
         user_id=user.id,
@@ -510,11 +606,19 @@ async def refresh_session(
     session: AsyncSession = Depends(get_db_session),
 ) -> AuthTokenResponse:
     settings = get_settings()
+    ip = _client_ip(request)
+    await enforce_rate_limit(
+        key=f"refresh:ip:{ip}",
+        limit=60,
+        window_seconds=60,
+        message="Quá nhiều yêu cầu làm mới phiên. Vui lòng thử lại sau.",
+        settings=settings,
+    )
     if not svs_refresh:
         raise AppError(
             status_code=401,
             code=ErrorCode.UNAUTHORIZED,
-            message="Thiếu cookie làm mới phiên đăng nhập.",
+            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
     token_hash = sha256_hex(svs_refresh)
@@ -524,7 +628,7 @@ async def refresh_session(
         raise AppError(
             status_code=401,
             code=ErrorCode.UNAUTHORIZED,
-            message="Phiên làm mới không tồn tại hoặc đã hết hạn.",
+            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
     session_id, user_id = lookup
@@ -537,18 +641,19 @@ async def refresh_session(
         raise AppError(
             status_code=403,
             code=ErrorCode.ACCOUNT_SUSPENDED,
-            message="Tài khoản đã bị tạm khóa bởi quản trị viên.",
+            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
         )
     if not user.email_verified:
         clear_refresh_cookie(response, settings)
         raise AppError(
             status_code=403,
             code=ErrorCode.EMAIL_NOT_VERIFIED,
-            message="Tài khoản chưa xác nhận email.",
+            message="Tài khoản chưa xác nhận email. Vui lòng nhập mã xác nhận để kích hoạt.",
         )
 
     now = datetime.now(UTC)
     new_raw_refresh: str | None = None
+    reuse_detected = False
 
     async with with_tenant_tx(session, user.id):
         sess = (
@@ -564,7 +669,7 @@ async def refresh_session(
             raise AppError(
                 status_code=401,
                 code=ErrorCode.UNAUTHORIZED,
-                message="Phiên đăng nhập đã hết hạn.",
+                message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
             )
 
         # Logged-out / revoked session is permanently blocked
@@ -573,7 +678,7 @@ async def refresh_session(
             raise AppError(
                 status_code=401,
                 code=ErrorCode.UNAUTHORIZED,
-                message="Phiên đăng nhập đã bị thu hồi.",
+                message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
             )
 
         if sess.rotated_at is not None:
@@ -582,12 +687,28 @@ async def refresh_session(
                 # Multi-tab 5s grace window: return fresh access_token without issuing duplicate cookie
                 new_raw_refresh = None
             else:
-                clear_refresh_cookie(response, settings)
-                raise AppError(
-                    status_code=401,
-                    code=ErrorCode.UNAUTHORIZED,
-                    message="Refresh token đã được xoay vòng trước đó.",
+                # Wave 8 Pillar 3: Refresh Token Reuse Detection outside grace window ->
+                # revoke ALL sessions of this user and log a WARNING ActivityEvent.
+                reuse_detected = True
+                await session.execute(
+                    update(UserSession)
+                    .where(UserSession.user_id == user.id)
+                    .values(revoked_at=now, rotated_at=None)
                 )
+                session.add(
+                    ActivityEvent(
+                        user_id=user.id,
+                        level="WARNING",
+                        area="auth",
+                        action_status="REFRESH_TOKEN_REUSE",
+                        message=(
+                            "Phát hiện sử dụng lại refresh token đã xoay vòng ngoài cửa sổ an toàn. "
+                            "Hệ thống đã tự động thu hồi toàn bộ phiên đăng nhập để bảo vệ tài khoản."
+                        ),
+                        response_code=401,
+                    )
+                )
+                await session.flush()
         else:
             sess.rotated_at = now
             new_raw_refresh = generate_opaque_token(32)
@@ -605,6 +726,24 @@ async def refresh_session(
 
     if session.in_transaction():
         await session.commit()
+
+    if reuse_detected:
+        await emit_event_logged(
+            user.id,
+            area="auth",
+            level="WARNING",
+            action_status="REFRESH_TOKEN_REUSE",
+            realtime=getattr(request.app.state, "realtime_hub", None),
+        )
+        await revoke_all_user_tokens(user.id, settings=settings)
+        await _disconnect_user_ws(request, user.id)
+        clear_refresh_cookie(response, settings)
+        raise AppError(
+            status_code=401,
+            code=ErrorCode.UNAUTHORIZED,
+            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+            details={"reason": "refresh_token_reuse"},
+        )
 
     if new_raw_refresh is not None:
         set_refresh_cookie(response, new_raw_refresh, settings)
@@ -628,10 +767,24 @@ async def refresh_session(
 @router.post("/logout", response_model=MessageResponse)
 async def logout(
     response: Response,
+    authorization: str | None = Header(default=None),
     svs_refresh: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageResponse:
     settings = get_settings()
+    if authorization and authorization.startswith("Bearer "):
+        raw_token = authorization[7:].strip()
+        if raw_token:
+            try:
+                tok_payload = decode_access_token(raw_token, settings=settings)
+                await revoke_jti(
+                    str(tok_payload.get("jti") or ""),
+                    tok_payload.get("exp"),
+                    settings=settings,
+                )
+            except AppError:
+                pass
+
     if svs_refresh:
         token_hash = sha256_hex(svs_refresh)
         lookup = await call_lookup_user_session_by_hash(session, token_hash)
@@ -666,15 +819,18 @@ async def get_me(
 @router.post("/change-password", response_model=MessageResponse)
 async def change_password(
     payload: ChangePasswordRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
     svs_refresh: str | None = Cookie(default=None, alias=REFRESH_COOKIE_NAME),
     current_user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> MessageResponse:
+    settings = get_settings()
     if not await verify_password_async(current_user.password_hash, payload.current_password):
         raise AppError(
             status_code=400,
             code=ErrorCode.INVALID_CREDENTIALS,
-            message="Mật khẩu hiện tại không chính xác.",
+            message="Mật khẩu hiện tại không đúng.",
         )
     if payload.new_password == payload.current_password:
         raise AppError(
@@ -701,9 +857,38 @@ async def change_password(
     if session.in_transaction():
         await session.commit()
 
+    if authorization and authorization.startswith("Bearer "):
+        raw_token = authorization[7:].strip()
+        if raw_token:
+            try:
+                tok_payload = decode_access_token(raw_token, settings=settings)
+                await revoke_jti(
+                    str(tok_payload.get("jti") or ""),
+                    tok_payload.get("exp"),
+                    settings=settings,
+                )
+            except AppError:
+                pass
+    await revoke_all_user_tokens(current_user.id, settings=settings)
+    await _disconnect_user_ws(
+        request,
+        current_user.id,
+        include_desktop=False,
+        code=4001,
+        reason="Password changed",
+    )
+    await log_activity(
+        current_user.id,
+        area="auth",
+        level="SUCCESS",
+        action_status="PASSWORD_CHANGED",
+        message="Đã đổi mật khẩu thành công và tự động đăng xuất các thiết bị khác.",
+        realtime=getattr(request.app.state, "realtime_hub", None),
+    )
+
     return MessageResponse(
         ok=True,
-        message="Đổi mật khẩu thành công. Các phiên đăng nhập khác đã được thu hồi.",
+        message="Đổi mật khẩu thành công. Các thiết bị khác đã tự động đăng xuất.",
     )
 
 
@@ -717,29 +902,42 @@ async def forgot_password(
     email = normalize_email(str(payload.email))
     ip = _client_ip(request)
     await enforce_rate_limit(
-        key=f"forgot_pass:email:{email}",
-        limit=1,
-        window_seconds=60,
-        message="Vui lòng đợi 60 giây trước khi gửi lại yêu cầu đặt lại mật khẩu.",
-        settings=settings,
-    )
-    await enforce_rate_limit(
         key=f"forgot_pass:ip:{ip}",
         limit=10,
         window_seconds=3600,
-        message="Quá nhiều yêu cầu đặt lại mật khẩu từ địa chỉ IP này trong 1 giờ.",
+        message="Bạn đã gửi quá nhiều yêu cầu trong 1 giờ. Vui lòng thử lại sau.",
         settings=settings,
     )
 
     user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    if user is not None and not user.is_suspended:
-        await _issue_email_otp(session, user=user, purpose="reset_password", settings=settings)
-        await session.commit()
-        await _clear_otp_verify_rate_limit("reset_password", email, ip, settings)
+    if user is None:
+        raise AppError(
+            status_code=404,
+            code=ErrorCode.NOT_FOUND,
+            message="Email này chưa được đăng ký trong hệ thống.",
+        )
+    if user.is_suspended:
+        raise AppError(
+            status_code=403,
+            code=ErrorCode.ACCOUNT_SUSPENDED,
+            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
+        )
+
+    await enforce_rate_limit(
+        key=f"forgot_pass:email:{email}",
+        limit=1,
+        window_seconds=60,
+        message="Vui lòng đợi 60 giây trước khi gửi lại mã xác nhận.",
+        settings=settings,
+    )
+
+    await _issue_email_otp(session, user=user, purpose="reset_password", settings=settings)
+    await session.commit()
+    await _clear_otp_verify_rate_limit("reset_password", email, ip, settings)
 
     return MessageResponse(
         ok=True,
-        message="Nếu email tồn tại trong hệ thống, mã đặt lại mật khẩu đã được gửi.",
+        message="Mã xác nhận đã được gửi đến email của bạn.",
     )
 
 
@@ -757,7 +955,7 @@ async def reset_password(
         key=f"reset_password:{email}:{ip}",
         limit=5,
         window_seconds=900,
-        message="Bạn đã thử đặt lại mật khẩu quá nhiều lần. Vui lòng yêu cầu mã mới hoặc thử lại sau 15 phút.",
+        message="Bạn đã thử quá nhiều lần. Vui lòng yêu cầu mã mới hoặc thử lại sau 15 phút.",
         settings=settings,
     )
 
@@ -766,7 +964,7 @@ async def reset_password(
         raise AppError(
             status_code=400,
             code=ErrorCode.INVALID_TOKEN,
-            message="Mã đặt lại mật khẩu không hợp lệ hoặc đã hết hạn.",
+            message="Mã xác nhận không đúng hoặc đã hết hạn. Vui lòng yêu cầu mã mới.",
         )
 
     now = datetime.now(UTC)
@@ -789,7 +987,7 @@ async def reset_password(
         raise AppError(
             status_code=400,
             code=ErrorCode.INVALID_TOKEN,
-            message="Mã đặt lại mật khẩu không hợp lệ, đã hết hạn hoặc đã bị hủy.",
+            message="Mã xác nhận không đúng hoặc đã hết hạn. Vui lòng yêu cầu mã mới.",
         )
 
     expected_hash = _otp_token_hash(token.id, payload.code)
@@ -800,13 +998,22 @@ async def reset_password(
             token.consumed_at = now
             invalidated = True
         await session.commit()
+        if invalidated:
+            await log_activity(
+                user.id,
+                area="auth",
+                level="WARNING",
+                action_status="OTP_LOCKED",
+                message="Nhập sai mã đặt lại mật khẩu quá 5 lần — mã OTP đã bị hủy.",
+                response_code=400,
+            )
         raise AppError(
             status_code=400,
             code=ErrorCode.INVALID_TOKEN,
             message=(
-                "Nhập sai mã đặt lại mật khẩu quá 5 lần. Mã đã bị hủy, vui lòng yêu cầu mã mới."
+                "Bạn đã nhập sai mã quá 5 lần. Vui lòng yêu cầu mã mới."
                 if invalidated
-                else "Mã đặt lại mật khẩu không đúng."
+                else "Mã xác nhận không đúng."
             ),
             details={
                 "failed_attempts": token.failed_attempts,
@@ -821,7 +1028,7 @@ async def reset_password(
     user.updated_at = now
     await session.commit()
 
-    # Revoke 100% of old sessions across all devices while preserving all workspace data
+    # Revoke 100% of old sessions across all devices while preserving all user data
     async with with_tenant_tx(session, user.id):
         await session.execute(
             update(UserSession)
@@ -832,10 +1039,26 @@ async def reset_password(
     if session.in_transaction():
         await session.commit()
 
+    await revoke_all_user_tokens(user.id, settings=settings)
+    await _disconnect_user_ws(
+        request,
+        user.id,
+        include_desktop=False,
+        code=4001,
+        reason="Password reset",
+    )
     clear_refresh_cookie(response, settings)
+    await log_activity(
+        user.id,
+        area="auth",
+        level="SUCCESS",
+        action_status="PASSWORD_RESET",
+        message="Đã đặt lại mật khẩu qua mã xác nhận email và thu hồi toàn bộ phiên cũ.",
+        realtime=getattr(request.app.state, "realtime_hub", None),
+    )
     return MessageResponse(
         ok=True,
-        message="Đặt lại mật khẩu thành công. Toàn bộ phiên cũ đã được thu hồi và dữ liệu được giữ nguyên.",
+        message="Đặt lại mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới.",
     )
 
 

@@ -15,9 +15,12 @@ import (
 	"github.com/google/uuid"
 )
 
-const AppVersion = "2.0.0"
+const AppVersion = "3.0.0"
 
-const DefaultServerURL = "https://shopeevideo.duckdns.org"
+// DefaultServerURL is the default cloud API origin; overridable at build time via:
+//
+//	go build -ldflags "-X svs/desktop/internal/config.DefaultServerURL=https://your-domain.com"
+var DefaultServerURL = "https://shopeevideo.duckdns.org"
 
 // TrustedServerHostsOverride allows build-time injection of additional production
 // HTTPS server hostnames (comma-separated), e.g.:
@@ -79,6 +82,7 @@ func TrustedServerHosts() []string {
 	for _, h := range trustedServerHosts {
 		addRaw(h)
 	}
+	addRaw(DefaultServerURL)
 	for _, src := range []string{TrustedServerHostsOverride, os.Getenv("SVS_TRUSTED_SERVER_HOSTS")} {
 		for _, part := range strings.FieldsFunc(src, func(r rune) bool {
 			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
@@ -112,14 +116,17 @@ type storeDisk struct {
 	DataDir        string `json:"data_dir,omitempty"`
 }
 
-// NormalizeHTTPURL validates and normalizes an http/https URL (trimming any trailing slash).
+// NormalizeHTTPURL validates and normalizes an http/https origin URL (trimming any trailing slash).
 func NormalizeHTTPURL(raw string) (string, bool) {
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if s == "" {
 		return "", false
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return "", false
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -320,7 +327,10 @@ func IsTrustedServerURL(raw string, existingServerURL string) bool {
 		return false
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.User != nil {
+		return false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
@@ -330,8 +340,17 @@ func IsTrustedServerURL(raw string, existingServerURL string) bool {
 	if IsDevMode() && (host == "127.0.0.1" || host == "localhost") && (scheme == "http" || scheme == "https") {
 		return true
 	}
-	// Production servers MUST use HTTPS and match a known host or the operator's already-configured server.
+	// Production servers MUST use HTTPS and match either the operator's already-configured server
+	// (preserving any custom HTTPS port) or a known trusted host on default port 443.
 	if scheme != "https" {
+		return false
+	}
+	if cur, err := url.Parse(strings.TrimSpace(existingServerURL)); err == nil && cur.Host != "" {
+		if strings.EqualFold(cur.Scheme, u.Scheme) && strings.EqualFold(cur.Host, u.Host) {
+			return true
+		}
+	}
+	if port := u.Port(); port != "" && port != "443" {
 		return false
 	}
 	for _, h := range TrustedServerHosts() {
@@ -339,12 +358,28 @@ func IsTrustedServerURL(raw string, existingServerURL string) bool {
 			return true
 		}
 	}
-	if cur, err := url.Parse(strings.TrimSpace(existingServerURL)); err == nil && cur.Host != "" {
-		if strings.EqualFold(cur.Scheme, u.Scheme) && strings.EqualFold(cur.Host, u.Host) {
-			return true
-		}
-	}
 	return false
+}
+
+// IsTrustedWebURL validates a server-supplied Web UI origin against IsTrustedServerURL,
+// and also allows loopback http(s) WebURLs whenever the paired ServerURL itself is loopback.
+func IsTrustedWebURL(rawWebURL string, serverURL string) bool {
+	if IsTrustedServerURL(rawWebURL, serverURL) {
+		return true
+	}
+	uWeb, err1 := url.Parse(strings.TrimRight(strings.TrimSpace(rawWebURL), "/"))
+	uSrv, err2 := url.Parse(strings.TrimRight(strings.TrimSpace(serverURL), "/"))
+	if err1 != nil || err2 != nil || uWeb.Host == "" || uWeb.User != nil {
+		return false
+	}
+	if (uWeb.Path != "" && uWeb.Path != "/") || uWeb.RawQuery != "" || uWeb.Fragment != "" {
+		return false
+	}
+	webScheme := strings.ToLower(uWeb.Scheme)
+	webHost := strings.ToLower(uWeb.Hostname())
+	srvHost := strings.ToLower(uSrv.Hostname())
+	isLoopback := func(h string) bool { return h == "127.0.0.1" || h == "localhost" }
+	return isLoopback(srvHost) && isLoopback(webHost) && (webScheme == "http" || webScheme == "https")
 }
 
 func Load() (*Store, error) {
