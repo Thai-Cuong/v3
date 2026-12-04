@@ -116,6 +116,8 @@ class InternalTunnelDispatchRequest(BaseModel):
     target_machine_id: str | None = Field(default=None, max_length=128)
     timeout_sec: float | None = Field(default=None, gt=0.0, le=600.0)
     message_id: str | None = Field(default=None, max_length=128)
+    correlation_id: str | None = Field(default=None, max_length=64)
+    job_id: str | None = Field(default=None, max_length=64)
 
 
 class InternalTunnelDispatchResponse(BaseModel):

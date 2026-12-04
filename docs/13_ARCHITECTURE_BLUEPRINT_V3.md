@@ -321,7 +321,7 @@ flowchart LR
 
 ### 4.6. Kẹp sửa 5 điểm kỹ thuật có sẵn trong code (Pha 1–2)
 1. `security_guard.py`: Xóa alias cũ `/api/v3/studio/apply-bulk`; thêm `/api/v3/admin/auth/refresh` vào `ANTI_REPLAY_EXEMPT_PATHS`; giải mã đúng JWT `aud` theo prefix đường dẫn.
-2. `services/matching/`: Chuyển `refresh_commissions` sang `UNSIGNED_MOBILE`; bỏ hardcoded `device_id=95352996d50ca3be;device_model=SM-S908U1`; gom đủ 3 nhánh khóa 5 sản phẩm (kể cả `save/replace` tại `matching.py:1729`) vào 1 hàm advisory lock duy nhất.
+2. `services/matching/`: Giữ đúng `refresh_commissions` theo `SIGNED_MOBILE` (xác thực thực tế từ `AUD-010` + wire capture `test_affiliate_item_list_real_schema.py`, đồng bộ lại docstring); bỏ hardcoded `device_id=95352996d50ca3be;device_model=SM-S908U1`; gom đủ 3 nhánh khóa 5 sản phẩm (kể cả `save/replace` tại `matching.py:1729`) vào 1 hàm advisory lock duy nhất.
 3. `auth.py`: **Giữ nguyên** ngưỡng khóa `> 5` (lần sai thứ 6 trả **HTTP `429` `ACCOUNT_LOCKED`** — khớp 100% `auth.py` và bộ test hiện có); chuẩn hóa `forgot-password` & `resend-verification` trả HTTP 200 chung (chống email enumeration).
 4. `channels.py` + `core/quota/`: Xóa đủ **4 chỗ** đọc `user.role` (`L813, L864, L889, L912`); bổ sung `tiktok_crawl_cooldown_sec` (cho phép `>= 0`) vào `CUSTOM_LIMIT_KEYS`, `sanitize_custom_limits` và `resolve_effective_plan`.
 5. `infra/scripts/static_audit.py` + `START_V3_LOCAL.bat`: Mở rộng Rule 4 (`L369`) quét thêm `backend/app/api/`; bổ sung kiểm tra `005_admin_separation_and_clean_schema.py`; xóa `SVS_BOOTSTRAP_ADMIN_PASSWORD` khỏi sub-shell Frontend/Desktop ở `START_V3_LOCAL.bat:136-149`.

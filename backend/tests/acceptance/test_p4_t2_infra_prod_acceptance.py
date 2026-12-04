@@ -48,8 +48,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.redis_client import get_redis_cache, get_redis_queue
-from app.services.signer_client import SignerClient
-from app.services.tunnel_proxy_client import TunnelProxyClient
+from app.services.infra.signer_client import SignerClient
+from app.services.infra.tunnel_proxy_client import TunnelProxyClient
 from app.workers.arq_settings import parse_arq_redis_settings
 
 V3_ROOT = Path(__file__).resolve().parents[3]

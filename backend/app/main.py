@@ -14,6 +14,19 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 
 from app.api import admin as admin_api
+from app.api import health, internal, ws
+from app.api.customer import (
+    accounts_crud,
+    accounts_sync,
+    auth,
+    channels,
+    desktop,
+    library,
+    matching,
+    publishing,
+    studio,
+    system,
+)
 from app.cli import bootstrap_admin_if_configured
 from app.core.config import get_settings
 from app.core.database import (
@@ -26,24 +39,10 @@ from app.core.errors import AppError, ErrorCode, RequestIdMiddleware, register_e
 from app.core.logging import configure_structured_logging
 from app.core.redis_client import close_redis, init_redis
 from app.core.security_guard import SecurityGuardMiddleware
-from app.routers import (
-    accounts,
-    auth,
-    channels,
-    desktop,
-    health,
-    internal,
-    library,
-    matching,
-    publishing,
-    studio,
-    system,
-    ws,
-)
-from app.services.auto_prepare import get_auto_prepare_manager
-from app.services.realtime_hub import get_realtime_hub
-from app.services.signer_client import close_signer_client
-from app.services.tunnel_hub import get_tunnel_hub
+from app.services.infra.realtime_hub import get_realtime_hub
+from app.services.infra.signer_client import close_signer_client
+from app.services.infra.tunnel_hub import get_tunnel_hub
+from app.services.studio.auto_prepare import get_auto_prepare_manager
 
 logger = logging.getLogger(__name__)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -153,7 +152,8 @@ def create_app() -> FastAPI:
         desktop.router,
         ws.router,
         internal.router,
-        accounts.router,
+        accounts_crud.router,
+        accounts_sync.router,
         channels.router,
         library.router,
         matching.router,

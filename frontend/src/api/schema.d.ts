@@ -183,10 +183,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get Account Detail
-         * @description Read-only detail for 5-tab Account Drawer (Device Tab is strictly read-only).
-         */
+        /** Get Account Detail */
         get: operations["get_account_detail_api_v3_accounts__account_id__detail_get"];
         put?: never;
         post?: never;
@@ -324,10 +321,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Bulk Delete Account Videos Endpoint
-         * @description Sequentially delete multiple channel videos on Shopee and remove succeeded rows under FORCE RLS.
-         */
+        /** Bulk Delete Account Videos Endpoint */
         post: operations["bulk_delete_account_videos_endpoint_api_v3_accounts__account_id__videos_bulk_delete_post"];
         delete?: never;
         options?: never;
@@ -960,10 +954,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Command Search
-         * @description Global Vietnamese accent-insensitive search powered by PostgreSQL `unaccent_vi()` under FORCE RLS.
-         */
+        /** Command Search */
         get: operations["command_search_api_v3_command_search_get"];
         put?: never;
         post?: never;
@@ -980,10 +971,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get Dashboard
-         * @description Aggregate 5-step pipeline KPIs and single-source daily_quota snapshot under FORCE RLS.
-         */
+        /** Get Dashboard */
         get: operations["get_dashboard_api_v3_dashboard_get"];
         put?: never;
         post?: never;
@@ -1120,10 +1108,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * List Events
-         * @description Paginated tenant activity logs with level, area, time-range, and Vietnamese unaccent search.
-         */
+        /** List Events */
         get: operations["list_events_api_v3_events_get"];
         put?: never;
         post?: never;
@@ -1140,10 +1125,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get Events Summary
-         * @description Return event counts grouped by area & level (optionally filtered by `days`) plus active tasks.
-         */
+        /** Get Events Summary */
         get: operations["get_events_summary_api_v3_events_summary_get"];
         put?: never;
         post?: never;
@@ -1236,10 +1218,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Bulk Auto Match
-         * @description Method A bulk search: reuse always-on product memory or find & rank Shopee candidates for 1-click user review.
-         */
+        /** Bulk Auto Match */
         post: operations["bulk_auto_match_api_v3_matching_bulk_auto_post"];
         delete?: never;
         options?: never;
@@ -1307,10 +1286,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Detect Image Boxes
-         * @description Workflow-bound bounding box detection via Shopee `get_image_bounding_box` with 20-min redis-cache.
-         */
+        /** Detect Image Boxes */
         post: operations["detect_image_boxes_api_v3_matching_detect_boxes_post"];
         delete?: never;
         options?: never;
@@ -1326,10 +1302,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /**
-         * Save Product Matches
-         * @description Atomically lock up to 5 Shopee products (64-bit str IDs) for a TikTok product (TC-5.2).
-         */
+        /** Save Product Matches */
         put: operations["save_product_matches_api_v3_matching_products__product_id__matches_put"];
         post?: never;
         delete?: never;
@@ -1347,10 +1320,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Refresh Product Media
-         * @description Refresh a TikTok product's real 800x800 images from 1 linked source video (0 bytes on VPS).
-         */
+        /** Refresh Product Media */
         post: operations["refresh_product_media_api_v3_matching_products__product_id__refresh_media_post"];
         delete?: never;
         options?: never;
@@ -1367,10 +1337,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Refresh Commissions
-         * @description Workflow-bound batch refresh commissions (only for `(shop_id, item_id)` in user's `shopee_products`).
-         */
+        /** Refresh Commissions */
         post: operations["refresh_commissions_api_v3_matching_refresh_commissions_post"];
         delete?: never;
         options?: never;
@@ -1404,10 +1371,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Search Matching Products
-         * @description Workflow-bound Shopee product search (Group 4 SEARCH_H2 + Pillow crop + 20-min `redis-cache`).
-         */
+        /** Search Matching Products */
         post: operations["search_matching_products_api_v3_matching_search_post"];
         delete?: never;
         options?: never;
@@ -1422,10 +1386,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get Shopee Item Images
-         * @description Lazy-fetch up to 8 Shopee product images (DB -> 20m redis-cache -> pure-Python PDP `if-none-match-`, 0 Qiling).
-         */
+        /** Get Shopee Item Images */
         get: operations["get_shopee_item_images_api_v3_matching_shopee_item__shop_id___item_id__images_get"];
         put?: never;
         post?: never;
@@ -1442,10 +1403,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get Matching Table
-         * @description Lightweight server-paginated matching table (< 60 KB for 20 rows, 64-bit string IDs).
-         */
+        /** Get Matching Table */
         get: operations["get_matching_table_api_v3_matching_table_get"];
         put?: never;
         post?: never;
@@ -1464,10 +1422,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Save Product Matches
-         * @description Atomically lock up to 5 Shopee products (64-bit str IDs) for a TikTok product (TC-5.2).
-         */
+        /** Save Product Matches */
         post: operations["save_product_matches_api_v3_matching__product_id__save_matches_post"];
         delete?: never;
         options?: never;
@@ -1484,10 +1439,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Pipeline Quick Run
-         * @description Quick-run pipeline: Download MP4 (if REMOTE) -> Mix (if preset_id) -> Create/Schedule PublishJob (if account_id).
-         */
+        /** Pipeline Quick Run */
         post: operations["pipeline_quick_run_api_v3_pipeline_quick_run_post"];
         delete?: never;
         options?: never;
@@ -1608,10 +1560,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Batch Create Publish Jobs
-         * @description Create multiple scheduled PublishJobs in one request matching exact previewed slots & daily quota `D`.
-         */
+        /** Batch Create Publish Jobs */
         post: operations["batch_create_publish_jobs_api_v3_publishing_jobs_batch_post"];
         delete?: never;
         options?: never;
@@ -1713,10 +1662,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Preview Publish Slots
-         * @description Preview spread timestamps with safe effective_jitter shrinking & < 5 min/video density warning.
-         */
+        /** Preview Publish Slots */
         post: operations["preview_publish_slots_api_v3_publishing_preview_slots_post"];
         delete?: never;
         options?: never;
@@ -1799,10 +1745,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get User Settings
-         * @description Load current tenant settings merged with defaults and optimistic revision number.
-         */
+        /** Get User Settings */
         get: operations["get_user_settings_api_v3_settings_get"];
         put?: never;
         post?: never;
@@ -1811,7 +1754,7 @@ export interface paths {
         head?: never;
         /**
          * Patch User Settings
-         * @description Validate and atomically update tenant settings with optimistic revision locking.
+         * @description Validate and atomically update tenant settings with optimistic revision locking; side-effects after commit.
          */
         patch: operations["patch_user_settings_api_v3_settings_patch"];
         trace?: never;
@@ -1823,10 +1766,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get Settings Schema
-         * @description Return the complete 27-setting schema across 5 unified sections.
-         */
+        /** Get Settings Schema */
         get: operations["get_settings_schema_api_v3_settings_schema_get"];
         put?: never;
         post?: never;
@@ -1845,10 +1785,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Apply Mix Bulk
-         * @description Apply MixPreset to 1..N downloaded videos; HARD BLOCK 409 ASSET_NOT_DOWNLOADED if any is REMOTE (TC-5.3).
-         */
+        /** Apply Mix Bulk */
         post: operations["apply_mix_bulk_api_v3_studio_mix_apply_bulk_post"];
         delete?: never;
         options?: never;
@@ -1865,10 +1802,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Test Mix Preset
-         * @description Test a MixPreset or custom params on 1 downloaded video; HARD BLOCK 409 ASSET_NOT_DOWNLOADED if REMOTE.
-         */
+        /** Test Mix Preset */
         post: operations["test_mix_preset_api_v3_studio_mix_test_preset_post"];
         delete?: never;
         options?: never;
@@ -1936,10 +1870,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * List Studio Videos
-         * @description Server-paginated Studio videos cleanly separating NOT_DOWNLOADED / UNMIXED / MIXED / FAILED.
-         */
+        /** List Studio Videos */
         get: operations["list_studio_videos_api_v3_studio_videos_get"];
         put?: never;
         post?: never;
@@ -1958,10 +1889,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Cleanup Storage
-         * @description Dispatch `cleanup_storage` to an online Desktop Companion via `tunnel_hub`, or report offline status.
-         */
+        /** Cleanup Storage */
         post: operations["cleanup_storage_api_v3_system_cleanup_storage_post"];
         delete?: never;
         options?: never;
@@ -1976,10 +1904,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get System Diagnostics
-         * @description Return infrastructure health (PG, 2 Redis, Signer Pool) & tenant Desktop status without leaking secrets.
-         */
+        /** Get System Diagnostics */
         get: operations["get_system_diagnostics_api_v3_system_diagnostics_get"];
         put?: never;
         post?: never;
@@ -1998,10 +1923,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Prune Logs
-         * @description Delete expired `activity_events` older than `days` strictly for the current tenant under FORCE RLS.
-         */
+        /** Prune Logs */
         post: operations["prune_logs_api_v3_system_prune_logs_post"];
         delete?: never;
         options?: never;
@@ -2018,10 +1940,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Test Webhook
-         * @description Validate webhook URL with strict HTTPS + post-DNS SSRF guard and send a test alert.
-         */
+        /** Test Webhook */
         post: operations["test_webhook_api_v3_system_test_webhook_post"];
         delete?: never;
         options?: never;
@@ -2036,10 +1955,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /**
-         * List Tasks Endpoint
-         * @description Unified Single-Source-of-Truth endpoint for the 3-tab Progress Dialog (queued / running / done / error).
-         */
+        /** List Tasks Endpoint */
         get: operations["list_tasks_endpoint_api_v3_tasks_get"];
         put?: never;
         post?: never;
@@ -2059,10 +1975,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /**
-         * Clear Finished Tasks Endpoint
-         * @description Atomically clear ONLY `done` & `error` tasks in Redis for the current user and sync across tabs.
-         */
+        /** Clear Finished Tasks Endpoint */
         delete: operations["clear_finished_tasks_endpoint_api_v3_tasks_finished_delete"];
         options?: never;
         head?: never;
@@ -5106,6 +5019,10 @@ export interface components {
         InternalTunnelDispatchRequest: {
             /** Action */
             action: string;
+            /** Correlation Id */
+            correlation_id?: string | null;
+            /** Job Id */
+            job_id?: string | null;
             /** Message Id */
             message_id?: string | null;
             /** Payload */
@@ -6043,6 +5960,8 @@ export interface components {
             local_asset_id: string;
             /** Next Retry At */
             next_retry_at?: string | null;
+            /** Preset Id */
+            preset_id?: string | null;
             /** Products */
             products?: components["schemas"]["PublishProductItem"][];
             /**
@@ -6066,6 +5985,8 @@ export interface components {
             status: "QUEUED" | "SCHEDULED" | "PREPARING_MIX" | "READY" | "RUNNING" | "RETRY_WAIT" | "PUBLISHED" | "DRYRUN_OK" | "FAILED" | "OUTCOME_UNKNOWN" | "CANCELLED";
             /** Target Date */
             target_date: string;
+            /** Target Machine Id */
+            target_machine_id?: string | null;
             /** Transitions */
             transitions?: components["schemas"]["PublishJobTransitionItem"][];
             /** Updated At */
@@ -7841,9 +7762,7 @@ export interface operations {
     list_accounts_api_v3_accounts_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -7858,23 +7777,12 @@ export interface operations {
                     "application/json": components["schemas"]["AccountListResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
         };
     };
     create_account_api_v3_accounts_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -7907,9 +7815,7 @@ export interface operations {
     bulk_check_accounts_api_v3_accounts_bulk_check_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -7942,9 +7848,7 @@ export interface operations {
     bulk_delete_accounts_api_v3_accounts_bulk_delete_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -7977,9 +7881,7 @@ export interface operations {
     bulk_import_accounts_api_v3_accounts_bulk_import_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -8012,9 +7914,7 @@ export interface operations {
     parse_cookie_endpoint_api_v3_accounts_parse_cookie_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -8047,9 +7947,7 @@ export interface operations {
     test_proxy_endpoint_api_v3_accounts_test_proxy_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -8082,9 +7980,7 @@ export interface operations {
     delete_account_api_v3_accounts__account_id__delete: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8115,9 +8011,7 @@ export interface operations {
     update_account_api_v3_accounts__account_id__patch: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8154,9 +8048,7 @@ export interface operations {
             query?: {
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8189,9 +8081,7 @@ export interface operations {
             query?: {
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8222,9 +8112,7 @@ export interface operations {
     get_account_cookie_api_v3_accounts__account_id__cookie_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8255,9 +8143,7 @@ export interface operations {
     get_account_detail_api_v3_accounts__account_id__detail_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8290,9 +8176,7 @@ export interface operations {
             query?: {
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8323,9 +8207,7 @@ export interface operations {
     mcn_reply_endpoint_api_v3_accounts__account_id__mcn_reply_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8364,9 +8246,7 @@ export interface operations {
                 limit?: number;
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8397,9 +8277,7 @@ export interface operations {
     mark_account_notifications_read_api_v3_accounts__account_id__notifications_mark_read_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8438,9 +8316,7 @@ export interface operations {
                 refresh?: boolean;
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8473,9 +8349,7 @@ export interface operations {
             query?: {
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8511,9 +8385,7 @@ export interface operations {
                 page_context?: string | null;
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8544,9 +8416,7 @@ export interface operations {
     bulk_delete_account_videos_endpoint_api_v3_accounts__account_id__videos_bulk_delete_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
             };
@@ -8583,9 +8453,7 @@ export interface operations {
             query?: {
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 account_id: string;
                 post_id: string;
@@ -9402,9 +9270,7 @@ export interface operations {
     get_me_api_v3_auth_me_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -9417,15 +9283,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MeResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -9596,9 +9453,7 @@ export interface operations {
     issue_ws_ticket_api_v3_auth_ws_ticket_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -9611,15 +9466,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WsTicketResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -9943,9 +9789,7 @@ export interface operations {
             query?: {
                 q?: string;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -9974,9 +9818,7 @@ export interface operations {
     get_dashboard_api_v3_dashboard_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -9991,23 +9833,12 @@ export interface operations {
                     "application/json": components["schemas"]["DashboardResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
         };
     };
     list_desktop_devices_api_v3_desktop_devices_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -10022,23 +9853,12 @@ export interface operations {
                     "application/json": components["schemas"]["DesktopDevicesListResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
         };
     };
     delete_desktop_device_api_v3_desktop_devices__machine_id__delete: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path: {
                 machine_id: string;
             };
@@ -10089,9 +9909,7 @@ export interface operations {
     create_pair_code_api_v3_desktop_pair_code_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -10104,15 +9922,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PairCodeResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -10263,9 +10072,7 @@ export interface operations {
                 search?: string | null;
                 days?: number | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -10296,9 +10103,7 @@ export interface operations {
             query?: {
                 days?: number | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -11616,9 +11421,7 @@ export interface operations {
     get_user_settings_api_v3_settings_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -11633,23 +11436,12 @@ export interface operations {
                     "application/json": components["schemas"]["SettingsResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
         };
     };
     patch_user_settings_api_v3_settings_patch: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -11682,9 +11474,7 @@ export interface operations {
     get_settings_schema_api_v3_settings_schema_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -11697,15 +11487,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SettingsSchemaResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -11989,9 +11770,7 @@ export interface operations {
                 retention_days?: number | null;
                 target_machine_id?: string | null;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -12022,9 +11801,7 @@ export interface operations {
             query?: {
                 refresh?: boolean;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -12055,9 +11832,7 @@ export interface operations {
             query?: {
                 days?: number;
             };
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -12086,9 +11861,7 @@ export interface operations {
     test_webhook_api_v3_system_test_webhook_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -12121,9 +11894,7 @@ export interface operations {
     list_tasks_endpoint_api_v3_tasks_get: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -12138,23 +11909,12 @@ export interface operations {
                     "application/json": components["schemas"]["TasksListResponse"];
                 };
             };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
         };
     };
     clear_finished_tasks_endpoint_api_v3_tasks_finished_delete: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -12167,15 +11927,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClearFinishedTasksResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

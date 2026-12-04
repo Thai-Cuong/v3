@@ -44,14 +44,14 @@ from app.models.publishing import PublishJob
 from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset, MixPreset, RenderJob
 from app.models.tiktok import DownloadJob, TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
-from app.routers.library import _refresh_video_play_url
-from app.services.egress_client import EgressClient
-from app.services.matcher_engine import MatcherEngine
-from app.services.media_gc import ACTIVE_PUBLISH_JOB_STATUSES, get_protected_asset_ids, prune_superseded_renders
-from app.services.publish_executor import VOD_BIZ_ID, PublishExecutor, get_wangsu_iv
-from app.services.realtime_hub import RealtimeHub
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.tiktok_crawler import (
+from app.services.infra.egress_client import EgressClient
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.infra.tunnel_hub import TunnelHub, TunnelRpcError
+from app.services.matching.search_engine import MatcherEngine
+from app.services.publishing.executor import VOD_BIZ_ID, PublishExecutor, get_wangsu_iv
+from app.services.shopee.gateway_timeline import ShopeeGateway
+from app.services.studio.media_gc import ACTIVE_PUBLISH_JOB_STATUSES, get_protected_asset_ids, prune_superseded_renders
+from app.services.tiktok.crawler_service import (
     MAX_PRODUCT_IMAGES,
     PLACEHOLDER_SHOP_ICON_SUBSTR,
     TIKTOK_OEC_IMAGE_PREFIX,
@@ -61,7 +61,7 @@ from app.services.tiktok_crawler import (
     _normalize_product_image_url,
     unpack_ec_products,
 )
-from app.services.tunnel_hub import TunnelHub, TunnelRpcError
+from app.services.tiktok.url_refresh_service import refresh_video_play_url as _refresh_video_play_url
 from tests.conftest import UserFactory
 
 R1_VID_1 = "7591002200330044001"
@@ -1196,7 +1196,7 @@ async def test_r1_tc_w6_6_m4_product_media_refresh_and_matching_auto_rescue(
         _ = require_https
         return url
 
-    monkeypatch.setattr("app.services.matcher_engine.async_validate_public_url", _allow_public_url)
+    monkeypatch.setattr("app.services.matching.search_engine.async_validate_public_url", _allow_public_url)
 
     now = datetime.now(UTC)
     async with with_tenant_tx(db_session, user.id):

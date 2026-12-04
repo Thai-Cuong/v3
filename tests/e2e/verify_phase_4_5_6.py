@@ -574,7 +574,7 @@ async def _run_live_prewarmer(
     count: int = 2,
 ) -> dict[str, Any]:
     sys.path.insert(0, str(repo_root / "backend"))
-    from app.services.signer_client import SignerClient
+    from app.services.infra.signer_client import SignerClient
     from app.workers.profile_prewarmer import run_profile_prewarmer
     from sqlalchemy.ext.asyncio import (
         AsyncSession,

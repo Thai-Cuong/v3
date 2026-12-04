@@ -36,6 +36,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import admin as admin_api
+from app.api import internal, ws
+from app.api.customer import auth, desktop
 from app.core.config import get_settings
 from app.core.database import get_session_factory, with_tenant_tx
 from app.core.errors import AppError, RequestIdMiddleware, register_exception_handlers
@@ -47,20 +49,19 @@ from app.models.desktop import DesktopDevice
 from app.models.shopee import PrewarmedProfile
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokVideo
-from app.routers import auth, desktop, internal, ws
-from app.services.realtime_hub import RealtimeHub
-from app.services.signer_client import (
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.infra.signer_client import (
     SignerClient,
     SignerClientError,
     close_signer_client,
     get_signer_client,
 )
-from app.services.tunnel_hub import (
+from app.services.infra.tunnel_hub import (
     DISK_BOUND_ACTIONS,
     TunnelHub,
     TunnelOfflineError,
 )
-from app.services.tunnel_proxy_client import (
+from app.services.infra.tunnel_proxy_client import (
     FAST_ACTIONS,
     HEAVY_MEDIA_ACTIONS,
     NETWORK_ACTIONS,
@@ -968,6 +969,7 @@ async def test_r1_tc24_internal_rpc_auth_tiered_timeouts_and_error_propagation(
         "extract_frame",
         "disk_stats",
         "cleanup_storage",
+        "sync_gc_policy",
         "delete_asset",
         "set_concurrency",
         "check_ip",

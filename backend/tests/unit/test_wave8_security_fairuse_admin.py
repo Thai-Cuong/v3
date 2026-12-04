@@ -47,12 +47,12 @@ from app.models.publishing import ActivityEvent
 from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import ShopeeAccount
 from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo
-from app.services.egress_client import EgressClient
-from app.services.matcher_engine import MatcherEngine
-from app.services.realtime_hub import RealtimeHub
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.tiktok_crawler import CrawlChannelSummary, TiktokCrawlerService
-from app.services.tunnel_hub import TunnelHub
+from app.services.infra.egress_client import EgressClient
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.infra.tunnel_hub import TunnelHub
+from app.services.matching.search_engine import MatcherEngine
+from app.services.shopee.gateway_timeline import ShopeeGateway
+from app.services.tiktok.crawler_service import CrawlChannelSummary, TiktokCrawlerService
 from tests.conftest import BACKEND_DIR, AdminFactory, UserFactory, get_test_migration_url
 
 LONG_VID_A = "7456789012345678901"

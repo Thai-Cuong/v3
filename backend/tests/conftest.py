@@ -16,6 +16,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.api.health import clear_health_cache
 from app.core.config import clear_settings_cache, get_settings
 from app.core.database import close_db, get_session_factory, init_db
 from app.core.redis_client import close_redis, get_redis_cache, get_redis_queue, init_redis
@@ -23,7 +24,6 @@ from app.core.security import create_access_token, hash_password, normalize_emai
 from app.main import app
 from app.models.admin import AdminUser
 from app.models.auth import User
-from app.routers.health import clear_health_cache
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 V3_ROOT = BACKEND_DIR.parent

@@ -1,11 +1,9 @@
-"""ARQ worker configuration wired to `REDIS_QUEUE_URL` with scheduler, stale recovery, cleanup & prewarmer."""
+"""ARQ worker configuration wired to `REDIS_QUEUE_URL` with explicit fail-fast imports & pooled client lifecycle."""
 
 from __future__ import annotations
 
-import importlib
 import logging
 from collections.abc import Callable
-from types import ModuleType
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -20,8 +18,20 @@ from app.core.database import (
     init_db,
 )
 from app.core.redis_client import close_redis, init_redis
-from app.services.activity_log import set_worker_realtime_proxy
-from app.services.tunnel_proxy_client import TunnelProxyClient
+from app.services.infra.activity_log import set_worker_realtime_proxy
+from app.services.infra.signer_client import close_signer_client
+from app.services.infra.tunnel_proxy_client import TunnelProxyClient
+from app.workers.campaigns import (
+    CAMPAIGN_CRON_JOBS,
+    CAMPAIGN_FUNCTIONS,
+    run_daily_campaigns_tick,
+)
+from app.workers.disk_gc import (
+    DISK_GC_CRON_JOBS,
+    DISK_GC_FUNCTIONS,
+    run_desktop_disk_gc_tick,
+)
+from app.workers.profile_prewarmer import run_profile_prewarmer
 from app.workers.scheduler import (
     SCHEDULER_CRON_JOBS,
     SCHEDULER_FUNCTIONS,
@@ -33,18 +43,6 @@ from app.workers.scheduler import (
 logger = logging.getLogger(__name__)
 
 EVERY_5_MINUTES: set[int] = {0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}
-
-
-def _try_import_optional_worker_module(module_path: str) -> ModuleType | None:
-    """Import an optional worker module, ignoring ONLY ModuleNotFoundError for that unmerged module itself."""
-    try:
-        return importlib.import_module(module_path)
-    except ModuleNotFoundError as exc:
-        missing = exc.name or ""
-        if missing == module_path or module_path.startswith(f"{missing}."):
-            logger.debug("Optional worker module %s not present yet; skipping.", module_path)
-            return None
-        raise
 
 
 def parse_arq_redis_settings(redis_url: str | None = None, settings: Settings | None = None) -> RedisSettings:
@@ -90,38 +88,32 @@ async def on_worker_startup(ctx: dict[str, Any]) -> None:
 
 
 async def on_worker_shutdown(ctx: dict[str, Any]) -> None:
-    _ = ctx
     set_worker_realtime_proxy(None)
-    signer_mod = _try_import_optional_worker_module("app.services.signer_client")
-    if signer_mod is not None:
-        close_signer = getattr(signer_mod, "close_signer_client", None)
-        if callable(close_signer):
-            await close_signer()
+    proxy = ctx.get("tunnel_proxy_client")
+    if proxy is not None and hasattr(proxy, "aclose"):
+        await proxy.aclose()
+    await close_signer_client()
     await close_redis()
     await close_db()
 
 
 def build_worker_jobs() -> tuple[list[Callable[..., Any]], list[CronJob]]:
-    """Build ARQ `functions` and `cron_jobs` including scheduler, stale recovery, cleanup & prewarmer."""
+    """Build ARQ `functions` and `cron_jobs` explicitly (fail-fast, zero dynamic optional imports)."""
     functions: list[Callable[..., Any]] = [
         run_cleanup_expired_records,
         *SCHEDULER_FUNCTIONS,
+        *CAMPAIGN_FUNCTIONS,
+        *DISK_GC_FUNCTIONS,
+        run_profile_prewarmer,
     ]
     cron_jobs: list[CronJob] = [
         # 03:30 GMT+7 == 20:30 UTC
         cron(run_cleanup_expired_records, hour=20, minute=30),
         *SCHEDULER_CRON_JOBS,
+        *CAMPAIGN_CRON_JOBS,
+        *DISK_GC_CRON_JOBS,
+        cron(run_profile_prewarmer, minute=EVERY_5_MINUTES, timeout=330, unique=True),
     ]
-
-    # Wave 2: Profile Pre-warmer (every 5 minutes; bounded batch=2 + Redis lock TTL=330s)
-    prewarmer_mod = _try_import_optional_worker_module("app.workers.profile_prewarmer")
-    if prewarmer_mod is not None:
-        prewarm_fn = getattr(prewarmer_mod, "run_profile_prewarmer", None)
-        if callable(prewarm_fn) and prewarm_fn not in functions:
-            functions.append(prewarm_fn)
-            cron_jobs.append(cron(prewarm_fn, minute=EVERY_5_MINUTES, timeout=330, unique=True))
-            logger.info("Registered ARQ job & 5-minute cron: app.workers.profile_prewarmer.run_profile_prewarmer")
-
     return functions, cron_jobs
 
 
@@ -148,6 +140,9 @@ __all__ = [
     "on_worker_startup",
     "parse_arq_redis_settings",
     "run_cleanup_expired_records",
+    "run_daily_campaigns_tick",
+    "run_desktop_disk_gc_tick",
+    "run_profile_prewarmer",
     "run_publish_scheduler_tick",
     "run_stale_recovery_tick",
 ]

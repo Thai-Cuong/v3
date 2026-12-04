@@ -90,6 +90,8 @@ class PublishJobResponse(BaseModel):
     campaign_id: str | None = None
     video_id: str | None = None
     local_asset_id: str = ""
+    target_machine_id: str | None = None
+    preset_id: str | None = None
     caption: str = ""
     products: list[PublishProductItem] = Field(default_factory=list)
     status: PublishJobStatus

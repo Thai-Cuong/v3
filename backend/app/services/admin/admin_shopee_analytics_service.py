@@ -38,7 +38,7 @@ from app.schemas.admin import (
     AdminUsageSummaryRow,
 )
 from app.services.admin.admin_audit_service import record_admin_audit
-from app.services.tunnel_hub import get_tunnel_hub
+from app.services.infra.tunnel_hub import get_tunnel_hub
 
 
 async def list_global_shopee_accounts(

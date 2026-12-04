@@ -550,14 +550,14 @@ async def _run_controlled_http403_tier1_tier2_check(
     from app.core.security import hash_password
     from app.models.auth import User
     from app.models.tiktok import DownloadJob, TiktokChannel, TiktokVideo
-    from app.routers.library import (
-        _execute_desktop_download,
-        _refresh_video_play_url_detailed,
+    from app.services.infra.egress_client import EgressClient
+    from app.services.infra.realtime_hub import RealtimeHub
+    from app.services.infra.tunnel_hub import TunnelHub, TunnelRpcError
+    from app.services.tiktok.crawler_service import TiktokCrawlerService
+    from app.services.tiktok.download_service import execute_desktop_download as _execute_desktop_download
+    from app.services.tiktok.url_refresh_service import (
+        refresh_video_play_url_detailed as _refresh_video_play_url_detailed,
     )
-    from app.services.egress_client import EgressClient
-    from app.services.realtime_hub import RealtimeHub
-    from app.services.tiktok_crawler import TiktokCrawlerService
-    from app.services.tunnel_hub import TunnelHub, TunnelRpcError
 
     prev_env = {
         k: os.environ.get(k)

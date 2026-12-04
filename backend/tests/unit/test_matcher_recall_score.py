@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from app.services.matcher_engine import MatcherEngine, extract_image_recall_score
+from app.services.matching.search_engine import MatcherEngine, extract_image_recall_score
 
 
 def test_extract_image_recall_score_from_real_shopee_json_string() -> None:

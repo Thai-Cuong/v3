@@ -8,13 +8,13 @@ from typing import Any
 from httpx import AsyncClient
 
 from app.main import app
-from app.services.caption_builder import (
+from app.services.publishing.caption_builder import (
     MAX_SHOPEE_CAPTION_LENGTH,
     build_publish_caption,
     clean_product_title,
     clean_video_description,
 )
-from app.services.shopee_gateway import _range_timestamps_gmt7
+from app.services.shopee.gateway_timeline import _range_timestamps_gmt7
 from tests.conftest import UserFactory
 
 
@@ -218,7 +218,7 @@ async def test_ffmpeg_global_settings_always_override_hidden_preset_params(
     from app.core.database import with_tenant_tx
     from app.models.studio import MediaAsset, MixPreset
     from app.models.tiktok import TiktokChannel, TiktokVideo
-    from app.routers.studio import DEFAULT_ANDROID_CLEAN_PRESETS
+    from app.services.studio.presets import DEFAULT_ANDROID_CLEAN_PRESETS
 
     # Default presets must NOT carry hidden preset/fps/encoder overrides
     for spec in DEFAULT_ANDROID_CLEAN_PRESETS:
@@ -333,7 +333,7 @@ async def test_auto_prepare_crawled_videos_no_cart_and_remembered_match(
     from app.core.database import get_session_factory, with_tenant_tx
     from app.models.matching import ProductMatch, ShopeeProduct
     from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
-    from app.services.auto_prepare import AutoPrepareManager
+    from app.services.studio.auto_prepare import AutoPrepareManager
 
     user, token, _ = await create_verified_user(email="auto_prep_crawl@test.local", plan_code="vip1")
     headers = {"Authorization": f"Bearer {token}"}

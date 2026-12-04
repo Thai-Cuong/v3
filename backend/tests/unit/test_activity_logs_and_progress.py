@@ -11,6 +11,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.customer.library import get_realtime_dep
 from app.core.database import with_tenant_tx
 from app.core.quota import vn_today
 from app.main import app
@@ -18,10 +19,9 @@ from app.models.publishing import ActivityEvent, PublishJob
 from app.models.shopee import ShopeeAccount
 from app.models.studio import RenderJob
 from app.models.tiktok import DownloadJob, TiktokChannel, TiktokVideo
-from app.routers.library import get_realtime_dep
-from app.services.activity_log import log_activity, log_activity_batch, set_worker_realtime_proxy
-from app.services.publish_executor import PublishExecutor
-from app.services.task_tracker import enqueue_task, track_task, upsert_task
+from app.services.infra.activity_log import log_activity, log_activity_batch, set_worker_realtime_proxy
+from app.services.infra.task_tracker import enqueue_task, track_task, upsert_task
+from app.services.publishing.executor import PublishExecutor
 from tests.conftest import AdminFactory, UserFactory
 
 
@@ -199,14 +199,10 @@ async def test_unified_tasks_api_track_task_autofail_atomic_clear_and_stale_down
         ):
             raise RuntimeError("boom_unexpected")
 
-    # 2. GET /api/v3/tasks returns all 4 tasks in Redis + auto-recovers stale DownloadJob
+    # 2. GET /api/v3/tasks is strictly read-only (does NOT mutate DB); recovery happens in run_stale_recovery_tick
     list_resp = await async_client.get("/api/v3/tasks", headers=headers)
     assert list_resp.status_code == 200, list_resp.text
     data = list_resp.json()
-    assert data["queued_count"] == 1
-    assert data["running_count"] == 1
-    assert data["finished_count"] == 2
-    assert data["error_count"] == 1
     by_id = {it["id"]: it for it in data["items"]}
     assert by_id["download_q1"]["status"] == "queued"
     assert by_id["mix_r1"]["status"] == "running"
@@ -214,14 +210,34 @@ async def test_unified_tasks_api_track_task_autofail_atomic_clear_and_stale_down
     assert by_id["sched_all_crash"]["status"] == "error"
     assert "boom_unexpected" in by_id["sched_all_crash"]["detail"]
     assert by_id["sched_all_crash"]["updated_ms"] > 0
-    # Stale DownloadJob (>35 min old) was recovered to FAILED in DB and NOT shown as queued!
-    assert "download_749000999" not in by_id
+    # Verify GET /tasks did NOT mutate stale_dl in DB
+    db_session.expire_all()
+    async with with_tenant_tx(db_session, user.id):
+        still_queued = await db_session.get(DownloadJob, stale_dl_id)
+        assert still_queued is not None
+        assert still_queued.status == "QUEUED"
+
+    # Run stale recovery tick -> recovers stale DownloadJob (>30m) to FAILED in DB
+    from app.workers.scheduler import run_stale_recovery_tick
+
+    rec = await run_stale_recovery_tick({})
+    assert rec["download_recovered"] >= 1
     db_session.expire_all()
     async with with_tenant_tx(db_session, user.id):
         refreshed_dl = await db_session.get(DownloadJob, stale_dl_id)
         assert refreshed_dl is not None
         assert refreshed_dl.status == "FAILED"
-        assert refreshed_dl.error == "DOWNLOAD_INTERRUPTED"
+        assert refreshed_dl.error == "DOWNLOAD_TIMEOUT"
+
+    # After recovery, GET /api/v3/tasks returns exact 4 Redis tasks and excludes recovered stale download
+    list_resp2 = await async_client.get("/api/v3/tasks", headers=headers)
+    assert list_resp2.status_code == 200, list_resp2.text
+    data2 = list_resp2.json()
+    assert data2["queued_count"] == 1
+    assert data2["running_count"] == 1
+    assert data2["finished_count"] == 2
+    assert data2["error_count"] == 1
+    assert "download_749000999" not in {it["id"] for it in data2["items"]}
 
     # 3. DELETE /api/v3/tasks/finished atomically clears ONLY done & error, leaving queued & running intact
     orig_hub = getattr(app.state, "realtime_hub", None)

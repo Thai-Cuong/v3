@@ -28,6 +28,7 @@ from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.customer.accounts_crud import get_egress_dep, get_gateway_dep
 from app.core.database import get_session_factory, with_tenant_tx
 from app.core.errors import AppError
 from app.core.quota import vn_today
@@ -39,14 +40,13 @@ from app.models.quota import UsageDaily, UsageDailyAccount
 from app.models.shopee import PrewarmedProfile, ShopeeAccount
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokProduct, TiktokVideo
-from app.routers.accounts import get_egress_dep, get_gateway_dep
-from app.services.egress_client import EgressClient, EgressResponse
-from app.services.matcher_engine import MatchCandidate, MatcherEngine, _normalize_price_vnd
-from app.services.publish_executor import VOD_BIZ_ID, PublishExecutor, get_wangsu_iv
-from app.services.realtime_hub import RealtimeHub
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.shopee_headers import TlsProfile
-from app.services.tunnel_hub import TunnelHub
+from app.services.infra.egress_client import EgressClient, EgressResponse
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.infra.tunnel_hub import TunnelHub
+from app.services.matching.search_engine import MatchCandidate, MatcherEngine, _normalize_price_vnd
+from app.services.publishing.executor import VOD_BIZ_ID, PublishExecutor, get_wangsu_iv
+from app.services.shopee.gateway_timeline import ShopeeGateway
+from app.services.shopee.headers import TlsProfile
 from app.workers.scheduler import execute_publish_job, run_publish_scheduler_tick
 from tests.conftest import UserFactory
 
@@ -370,7 +370,7 @@ async def test_r1_aud007_arq_fanout_dedup_and_concurrent_worker_cas_claim_race(
     assert tick1["enqueued"] == 1
     assert tick1["executed"] == 0
     assert enqueued_records[0][0] == ("execute_publish_job", str(job_id), str(user.id))
-    assert enqueued_records[0][1]["_job_id"] == f"pub:{job_id}"
+    assert enqueued_records[0][1]["_job_id"] == f"pub:{job_id}:a0"
 
     # 2. Race 3 concurrent ARQ workers executing `execute_publish_job` on the EXACT same READY job_id!
     egress = _R1DomainEgress()
@@ -552,7 +552,7 @@ async def test_r1_aud009_http_cancelled_409_stale_date_today_quota_and_quickrun_
             ).scalars().all()
             assert len(qr_tr) == 1 and qr_tr[0].to_status == "SCHEDULED"
         assert len(qr_enqueued) == 1
-        assert qr_enqueued[0][1]["_job_id"] == f"pub:{created_pjob_id}"
+        assert qr_enqueued[0][1]["_job_id"] == f"pub:{created_pjob_id}:a0"
     finally:
         app.state.publish_executor = None
 
@@ -1261,7 +1261,7 @@ async def test_r1_aud033_http_xlsx_export_formula_neutralization_and_live_webhoo
         delivered_events.append({"method": method, "url": url, "body": kwargs.get("json_body")})
         return httpx.Response(200, json={"ok": True})
 
-    monkeypatch.setattr("app.services.webhook_notifier.safe_http_request", _mock_safe_http)
+    monkeypatch.setattr("app.services.infra.webhook_notifier.safe_http_request", _mock_safe_http)
 
     egress = _R1DomainEgress()
     tunnel = _R1DomainTunnelHub()

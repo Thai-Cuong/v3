@@ -48,10 +48,10 @@ from app.schemas.admin import (
     AdminWorkspaceUserInfo,
 )
 from app.schemas.auth import UserProfile
-from app.services.activity_log import emit_event_logged
 from app.services.admin.admin_audit_service import record_admin_audit
-from app.services.realtime_hub import get_realtime_hub
-from app.services.tunnel_hub import get_tunnel_hub
+from app.services.infra.activity_log import emit_event_logged
+from app.services.infra.realtime_hub import get_realtime_hub
+from app.services.infra.tunnel_hub import get_tunnel_hub
 
 
 async def disconnect_user_ws_hubs(request: Request, user_id: uuid.UUID) -> bool:

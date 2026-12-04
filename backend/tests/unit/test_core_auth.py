@@ -10,6 +10,7 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.health import clear_health_cache
 from app.core.config import Settings, get_settings
 from app.core.database import with_tenant_tx
 from app.core.mailer import send_email_otp
@@ -18,7 +19,6 @@ from app.core.security import REFRESH_COOKIE_NAME, sha256_hex
 from app.models.auth import EmailOutbox, EmailToken, User, UserSession
 from app.models.publishing import UserSetting
 from app.models.shopee import ShopeeAccount
-from app.routers.health import clear_health_cache
 
 
 def _extract_otp_from_preview(preview: str) -> str:

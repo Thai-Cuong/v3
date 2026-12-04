@@ -15,7 +15,7 @@ from app.core.config import get_settings
 from app.core.database import get_session_factory
 from app.core.redis_client import get_redis_queue
 from app.models.shopee import PrewarmedProfile
-from app.services.signer_client import SignerClient, get_signer_client
+from app.services.infra.signer_client import SignerClient, get_signer_client
 
 logger = logging.getLogger(__name__)
 

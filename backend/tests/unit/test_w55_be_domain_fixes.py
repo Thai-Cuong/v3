@@ -35,14 +35,14 @@ from app.models.shopee import PrewarmedProfile, ShopeeAccount
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokProduct, TiktokVideo
 from app.schemas.publishing import OutcomeReviewRequest
-from app.services.egress_client import EgressClient, EgressResponse
-from app.services.matcher_engine import MatchCandidate, MatcherEngine, _normalize_price_vnd
-from app.services.publish_executor import VOD_BIZ_ID, PublishExecutor, get_wangsu_iv
-from app.services.realtime_hub import RealtimeHub
-from app.services.sheet_importer import export_jobs_to_xlsx
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.tunnel_hub import TunnelHub
-from app.services.webhook_notifier import send_alert_webhook
+from app.services.infra.egress_client import EgressClient, EgressResponse
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.infra.tunnel_hub import TunnelHub
+from app.services.infra.webhook_notifier import send_alert_webhook
+from app.services.matching.search_engine import MatchCandidate, MatcherEngine, _normalize_price_vnd
+from app.services.publishing.executor import VOD_BIZ_ID, PublishExecutor, get_wangsu_iv
+from app.services.publishing.sheets import export_jobs_to_xlsx
+from app.services.shopee.gateway_timeline import ShopeeGateway
 from app.workers.scheduler import run_publish_scheduler_tick
 
 # ---------------------------------------------------------------------------
@@ -326,7 +326,7 @@ async def test_aud007_scheduler_arq_fanout_and_atomic_cas_claim(
     assert summary["enqueued"] == 1
     assert summary["executed"] == 0  # NOT executed inline inside cron tick!
     assert enqueued_calls[0][0] == ("execute_publish_job", str(job_id), str(user.id))
-    assert enqueued_calls[0][1]["_job_id"] == f"pub:{job_id}"
+    assert enqueued_calls[0][1]["_job_id"] == f"pub:{job_id}:a0"
 
     # 2. Verify atomic CAS: simulate another worker claiming job to RUNNING between pre-load and CAS UPDATE
     egress = _RecordingEgress()
@@ -1024,7 +1024,7 @@ async def test_aud033_excel_formula_neutralization_and_webhook_alerts(
         sent_webhooks.append({"method": method, "url": url, "json_body": kwargs.get("json_body")})
         return httpx.Response(200, json={"ok": True})
 
-    monkeypatch.setattr("app.services.webhook_notifier.safe_http_request", _fake_safe_http)
+    monkeypatch.setattr("app.services.infra.webhook_notifier.safe_http_request", _fake_safe_http)
 
     delivered = await send_alert_webhook(
         user.id,

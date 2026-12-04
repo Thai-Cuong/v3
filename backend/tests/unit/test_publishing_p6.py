@@ -30,8 +30,11 @@ from app.models.quota import UsageDailyAccount
 from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset, RenderJob
 from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
-from app.services.egress_client import EgressClient, EgressResponse
-from app.services.publish_executor import (
+from app.services.infra.egress_client import EgressClient, EgressResponse
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.infra.tunnel_hub import TunnelHub
+from app.services.infra.tunnel_proxy_client import TunnelProxyClient
+from app.services.publishing.executor import (
     VOD_BIZ_ID,
     PublishExecutor,
     decrypt_vod_token,
@@ -39,10 +42,7 @@ from app.services.publish_executor import (
     parse_strict_int64,
     sign_shopeeuss_s3_headers,
 )
-from app.services.realtime_hub import RealtimeHub
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.tunnel_hub import TunnelHub
-from app.services.tunnel_proxy_client import TunnelProxyClient
+from app.services.shopee.gateway_timeline import ShopeeGateway
 from app.workers.arq_settings import WorkerSettings
 from app.workers.scheduler import run_publish_scheduler_tick, run_stale_recovery_tick
 

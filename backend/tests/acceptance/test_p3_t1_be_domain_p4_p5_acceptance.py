@@ -47,6 +47,7 @@ from PIL import Image
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.customer import library as library_router_mod
 from app.core.config import get_settings
 from app.core.database import with_tenant_tx
 from app.core.errors import AppError, ErrorCode
@@ -60,12 +61,11 @@ from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset, MixPreset, RenderJob
 from app.models.tiktok import DownloadJob, TiktokChannel, TiktokProduct, TiktokVideo
-from app.routers import library as library_router_mod
-from app.services.egress_client import EgressClient, EgressInternalError
-from app.services.matcher_engine import MatcherEngine
-from app.services.realtime_hub import RealtimeHub
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.tiktok_crawler import TiktokCrawlerService
+from app.services.infra.egress_client import EgressClient, EgressInternalError
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.matching.search_engine import MatcherEngine
+from app.services.shopee.gateway_timeline import ShopeeGateway
+from app.services.tiktok.crawler_service import TiktokCrawlerService
 from tests.conftest import V3_ROOT, UserFactory
 
 # 19-digit IDs strictly > JS Number.MAX_SAFE_INTEGER (9_007_199_254_740_991) ending in odd digits

@@ -27,11 +27,11 @@ from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import ShopeeAccount
 from app.models.studio import MediaAsset, MixPreset, RenderJob
 from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo
-from app.services.egress_client import EgressClient
-from app.services.matcher_engine import MatcherEngine
-from app.services.realtime_hub import RealtimeHub
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.tiktok_crawler import TiktokCrawlerService
+from app.services.infra.egress_client import EgressClient
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.matching.search_engine import MatcherEngine
+from app.services.shopee.gateway_timeline import ShopeeGateway
+from app.services.tiktok.crawler_service import TiktokCrawlerService
 from tests.conftest import UserFactory
 
 LONG_VIDEO_ID = "7456789012345678917"  # 19-digit ID (> JS MAX_SAFE_INTEGER)
@@ -1185,7 +1185,7 @@ async def test_r1_regression_fixes_bug_dom_w3_01_to_05(
         _ = require_https
         return url
 
-    monkeypatch.setattr("app.services.matcher_engine.async_validate_public_url", _fake_validate_public_url)
+    monkeypatch.setattr("app.services.matching.search_engine.async_validate_public_url", _fake_validate_public_url)
     async with with_tenant_tx(db_session, user.id):
         db_session.add(
             TiktokProduct(

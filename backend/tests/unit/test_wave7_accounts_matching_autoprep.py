@@ -18,25 +18,25 @@ from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.customer import accounts_sync as accounts_router
 from app.core.database import with_tenant_tx
 from app.core.security import encrypt_secret
 from app.main import app
 from app.models.matching import ProductMatch, ShopeeProduct
 from app.models.shopee import ShopeeAccount, ShopeeAccountVideo
 from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo, TiktokVideoProduct
-from app.routers import accounts as accounts_router
-from app.routers.studio import to_go_mix_options
-from app.services.auto_prepare import AutoPrepareManager
-from app.services.egress_client import EgressResponse
-from app.services.matcher_engine import (
+from app.services.infra.egress_client import EgressResponse
+from app.services.infra.realtime_hub import RealtimeHub
+from app.services.infra.tunnel_hub import TunnelRpcError
+from app.services.matching.search_engine import (
     MatcherEngine,
     calc_pdp_if_none_match,
     normalize_detected_boxes,
 )
-from app.services.realtime_hub import RealtimeHub
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.tiktok_crawler import TiktokCrawlerService
-from app.services.tunnel_hub import TunnelRpcError
+from app.services.shopee.gateway_timeline import ShopeeGateway
+from app.services.studio.auto_prepare import AutoPrepareManager
+from app.services.studio.mix_options import to_go_mix_options
+from app.services.tiktok.crawler_service import TiktokCrawlerService
 from tests.conftest import UserFactory
 
 

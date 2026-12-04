@@ -24,6 +24,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
+from app.api.customer.auth import _client_ip, get_current_user
 from app.core.config import Settings
 from app.core.database import (
     call_get_runnable_publish_jobs,
@@ -43,8 +44,7 @@ from app.models.auth import EmailToken, User
 from app.models.publishing import PublishJob
 from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import PrewarmedProfile, ShopeeAccount
-from app.routers.auth import _client_ip, get_current_user
-from app.services.egress_client import (
+from app.services.infra.egress_client import (
     ALLOWED_PROXY_SCHEMES,
     EgressClient,
     EgressInternalError,
@@ -52,7 +52,7 @@ from app.services.egress_client import (
     ProxySSRFError,
     validate_proxy_url,
 )
-from app.services.signer_client import SignerClient
+from app.services.infra.signer_client import SignerClient
 from app.workers.arq_settings import build_worker_jobs
 from app.workers.profile_prewarmer import (
     DEFAULT_PREWARMER_MAX_BATCH,
@@ -404,8 +404,9 @@ async def test_aud011_otp_for_update_prevents_concurrent_bypass(
     async_client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
-    # Verify auth router uses with_for_update() on EmailToken in both verify_email and reset_password
-    auth_src = (V3_ROOT / "backend" / "app" / "routers" / "auth.py").read_text(encoding="utf-8")
+    # Verify auth services use with_for_update() on RefreshSession & EmailToken (verify_email + reset_password)
+    auth_dir = V3_ROOT / "backend" / "app" / "services" / "auth"
+    auth_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(auth_dir.glob("*.py")))
     assert auth_src.count(".with_for_update()") >= 3  # refresh + verify_email + reset_password
 
     reg = await async_client.post(

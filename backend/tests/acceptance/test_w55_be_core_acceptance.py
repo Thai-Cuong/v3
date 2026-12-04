@@ -35,6 +35,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.customer.accounts_crud import get_egress_dep, get_gateway_dep
+from app.api.customer.auth import get_current_user
 from app.core.config import Settings
 from app.core.database import (
     call_get_runnable_publish_jobs,
@@ -60,9 +62,7 @@ from app.models.auth import EmailToken, User
 from app.models.publishing import PublishJob
 from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import PrewarmedProfile, ShopeeAccount
-from app.routers.accounts import get_egress_dep, get_gateway_dep
-from app.routers.auth import get_current_user
-from app.services.egress_client import (
+from app.services.infra.egress_client import (
     ALLOWED_PROXY_SCHEMES,
     EgressClient,
     EgressInternalError,
@@ -70,8 +70,8 @@ from app.services.egress_client import (
     ProxySSRFError,
     validate_proxy_url,
 )
-from app.services.shopee_gateway import ShopeeGateway
-from app.services.signer_client import SignerClient
+from app.services.infra.signer_client import SignerClient
+from app.services.shopee.gateway_timeline import ShopeeGateway
 from app.workers.arq_settings import build_worker_jobs
 from app.workers.profile_prewarmer import (
     DEFAULT_PREWARMER_MAX_BATCH,

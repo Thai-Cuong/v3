@@ -24,9 +24,9 @@ from app.core.errors import ErrorCode
 from app.models.auth import User
 from app.models.publishing import UserSetting
 from app.models.shopee import ShopeeAccount
-from app.services.egress_client import EgressClient, EgressInternalError, _sync_tls_client_request
-from app.services.signer_client import SignerClient, SignerClientError
-from app.services.tunnel_hub import TunnelOfflineError
+from app.services.infra.egress_client import EgressClient, EgressInternalError, _sync_tls_client_request
+from app.services.infra.signer_client import SignerClient, SignerClientError
+from app.services.infra.tunnel_hub import TunnelOfflineError
 
 
 async def test_c1_signer_client_discards_socket_on_cancel_and_detects_req_id_mismatch() -> None:
@@ -318,7 +318,7 @@ async def test_m3_p1_settings_hides_fallback_cookie_enc_and_avoids_409(
 
 
 async def test_hotfix_proxy_credentials_no_double_encoding_and_error_wrapping() -> None:
-    from app.services.egress_client import (
+    from app.services.infra.egress_client import (
         EgressInternalError,
         _validate_and_resolve_proxy,
         normalize_proxy_input,
@@ -363,9 +363,9 @@ async def test_hotfix_auth_client_ip_filters_garbage_and_change_password_keeps_d
 ) -> None:
     from starlette.requests import Request
 
+    from app.api.customer.auth import _client_ip
     from app.core.config import Settings
     from app.main import app as fastapi_app
-    from app.routers.auth import _client_ip
 
     cfg = Settings(trusted_proxy_ips="10.0.0.1")
     req = Request(
@@ -399,8 +399,8 @@ async def test_hotfix_auth_client_ip_filters_garbage_and_change_password_keeps_d
 
     monkeypatch.setattr(fastapi_app.state, "tunnel_hub", _FakeTunnelHub(), raising=False)
     monkeypatch.setattr(fastapi_app.state, "realtime_hub", _FakeRealtimeHub(), raising=False)
-    monkeypatch.setattr("app.routers.auth.get_tunnel_hub", lambda: fastapi_app.state.tunnel_hub)
-    monkeypatch.setattr("app.routers.auth.get_realtime_hub", lambda: fastapi_app.state.realtime_hub)
+    monkeypatch.setattr("app.services.auth.customer_auth_service.get_tunnel_hub", lambda: fastapi_app.state.tunnel_hub)
+    monkeypatch.setattr("app.services.auth.customer_auth_service.get_realtime_hub", lambda: fastapi_app.state.realtime_hub)
 
     resp = await async_client.post(
         "/api/v3/auth/change-password",
@@ -416,7 +416,7 @@ def test_hotfix_arq_unquotes_password_and_corrupt_xlsx_raises_value_error() -> N
     import io
     import zipfile
 
-    from app.services.sheet_importer import parse_xlsx_bytes
+    from app.services.publishing.sheets import parse_xlsx_bytes
     from app.workers.arq_settings import parse_arq_redis_settings
 
     rs = parse_arq_redis_settings("redis://usr%3A1:p%40ss%231@redis-queue:6379/2")

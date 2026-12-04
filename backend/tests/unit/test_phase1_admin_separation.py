@@ -686,7 +686,7 @@ async def test_tc_r1_7_dual_cookies_parallel_sessions_and_independent_logout(
     async def _always_429(*args: Any, **kwargs: Any) -> None:
         raise AppError(status_code=429, code=ErrorCode.RATE_LIMIT_EXCEEDED, message="Rate limited")
 
-    monkeypatch.setattr("app.routers.auth.enforce_rate_limit", _always_429)
+    monkeypatch.setattr("app.services.auth.customer_auth_service.enforce_rate_limit", _always_429)
     monkeypatch.setattr("app.services.admin.admin_auth_service._enforce_rl", _always_429)
 
     r_cu_429 = await async_client.post("/api/v3/auth/refresh", cookies={REFRESH_COOKIE_NAME: c_customer_3})
@@ -1209,7 +1209,7 @@ async def test_tc_r1_12_channels_cooldown_zero_anti_enum_lockout_429_and_setting
     assert eff_a.tiktok_crawl_cooldown_sec == 0
 
     from app.models.tiktok import TiktokChannel
-    from app.services.tiktok_crawler import CrawlChannelSummary, get_tiktok_crawler
+    from app.services.tiktok.crawler_service import CrawlChannelSummary, get_tiktok_crawler
 
     async with with_tenant_tx(db_session, u_a.id):
         ch_r112 = TiktokChannel(user_id=u_a.id, handle="r112_zero_cd", display_name="Zero CD")

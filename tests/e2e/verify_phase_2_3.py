@@ -570,7 +570,7 @@ async def _run_live_prewarmer(
 ) -> dict[str, Any]:
     """Run real `run_profile_prewarmer` against live Signer Pool & Shopee `/v3/shpsec/report` (`b1_len == 76`)."""
     sys.path.insert(0, str(repo_root / "backend"))
-    from app.services.signer_client import SignerClient
+    from app.services.infra.signer_client import SignerClient
     from app.workers.profile_prewarmer import run_profile_prewarmer
     from sqlalchemy.ext.asyncio import (
         AsyncSession,
@@ -842,7 +842,7 @@ async def _verify_tc_2_3_and_2_4(
     recorder: NetworkAndConsoleRecorder,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     sys.path.insert(0, str(repo_root / "backend"))
-    from app.services.tunnel_proxy_client import get_action_timeouts
+    from app.services.infra.tunnel_proxy_client import get_action_timeouts
 
     async with httpx.AsyncClient(base_url=api_url, timeout=30.0) as client:
         # TC-2.4a: 401 when missing/invalid X-Internal-Secret

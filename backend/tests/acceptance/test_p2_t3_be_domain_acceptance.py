@@ -39,6 +39,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.customer import accounts_crud as accounts_router_mod
+from app.api.customer import accounts_sync as accounts_sync_router_mod
 from app.core.config import get_settings
 from app.core.database import with_tenant_tx
 from app.core.errors import AppError
@@ -47,10 +49,9 @@ from app.main import create_app
 from app.models.publishing import PublishJob, UserSetting
 from app.models.quota import ApiUsageLedger, UsageDaily
 from app.models.shopee import PrewarmedProfile, ShopeeDeviceProfile, ShopeeUidRegistry
-from app.routers import accounts as accounts_router_mod
-from app.services.egress_client import EgressClient, EgressResponse, ProxySSRFError, validate_proxy_url
-from app.services.shopee_gateway import VALID_NOTIF_CATEGORIES, ShopeeGateway
-from app.services.shopee_headers import (
+from app.services.infra.egress_client import EgressClient, EgressResponse, ProxySSRFError, validate_proxy_url
+from app.services.shopee.gateway_timeline import VALID_NOTIF_CATEGORIES, ShopeeGateway
+from app.services.shopee.headers import (
     DeviceInfo,
     HeaderGroup,
     build_shopee_headers,
@@ -390,6 +391,7 @@ async def r1_domain_env() -> AsyncIterator[tuple[AsyncClient, R1ReplayTunnelHub,
     # Guard against duplicate router mount once P2_T1_be_core dynamic wiring is merged on integration/wave-2
     if not any(getattr(r, "path", "").startswith("/api/v3/accounts") for r in test_app.routes):
         test_app.include_router(accounts_router_mod.router)
+        test_app.include_router(accounts_sync_router_mod.router)
 
     hub = R1ReplayTunnelHub()
     signer = R1ReplaySigner()
@@ -1217,6 +1219,7 @@ async def test_r1_empty_prewarmed_fallback_64bit_uids_over_real_pool_server_tcp_
         test_app: FastAPI = create_app()
         if not any(getattr(r, "path", "").startswith("/api/v3/accounts") for r in test_app.routes):
             test_app.include_router(accounts_router_mod.router)
+            test_app.include_router(accounts_sync_router_mod.router)
         test_app.state.tunnel_hub = hub
         test_app.state.egress_client = egress
         test_app.state.shopee_gateway = gateway

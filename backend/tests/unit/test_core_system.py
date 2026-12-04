@@ -27,13 +27,13 @@ from app.main import app, create_app
 from app.models.publishing import ActivityEvent, PublishJob
 from app.models.shopee import ShopeeAccount
 from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo
-from app.services.caption_builder import (
+from app.services.publishing.caption_builder import (
     MAX_SHOPEE_CAPTION_LENGTH,
     build_publish_caption,
     normalize_hashtags,
     truncate_caption_safe,
 )
-from app.services.sheet_importer import (
+from app.services.publishing.sheets import (
     build_google_sheets_csv_url,
     export_jobs_to_xlsx,
     fetch_google_sheets_csv,
@@ -710,7 +710,7 @@ async def test_webhook_endpoint_ssrf_guard_blocks_private_and_allows_https_publi
         assert kwargs.get("require_https") is True
         return httpx.Response(204)
 
-    monkeypatch.setattr("app.routers.system.safe_http_request", _fake_safe_http_request)
+    monkeypatch.setattr("app.services.system.diagnostics_service.safe_http_request", _fake_safe_http_request)
     ok_resp = await async_client.post(
         "/api/v3/system/test-webhook",
         headers=headers,
