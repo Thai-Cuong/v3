@@ -21,6 +21,8 @@ import (
 	fhttp "github.com/bogdanfinn/fhttp"
 	fhttp2 "github.com/bogdanfinn/fhttp/http2"
 	butls "github.com/bogdanfinn/utls"
+
+	"svs/desktop/internal/netguard"
 )
 
 const (
@@ -62,83 +64,8 @@ type proxyExecOpts struct {
 	skipTargetOK bool
 }
 
-func okHttp4Android13SpecWithALPN(alpn []string) *butls.ClientHelloSpec {
-	return &butls.ClientHelloSpec{
-		TLSVersMin: butls.VersionTLS12,
-		TLSVersMax: butls.VersionTLS13,
-		CipherSuites: []uint16{
-			butls.TLS_AES_128_GCM_SHA256,
-			butls.TLS_AES_256_GCM_SHA384,
-			butls.TLS_CHACHA20_POLY1305_SHA256,
-			butls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-			butls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-			butls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-			butls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-			butls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			butls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-			butls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
-			butls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
-			butls.TLS_RSA_WITH_AES_128_GCM_SHA256,
-			butls.TLS_RSA_WITH_AES_256_GCM_SHA384,
-			butls.TLS_RSA_WITH_AES_128_CBC_SHA,
-			butls.TLS_RSA_WITH_AES_256_CBC_SHA,
-		},
-		CompressionMethods: []byte{0x00},
-		Extensions: butls.ShuffleChromeTLSExtensions([]butls.TLSExtension{
-			&butls.SNIExtension{},
-			&butls.ExtendedMasterSecretExtension{},
-			&butls.RenegotiationInfoExtension{Renegotiation: butls.RenegotiateOnceAsClient},
-			&butls.SupportedCurvesExtension{Curves: []butls.CurveID{
-				butls.X25519,
-				butls.CurveP256,
-				butls.CurveP384,
-			}},
-			&butls.SupportedPointsExtension{SupportedPoints: []byte{0x00}},
-			&butls.SessionTicketExtension{},
-			&butls.ALPNExtension{AlpnProtocols: alpn},
-			&butls.StatusRequestExtension{},
-			&butls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []butls.SignatureScheme{
-				butls.ECDSAWithP256AndSHA256,
-				butls.PSSWithSHA256,
-				butls.PKCS1WithSHA256,
-				butls.ECDSAWithP384AndSHA384,
-				butls.PSSWithSHA384,
-				butls.PKCS1WithSHA384,
-				butls.PSSWithSHA512,
-				butls.PKCS1WithSHA512,
-				butls.PKCS1WithSHA1,
-			}},
-			&butls.SCTExtension{},
-			&butls.PSKKeyExchangeModesExtension{Modes: []uint8{butls.PskModeDHE}},
-			&butls.SupportedVersionsExtension{Versions: []uint16{
-				butls.VersionTLS13,
-				butls.VersionTLS12,
-			}},
-			&butls.KeyShareExtension{KeyShares: []butls.KeyShare{
-				{Group: butls.X25519},
-			}},
-		}),
-	}
-}
-
 func handshakeOkHttp4(ctx context.Context, rawConn net.Conn, targetAddr string, alpn []string, insecure bool) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(targetAddr)
-	if err != nil {
-		host = targetAddr
-	}
-	uconn := butls.UClient(rawConn, &butls.Config{
-		ServerName:         host,
-		InsecureSkipVerify: insecure,
-	}, butls.HelloCustom, false, false)
-	if err := uconn.ApplyPreset(okHttp4Android13SpecWithALPN(alpn)); err != nil {
-		_ = rawConn.Close()
-		return nil, fmt.Errorf("apply okhttp4 uTLS preset: %w", err)
-	}
-	if err := uconn.HandshakeContext(ctx); err != nil {
-		_ = rawConn.Close()
-		return nil, err
-	}
-	return uconn, nil
+	return netguard.HandshakeOkHttp4(ctx, rawConn, targetAddr, alpn, insecure)
 }
 
 // setHeaderExact writes a header preserving its exact wire casing (critical for

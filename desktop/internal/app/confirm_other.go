@@ -1,6 +1,6 @@
 //go:build !windows
 
-package main
+package app
 
 func confirmRePair(_ string) bool {
 	return true

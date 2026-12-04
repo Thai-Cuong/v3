@@ -9,13 +9,13 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
+
+	"svs/desktop/internal/netguard"
 )
 
 const maxDownloadBytes = 500 * 1024 * 1024 // 500 MB
@@ -69,100 +69,8 @@ func validateDownloadURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-var specialBlockedPrefixes []netip.Prefix
-
-func init() {
-	for _, cidr := range []string{
-		"0.0.0.0/8",       // RFC 1122 "this network"
-		"10.0.0.0/8",      // RFC 1918
-		"100.64.0.0/10",   // RFC 6598 CGNAT
-		"127.0.0.0/8",     // Loopback
-		"169.254.0.0/16",  // Link-local / Cloud IMDS
-		"172.16.0.0/12",   // RFC 1918
-		"192.0.0.0/24",    // IETF protocol assignments
-		"192.0.2.0/24",    // TEST-NET-1
-		"192.168.0.0/16",  // RFC 1918
-		"198.18.0.0/15",   // Benchmarking
-		"198.51.100.0/24", // TEST-NET-2
-		"203.0.113.0/24",  // TEST-NET-3
-		"224.0.0.0/4",     // Multicast
-		"240.0.0.0/4",     // Reserved / Broadcast
-		"::/128",          // Unspecified
-		"::1/128",         // Loopback
-		"64:ff9b::/96",    // NAT64
-		"64:ff9b:1::/48",  // NAT64 local-use
-		"100::/64",        // Discard
-		"2001::/32",       // Teredo
-		"2001:db8::/32",   // Documentation
-		"2002::/16",       // 6to4
-		"fc00::/7",        // Unique local IPv6 (ULA)
-		"fe80::/10",       // Link-local IPv6
-		"fec0::/10",       // Deprecated site-local IPv6
-		"ff00::/8",        // Multicast IPv6
-	} {
-		if p, err := netip.ParsePrefix(cidr); err == nil {
-			specialBlockedPrefixes = append(specialBlockedPrefixes, p)
-		}
-	}
-}
-
-func isNumericIPLabel(s string) bool {
-	if s == "" || strings.Contains(s, "_") || strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
-		return false
-	}
-	_, err := strconv.ParseUint(s, 0, 64)
-	return err == nil
-}
-
-func isNonStandardNumericIP(host string) bool {
-	h := strings.TrimSpace(strings.TrimRight(strings.ToLower(host), "."))
-	if h == "" || strings.Contains(h, ":") {
-		return false
-	}
-	if isNumericIPLabel(h) {
-		return true
-	}
-	parts := strings.Split(h, ".")
-	if len(parts) < 2 || len(parts) > 4 {
-		return false
-	}
-	for _, p := range parts {
-		if !isNumericIPLabel(p) {
-			return false
-		}
-	}
-	if len(parts) != 4 {
-		return true
-	}
-	for _, p := range parts {
-		if len(p) > 1 && p[0] == '0' {
-			return true
-		}
-		if _, err := strconv.ParseUint(p, 10, 8); err != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func isBlockedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
-		return true
-	}
-	for _, p := range specialBlockedPrefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return netguard.IsBlockedIP(ip)
 }
 
 func validatePublicURL(raw string) error {
@@ -181,53 +89,18 @@ func validatePublicURL(raw string) error {
 		strings.HasSuffix(host, ".localdomain") {
 		return fmt.Errorf("private host blocked")
 	}
-	if isNonStandardNumericIP(host) {
+	if netguard.IsNonStandardNumericIP(host) {
 		return fmt.Errorf("private IP blocked")
 	}
-	if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
+	if ip := net.ParseIP(host); ip != nil && netguard.IsBlockedIP(ip) {
 		return fmt.Errorf("private IP blocked")
 	}
 	return nil
 }
 
 func newSafeDownloadClient(timeout time.Duration) *http.Client {
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			host = strings.TrimSuffix(strings.ToLower(host), ".")
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil || len(ips) == 0 {
-				return nil, fmt.Errorf("dns lookup failed for %s: %w", host, err)
-			}
-			var v4s, v6s []net.IP
-			for _, ipa := range ips {
-				if isBlockedIP(ipa.IP) {
-					return nil, fmt.Errorf("private_ip_blocked")
-				}
-				if ipa.IP.To4() != nil {
-					v4s = append(v4s, ipa.IP)
-				} else {
-					v6s = append(v6s, ipa.IP)
-				}
-			}
-			ordered := append(v4s, v6s...)
-			var lastErr error
-			for _, ip := range ordered {
-				conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if derr == nil {
-					return conn, nil
-				}
-				lastErr = derr
-			}
-			if lastErr == nil {
-				lastErr = fmt.Errorf("dial failed")
-			}
-			return nil, lastErr
-		},
+		DialContext:         netguard.SafeDialContext,
 		TLSHandshakeTimeout: 15 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
 	}
@@ -265,10 +138,22 @@ type DownloadResult struct {
 // DownloadMP4 streams a TikTok CDN MP4 directly to the user's PC disk (0 bytes through VPS),
 // computes MD5 + SHA256, validates container integrity via ffprobe, and registers in AssetStore.
 func DownloadMP4(ctx context.Context, store *AssetStore, assetID, cdnURL, ttChainToken string) (*DownloadResult, error) {
+	client := newSafeDownloadClient(4 * time.Minute)
+	defer client.CloseIdleConnections()
+	return downloadMP4WithClient(ctx, store, assetID, cdnURL, ttChainToken, client, false)
+}
+
+func downloadMP4WithClient(ctx context.Context, store *AssetStore, assetID, cdnURL, ttChainToken string, client *http.Client, skipURLValidation bool) (*DownloadResult, error) {
 	if err := ValidateAssetID(assetID); err != nil {
 		return nil, err
 	}
-	parsedURL, err := validateDownloadURL(cdnURL)
+	var parsedURL *url.URL
+	var err error
+	if skipURLValidation {
+		parsedURL, err = url.Parse(strings.TrimSpace(cdnURL))
+	} else {
+		parsedURL, err = validateDownloadURL(cdnURL)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -282,8 +167,6 @@ func DownloadMP4(ctx context.Context, store *AssetStore, assetID, cdnURL, ttChai
 		req.Header.Set("Cookie", "tt_chain_token="+ttChainToken)
 	}
 
-	client := newSafeDownloadClient(4 * time.Minute)
-	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("download mp4: %w", err)
@@ -360,26 +243,4 @@ func DownloadMP4(ctx context.Context, store *AssetStore, assetID, cdnURL, ttChai
 		DurationMS: meta.DurationMS,
 		Meta:       meta,
 	}, nil
-}
-
-// IsValidVideoMagicHeader checks for valid MP4/MOV ISO BMFF container atoms or WebM/MKV EBML magic bytes.
-func IsValidVideoMagicHeader(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	var hdr [16]byte
-	n, err := io.ReadFull(f, hdr[:12])
-	if err != nil || n < 12 {
-		return false
-	}
-	box := string(hdr[4:8])
-	if box == "ftyp" || box == "moov" || box == "mdat" || box == "wide" || box == "free" {
-		return true
-	}
-	if hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3 {
-		return true
-	}
-	return false
 }

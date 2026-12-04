@@ -4,25 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net"
 	"net/http"
-	"net/netip"
-	"net/textproto"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
+	"svs/desktop/internal/netguard"
 )
 
 // allowInsecureLocalhostForTests is strictly false in production binaries; unit tests in
@@ -39,100 +33,8 @@ var allowedCDNHostSuffixes = []string{
 	".ourwebpic.com",
 }
 
-var blockedUploadPrefixes []netip.Prefix
-
-func init() {
-	for _, cidr := range []string{
-		"0.0.0.0/8",       // RFC 1122 "this network"
-		"10.0.0.0/8",      // RFC 1918
-		"100.64.0.0/10",   // RFC 6598 CGNAT
-		"127.0.0.0/8",     // Loopback
-		"169.254.0.0/16",  // Link-local / Cloud IMDS
-		"172.16.0.0/12",   // RFC 1918
-		"192.0.0.0/24",    // IETF protocol assignments
-		"192.0.2.0/24",    // TEST-NET-1
-		"192.168.0.0/16",  // RFC 1918
-		"198.18.0.0/15",   // Benchmarking
-		"198.51.100.0/24", // TEST-NET-2
-		"203.0.113.0/24",  // TEST-NET-3
-		"224.0.0.0/4",     // Multicast
-		"240.0.0.0/4",     // Reserved / Broadcast
-		"::/128",          // Unspecified
-		"::1/128",         // Loopback
-		"64:ff9b::/96",    // NAT64
-		"64:ff9b:1::/48",  // NAT64 local-use
-		"100::/64",        // Discard
-		"2001::/32",       // Teredo
-		"2001:db8::/32",   // Documentation
-		"2002::/16",       // 6to4
-		"fc00::/7",        // Unique local IPv6 (ULA)
-		"fe80::/10",       // Link-local IPv6
-		"fec0::/10",       // Deprecated site-local IPv6
-		"ff00::/8",        // Multicast IPv6
-	} {
-		if p, err := netip.ParsePrefix(cidr); err == nil {
-			blockedUploadPrefixes = append(blockedUploadPrefixes, p)
-		}
-	}
-}
-
-func isNumericIPLabel(s string) bool {
-	if s == "" || strings.Contains(s, "_") || strings.HasPrefix(s, "+") || strings.HasPrefix(s, "-") {
-		return false
-	}
-	_, err := strconv.ParseUint(s, 0, 64)
-	return err == nil
-}
-
-func isNonStandardNumericIP(host string) bool {
-	h := strings.TrimSpace(strings.TrimRight(strings.ToLower(host), "."))
-	if h == "" || strings.Contains(h, ":") {
-		return false
-	}
-	if isNumericIPLabel(h) {
-		return true
-	}
-	parts := strings.Split(h, ".")
-	if len(parts) < 2 || len(parts) > 4 {
-		return false
-	}
-	for _, p := range parts {
-		if !isNumericIPLabel(p) {
-			return false
-		}
-	}
-	if len(parts) != 4 {
-		return true
-	}
-	for _, p := range parts {
-		if len(p) > 1 && p[0] == '0' {
-			return true
-		}
-		if _, err := strconv.ParseUint(p, 10, 8); err != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func isBlockedUploadIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() || addr.IsMulticast() {
-		return true
-	}
-	for _, p := range blockedUploadPrefixes {
-		if p.Contains(addr) {
-			return true
-		}
-	}
-	return false
+	return netguard.IsBlockedIP(ip)
 }
 
 func validateCDNURL(raw string) (*url.URL, error) {
@@ -176,58 +78,23 @@ func newSafeCDNClientWithProxy(timeout time.Duration, proxyURL *url.URL) *http.C
 			},
 		}
 	}
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-	safeDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, strings.TrimSuffix(strings.ToLower(host), "."))
-		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("dns lookup failed: %w", err)
-		}
-		var v4s, v6s []net.IP
-		for _, ipa := range ips {
-			if isBlockedUploadIP(ipa.IP) {
-				return nil, fmt.Errorf("private_ip_blocked")
-			}
-			if ipa.IP.To4() != nil {
-				v4s = append(v4s, ipa.IP)
-			} else {
-				v6s = append(v6s, ipa.IP)
-			}
-		}
-		ordered := append(v4s, v6s...)
-		var lastErr error
-		for _, ip := range ordered {
-			conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if derr == nil {
-				return conn, nil
-			}
-			lastErr = derr
-		}
-		if lastErr == nil {
-			lastErr = fmt.Errorf("dial failed")
-		}
-		return nil, lastErr
-	}
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   false,
-		DialContext:         safeDial,
+		DialContext:         netguard.SafeDialContext,
 		TLSHandshakeTimeout: 15 * time.Second,
 		IdleConnTimeout:     30 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			var rawConn net.Conn
 			var err error
 			if proxyURL != nil {
-				rawConn, err = dialProxyConnect(ctx, safeDial, proxyURL, addr)
+				rawConn, err = netguard.DialProxyConnect(ctx, netguard.SafeDialContext, proxyURL, addr)
 			} else {
-				rawConn, err = safeDial(ctx, network, addr)
+				rawConn, err = netguard.SafeDialContext(ctx, network, addr)
 			}
 			if err != nil {
 				return nil, err
 			}
-			return handshakeOkHttp4Android13(ctx, rawConn, addr)
+			return netguard.HandshakeOkHttp4Android13(ctx, rawConn, addr)
 		},
 	}
 	return &http.Client{
@@ -286,14 +153,6 @@ func resolveUploadProxy(egressMode, rawProxyURL string) (*url.URL, error) {
 		return nil, nil
 	}
 	return validateProxyURL(raw)
-}
-
-func okHttpFormBoundary() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "----OkHttpFormBoundary" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-	}
-	return "----OkHttpFormBoundary" + hex.EncodeToString(b[:])
 }
 
 // UploadS3SigV4 uploads an MP4 file directly from the user's PC to Shopee USS S3.
@@ -535,289 +394,6 @@ func UploadS3SigV4WithOpts(ctx context.Context, endpointURL, accessKey, secretKe
 		return fmt.Errorf("s3 complete multipart HTTP %d: %s", compCode, string(compBody))
 	}
 	return nil
-}
-
-// UploadWangsuFallback streams an MP4 to Shopee's Wangsu fallback CDN (`up-ws-vn.vod.susercontent.com/file/upload`).
-func UploadWangsuFallback(ctx context.Context, uploadURL, authToken, vid, filePath string, opts ...CDNUploadOpts) error {
-	if _, err := validateCDNURL(uploadURL); err != nil {
-		return err
-	}
-	var opt CDNUploadOpts
-	if len(opts) > 0 {
-		opt = opts[0]
-	}
-	proxyURL, err := resolveUploadProxy(opt.EgressMode, opt.ProxyURL)
-	if err != nil {
-		return fmt.Errorf("wangsu upload proxy error: %w", err)
-	}
-	f, err := os.Open(filePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	pr, pw := io.Pipe()
-	defer pr.Close() // Always unblock writer goroutine if request fails or exits early.
-	mw := multipart.NewWriter(pw)
-	doneCh := make(chan struct{})
-	go func() {
-		defer close(doneCh)
-		if err := mw.WriteField("token", authToken); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if err := mw.WriteField("key", vid+".mp4"); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		part, err := mw.CreateFormFile("file", vid+".mp4")
-		if err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if _, err := io.Copy(part, f); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		if err := mw.Close(); err != nil {
-			_ = pw.CloseWithError(err)
-			return
-		}
-		_ = pw.Close()
-	}()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, pr)
-	if err != nil {
-		_ = pr.Close()
-		<-doneCh
-		return err
-	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("User-Agent", "WCS-Android-SDK-1.6.8")
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-
-	client := newSafeCDNClientWithProxy(5*time.Minute, proxyURL)
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
-	if err != nil {
-		_ = pr.Close()
-		<-doneCh
-		return err
-	}
-	defer resp.Body.Close()
-	// Always close pipe reader before awaiting doneCh so early HTTP 4xx/5xx responses never deadlock the writer goroutine.
-	_ = pr.Close()
-	<-doneCh
-	if resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("wangsu upload HTTP %d: %s", resp.StatusCode, string(b))
-	}
-	return nil
-}
-
-// CoverUploadOpts passes optional proxy & bound device identity for UploadCoverImage
-// so cover uploads match the exact egress IP and Android device profile of the account.
-type CoverUploadOpts struct {
-	EgressMode  string
-	ProxyURL    string
-	DeviceID    string
-	DeviceModel string
-	SDK         string
-}
-
-func filterMobileCookieAndCSRF(raw string) (string, string) {
-	allowed := []string{"SPC_U", "SPC_ST", "SPC_F", "SPC_CLIENTID", "SPC_EC", "csrftoken"}
-	picked := make(map[string]string, len(allowed))
-	for _, part := range strings.Split(raw, ";") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if v == "" {
-			continue
-		}
-		for _, a := range allowed {
-			if k == a {
-				picked[k] = v
-				break
-			}
-		}
-	}
-	parts := make([]string, 0, len(allowed))
-	for _, k := range allowed {
-		if v := picked[k]; v != "" {
-			parts = append(parts, k+"="+v)
-		}
-	}
-	wl := strings.Join(parts, "; ")
-	if wl == "" {
-		wl = strings.TrimSpace(raw)
-	}
-	return wl, picked["csrftoken"]
-}
-
-func validateProxyURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Hostname() == "" {
-		return nil, fmt.Errorf("invalid proxy_url")
-	}
-	sch := strings.ToLower(u.Scheme)
-	if sch != "http" && sch != "https" {
-		return nil, fmt.Errorf("proxy_url must use http/https")
-	}
-	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
-	if host == "localhost" ||
-		strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".internal") ||
-		strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".localdomain") {
-		return nil, fmt.Errorf("unsafe proxy host")
-	}
-	if isNonStandardNumericIP(host) {
-		return nil, fmt.Errorf("unsafe proxy ip")
-	}
-	if ip := net.ParseIP(host); ip != nil && isBlockedUploadIP(ip) {
-		return nil, fmt.Errorf("unsafe proxy ip")
-	}
-	return u, nil
-}
-
-// UploadCoverImage uploads a JPEG cover directly to `https://sv.shopee.vn/api/v2/biz/file/image`
-// matching `07_upload_cover_image.py` headers, Content-Type: image/jpeg, OkHttp4 TLS, and proxy routing.
-func UploadCoverImage(ctx context.Context, uploadURL, cookie, jpgPath string, opts ...CoverUploadOpts) (string, error) {
-	if uploadURL == "" {
-		uploadURL = "https://sv.shopee.vn/api/v2/biz/file/image"
-	}
-	if _, err := validateCDNURL(uploadURL); err != nil {
-		return "", err
-	}
-	f, err := os.Open(jpgPath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	var opt CoverUploadOpts
-	if len(opts) > 0 {
-		opt = opts[0]
-	}
-	devID := strings.TrimSpace(opt.DeviceID)
-	if devID == "" {
-		devID = "95352996d50ca3be"
-	}
-	devModel := strings.TrimSpace(opt.DeviceModel)
-	if devModel == "" {
-		devModel = "SM-S908U1"
-	}
-	sdk := strings.TrimSpace(opt.SDK)
-	if sdk == "" {
-		sdk = "34"
-	}
-
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	_ = mw.SetBoundary(okHttpFormBoundary())
-	hdr := make(textproto.MIMEHeader)
-	hdr.Set("Content-Disposition", `form-data; name="file"; filename="cover.jpg"`)
-	hdr.Set("Content-Type", "image/jpeg")
-	part, err := mw.CreatePart(hdr)
-	if err != nil {
-		return "", err
-	}
-	if _, err := io.Copy(part, f); err != nil {
-		return "", err
-	}
-	_ = mw.Close()
-	bodyBytes := buf.Bytes()
-	contentType := mw.FormDataContentType()
-
-	proxyURL, pErr := resolveUploadProxy(opt.EgressMode, opt.ProxyURL)
-	if pErr != nil {
-		return "", fmt.Errorf("cover upload proxy error: %w", pErr)
-	}
-
-	wlCookie, csrf := filterMobileCookieAndCSRF(cookie)
-	client := newSafeCDNClientWithProxy(60*time.Second, proxyURL)
-	defer client.CloseIdleConnections()
-
-	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(800 * time.Millisecond):
-			}
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(bodyBytes))
-		if err != nil {
-			return "", err
-		}
-		req.Header["Content-Type"] = []string{contentType}
-		req.Header["User-Agent"] = []string{fmt.Sprintf("okhttp/3.12.4 app_type=1 platform=native_android os_ver=%s appver=38527", sdk)}
-		req.Header["Accept"] = []string{"application/json"}
-		req.Header["X-API-SOURCE"] = []string{"rn"}
-		req.Header["x-sap-type"] = []string{"Set-Cookie"}
-		if csrf != "" {
-			req.Header["X-CSRFToken"] = []string{csrf}
-		}
-		req.Header["client-info"] = []string{fmt.Sprintf("device_id=%s;device_model=%s;os=0;os_version=%s;client_version=38527", devID, devModel, sdk)}
-		req.Header["Client-Request-Id"] = []string{uuid.NewString() + ".10"}
-		req.Header["language"] = []string{"vi"}
-		req.Header["x-shopee-language"] = []string{"vi"}
-		req.Header["x-shopee-client-timezone"] = []string{"Asia/Ho_Chi_Minh"}
-		if wlCookie != "" {
-			req.Header["Cookie"] = []string{wlCookie}
-		}
-
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		var raw struct {
-			Code int             `json:"code"`
-			Data json.RawMessage `json:"data"`
-		}
-		decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw)
-		statusCode := resp.StatusCode
-		resp.Body.Close()
-
-		if statusCode >= 500 {
-			lastErr = fmt.Errorf("cover upload HTTP %d", statusCode)
-			continue
-		}
-		if decErr != nil || statusCode != 200 || raw.Code != 0 {
-			return "", fmt.Errorf("cover upload HTTP %d code=%d", statusCode, raw.Code)
-		}
-
-		type coverItem struct {
-			FileID string `json:"file_id"`
-			URL    string `json:"url"`
-		}
-		var arr []coverItem
-		if err := json.Unmarshal(raw.Data, &arr); err == nil && len(arr) > 0 {
-			if arr[0].URL != "" {
-				return arr[0].URL, nil
-			}
-			if arr[0].FileID != "" {
-				return "https://down-vn.img.susercontent.com/file/" + arr[0].FileID, nil
-			}
-		}
-		var obj coverItem
-		if err := json.Unmarshal(raw.Data, &obj); err == nil {
-			if obj.URL != "" {
-				return obj.URL, nil
-			}
-			if obj.FileID != "" {
-				return "https://down-vn.img.susercontent.com/file/" + obj.FileID, nil
-			}
-		}
-		return "", fmt.Errorf("cover upload returned empty file_id")
-	}
-	return "", lastErr
 }
 
 func sha256Hex(b []byte) string {

@@ -1,14 +1,12 @@
 package media
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -36,28 +34,13 @@ type DiskStats struct {
 	OrphanPartsCount int   `json:"orphan_parts_count"`
 }
 
-type CleanupResult struct {
-	PartsRemoved    int      `json:"parts_removed"`
-	RendersRemoved  int      `json:"renders_removed"`
-	FreedBytes      int64    `json:"freed_bytes"`
-	RemovedAssetIDs []string `json:"removed_asset_ids,omitempty"`
-}
-
-// GCResult summarizes one background disk garbage-collection pass.
-type GCResult struct {
-	TempRemoved int   `json:"temp_removed"`
-	AgedRemoved int   `json:"aged_removed"`
-	LRURemoved  int   `json:"lru_removed"`
-	FreedBytes  int64 `json:"freed_bytes"`
-	TotalAfter  int64 `json:"total_after"`
-}
-
 // AssetStore keeps a local-only mapping of abstract `asset_id` -> local file path.
 // Cloud PostgreSQL never sees Windows filesystem paths.
 type AssetStore struct {
-	mu    sync.RWMutex
-	dir   string
-	index map[string]string
+	mu              sync.RWMutex
+	dir             string
+	index           map[string]string
+	gcRetentionDays int
 }
 
 func OpenAssetStore() (*AssetStore, error) {
@@ -74,7 +57,7 @@ func OpenAssetStoreAt(dir string) (*AssetStore, error) {
 			return nil, err
 		}
 	}
-	s := &AssetStore{dir: dir, index: make(map[string]string)}
+	s := &AssetStore{dir: dir, index: make(map[string]string), gcRetentionDays: DefaultGCRetentionDays}
 	idxPath := filepath.Join(dir, "assets.json")
 	if raw, err := os.ReadFile(idxPath); err == nil {
 		if uErr := json.Unmarshal(raw, &s.index); uErr != nil {
@@ -315,7 +298,6 @@ func (s *AssetStore) Delete(assetID string) error {
 	if p != "" && s.IsInsideAllowedDir(p) {
 		_ = os.Remove(p)
 	}
-	// Also clean fallback paths and generated thumbnails/frames.
 	for _, extra := range []string{
 		filepath.Join(s.MediaDir(), assetID+".mp4"),
 		filepath.Join(s.RenderDir(), assetID+".mp4"),
@@ -325,18 +307,6 @@ func (s *AssetStore) Delete(assetID string) error {
 		_ = os.Remove(extra)
 	}
 	return nil
-}
-
-func isTempArtifactName(name string) bool {
-	return strings.HasSuffix(name, ".part") ||
-		strings.HasSuffix(name, ".partial.mp4") ||
-		strings.Contains(name, "_pub_") ||
-		strings.HasSuffix(name, "_pub.mp4") ||
-		strings.Contains(name, "_cover_") ||
-		strings.HasSuffix(name, "_cover.jpg") ||
-		strings.Contains(name, "_frame_") ||
-		strings.Contains(name, "_thumb_") ||
-		strings.Contains(name, "_rpc_frame_")
 }
 
 func (s *AssetStore) DiskStats() DiskStats {
@@ -381,173 +351,6 @@ func (s *AssetStore) DiskStats() DiskStats {
 	return st
 }
 
-// Cleanup removes orphaned temporary files older than 2 hours (protecting active downloads,
-// FFmpeg renders, and CDN uploads) and prunes expired rendered MP4s along with their index entries.
-func (s *AssetStore) Cleanup(retentionDays int, cleanParts bool) CleanupResult {
-	return s.CleanupWithProtection(retentionDays, cleanParts, nil)
-}
-
-// CleanupWithProtection performs the same cleanup as Cleanup while skipping any rendered asset
-// whose asset_id is present in protectedIDs (e.g. renders referenced by active PublishJobs).
-func (s *AssetStore) CleanupWithProtection(retentionDays int, cleanParts bool, protectedIDs map[string]bool) CleanupResult {
-	var res CleanupResult
-	now := time.Now()
-	partAgeCutoff := now.Add(-2 * time.Hour)
-	cutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour)
-
-	if cleanParts {
-		for _, dir := range []string{s.MediaDir(), s.RenderDir(), s.ThumbDir()} {
-			entries, _ := os.ReadDir(dir)
-			for _, e := range entries {
-				if e.IsDir() {
-					continue
-				}
-				name := e.Name()
-				if isTempArtifactName(name) {
-					if info, err := e.Info(); err == nil && info.ModTime().Before(partAgeCutoff) {
-						if os.Remove(filepath.Join(dir, name)) == nil {
-							res.PartsRemoved++
-							res.FreedBytes += info.Size()
-						}
-					}
-				}
-			}
-		}
-	}
-
-	if retentionDays > 0 {
-		removedPaths := map[string]bool{}
-		removedIDs := map[string]bool{}
-		entries, _ := os.ReadDir(s.RenderDir())
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			assetID := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
-			if protectedIDs[assetID] {
-				continue
-			}
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
-			if info.ModTime().Before(cutoff) {
-				full := filepath.Join(s.RenderDir(), e.Name())
-				if os.Remove(full) == nil {
-					res.RendersRemoved++
-					res.FreedBytes += info.Size()
-					removedPaths[filepath.Clean(full)] = true
-					if assetID != "" && !isTempArtifactName(e.Name()) {
-						removedIDs[assetID] = true
-						res.RemovedAssetIDs = append(res.RemovedAssetIDs, assetID)
-					}
-				}
-			}
-		}
-		if len(res.RemovedAssetIDs) > 1 {
-			sort.Strings(res.RemovedAssetIDs)
-		}
-		if len(removedPaths) > 0 || len(removedIDs) > 0 {
-			s.pruneIndexEntries(removedPaths, removedIDs, false)
-		}
-	}
-	return res
-}
-
-// RunDiskGC enforces retention (default 14 days) and disk cap (default 10 GB, LRU oldest-first)
-// across media/, renders/, and thumbs/, removes stale temporary files (_frame_*.jpg, _thumb_*.jpg, .part, etc.),
-// and reconciles assets.json.
-func (s *AssetStore) RunDiskGC(maxAge time.Duration, maxTotalBytes int64) GCResult {
-	if maxAge <= 0 {
-		maxAge = 14 * 24 * time.Hour
-	}
-	if maxTotalBytes <= 0 {
-		maxTotalBytes = 10 << 30 // 10 GB
-	}
-
-	now := time.Now()
-	ageCutoff := now.Add(-maxAge)
-	tempGrace := time.Hour
-	if maxAge < tempGrace {
-		tempGrace = maxAge
-	}
-	tempCutoff := now.Add(-tempGrace)
-
-	type diskEntry struct {
-		path    string
-		size    int64
-		modTime time.Time
-	}
-
-	var res GCResult
-	var remaining []diskEntry
-	var totalBytes int64
-	removedPaths := map[string]bool{}
-
-	for _, dir := range []string{s.MediaDir(), s.RenderDir(), s.ThumbDir()} {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
-			name := e.Name()
-			full := filepath.Join(dir, name)
-			sz := info.Size()
-			mt := info.ModTime()
-
-			if isTempArtifactName(name) {
-				if mt.Before(tempCutoff) {
-					if os.Remove(full) == nil {
-						res.TempRemoved++
-						res.FreedBytes += sz
-						removedPaths[filepath.Clean(full)] = true
-					}
-				}
-				// Never evict active temp artifacts during LRU sweep.
-				continue
-			}
-			if mt.Before(ageCutoff) {
-				if os.Remove(full) == nil {
-					res.AgedRemoved++
-					res.FreedBytes += sz
-					removedPaths[filepath.Clean(full)] = true
-				}
-				continue
-			}
-			remaining = append(remaining, diskEntry{path: full, size: sz, modTime: mt})
-			totalBytes += sz
-		}
-	}
-
-	if totalBytes > maxTotalBytes {
-		sort.Slice(remaining, func(i, j int) bool {
-			return remaining[i].modTime.Before(remaining[j].modTime)
-		})
-		for _, item := range remaining {
-			if totalBytes <= maxTotalBytes {
-				break
-			}
-			if os.Remove(item.path) == nil {
-				res.LRURemoved++
-				res.FreedBytes += item.size
-				totalBytes -= item.size
-				removedPaths[filepath.Clean(item.path)] = true
-			}
-		}
-	}
-
-	res.TotalAfter = totalBytes
-	s.pruneIndexPaths(removedPaths, true)
-	return res
-}
-
 func (s *AssetStore) pruneIndexPaths(removedPaths map[string]bool, dropMissing bool) {
 	s.pruneIndexEntries(removedPaths, nil, dropMissing)
 }
@@ -572,45 +375,5 @@ func (s *AssetStore) pruneIndexEntries(removedPaths, removedIDs map[string]bool,
 	}
 	if changed {
 		_ = s.saveIndexLocked()
-	}
-}
-
-// StartDiskGCLoop runs RunDiskGC once after initialDelay (e.g. 1 minute) and periodically
-// every interval (e.g. 6 hours) until ctx is cancelled.
-func (s *AssetStore) StartDiskGCLoop(ctx context.Context, initialDelay, interval, maxAge time.Duration, maxTotalBytes int64) {
-	if initialDelay <= 0 {
-		initialDelay = time.Minute
-	}
-	if interval <= 0 {
-		interval = 6 * time.Hour
-	}
-
-	runOnce := func() {
-		res := s.RunDiskGC(maxAge, maxTotalBytes)
-		if res.TempRemoved > 0 || res.AgedRemoved > 0 || res.LRURemoved > 0 {
-			log.Printf("[ShopeeVideo] Disk GC: đã dọn %d temp, %d file quá hạn, %d file LRU (giải phóng %.2f MB, còn lại %.2f MB)",
-				res.TempRemoved, res.AgedRemoved, res.LRURemoved,
-				float64(res.FreedBytes)/(1024*1024), float64(res.TotalAfter)/(1024*1024))
-		}
-	}
-
-	timer := time.NewTimer(initialDelay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return
-	case <-timer.C:
-		runOnce()
-	}
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			runOnce()
-		}
 	}
 }
