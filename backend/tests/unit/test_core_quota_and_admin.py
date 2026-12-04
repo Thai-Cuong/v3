@@ -14,13 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import (
     call_admin_get_usage_summary,
     call_admin_list_users_overview,
-    call_admin_update_plan,
+    call_admin_manage_plan,
     with_tenant_tx,
 )
 from app.core.errors import AppError, ErrorCode
 from app.core.quota import quota_guard, vn_today
 from app.core.security import REFRESH_COOKIE_NAME, create_access_token
 from app.main import app
+from app.models.admin import AdminUser
 from app.models.auth import User
 from app.models.publishing import PublishJob
 from app.models.quota import ApiUsageLedger, UsageDaily
@@ -183,7 +184,7 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     db_session: AsyncSession,
     user_a: tuple[User, str, str],
     user_b: tuple[User, str, str],
-    admin_user: tuple[User, str, str],
+    admin_user: tuple[AdminUser, str, str],
 ) -> None:
     u_a, token_a, pass_a = user_a
     u_b, _, _ = user_b
@@ -219,7 +220,7 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     await db_session.rollback()
 
     with pytest.raises(DBAPIError, match="admin_required"):
-        await call_admin_update_plan(db_session, admin_user_id=u_a.id, code="vip1", daily_api_units_limit=999)
+        await call_admin_manage_plan(db_session, admin_id=u_a.id, op="update", code="vip1", daily_api_units_limit=999)
     await db_session.rollback()
 
     # Seed cross-tenant accounts, usage, UID registry, and pending publish job
@@ -345,7 +346,7 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     assert upgrade_resp.status_code == 200
     assert upgrade_resp.json()["user"]["plan_code"] == "vip2"
 
-    fresh_jwt_a = create_access_token(user_id=u_a.id, email=u_a.email, role=u_a.role)
+    fresh_jwt_a = create_access_token(user_id=u_a.id, email=u_a.email, audience="customer")
     me_vip2 = await async_client.get("/api/v3/auth/me", headers={"Authorization": f"Bearer {fresh_jwt_a}"})
     assert me_vip2.status_code == 200
     q2 = me_vip2.json()["quota"]

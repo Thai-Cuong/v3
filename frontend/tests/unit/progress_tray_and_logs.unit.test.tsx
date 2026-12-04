@@ -12,7 +12,6 @@ const USER_A: AuthUser = {
   id: 'u-tray-a',
   email: 'tray-a@example.com',
   name: 'Tray User A',
-  role: 'user',
   email_verified: true,
   plan_code: 'vip_pro',
   plan_expires_at: '2027-01-01T00:00:00Z',

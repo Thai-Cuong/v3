@@ -1162,7 +1162,7 @@ def test_r1_aud031_local_launcher_password_alignment_crlf_dev_mode_and_live_secr
             loaded_cfg = Settings()
         ct = encrypt_secret("test-cookie", master_key=loaded_cfg.svs_master_key)
         assert ct and b"test-cookie" not in ct
-        tok = create_access_token(user_id=uuid.uuid4(), email="dev@test.local", role="user", settings=loaded_cfg)
+        tok = create_access_token(user_id=uuid.uuid4(), email="dev@test.local", audience="customer", settings=loaded_cfg)
         assert len(tok) > 32
 
 

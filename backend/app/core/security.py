@@ -17,9 +17,17 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Response
 
 from app.core.config import Settings, get_settings
+from app.core.constants import (
+    ADMIN_REFRESH_COOKIE_NAME,
+    ADMIN_REFRESH_COOKIE_PATH,
+    AUDIENCE_ADMIN,
+    AUDIENCE_CUSTOMER,
+    REFRESH_COOKIE_NAME,
+    REFRESH_COOKIE_PATH,
+    VALID_JWT_AUDIENCES,
+)
 from app.core.errors import AppError, ErrorCode
 
-REFRESH_COOKIE_NAME = "svs_refresh"
 JWT_ALGORITHM = "HS256"
 
 _password_hasher = PasswordHasher(
@@ -84,10 +92,13 @@ def create_access_token(
     *,
     user_id: uuid.UUID,
     email: str,
-    role: str,
+    audience: str = AUDIENCE_CUSTOMER,
+    role: str | None = None,
     settings: Settings | None = None,
     expires_minutes: int | None = None,
 ) -> str:
+    if audience not in VALID_JWT_AUDIENCES:
+        raise ValueError(f"Unsupported JWT audience: {audience}")
     cfg = settings or get_settings()
     secret = _require_jwt_secret(cfg)
     now = datetime.now(UTC)
@@ -95,21 +106,33 @@ def create_access_token(
     payload: dict[str, Any] = {
         "sub": str(user_id),
         "email": email,
-        "role": role,
+        "aud": audience,
         "typ": "access",
         "iat": int(now.timestamp()),
         "iat_ms": int(now.timestamp() * 1000),
         "exp": int((now + timedelta(minutes=ttl)).timestamp()),
         "jti": uuid.uuid4().hex,
     }
+    if audience == AUDIENCE_ADMIN and role:
+        payload["role"] = role
     return str(jwt.encode(payload, secret, algorithm=JWT_ALGORITHM))
 
 
-def decode_access_token(token: str, settings: Settings | None = None) -> dict[str, Any]:
+def decode_access_token(
+    token: str,
+    *,
+    expected_audience: str | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
     cfg = settings or get_settings()
     secret = _require_jwt_secret(cfg)
     try:
-        decoded = jwt.decode(token, secret, algorithms=[JWT_ALGORITHM])
+        decoded = jwt.decode(
+            token,
+            secret,
+            algorithms=[JWT_ALGORITHM],
+            options={"verify_aud": False},
+        )
     except jwt.ExpiredSignatureError as exc:
         raise AppError(
             status_code=401,
@@ -129,6 +152,25 @@ def decode_access_token(token: str, settings: Settings | None = None) -> dict[st
             code=ErrorCode.UNAUTHORIZED,
             message="Token xác thực không đúng loại.",
         )
+
+    aud = decoded.get("aud")
+    if not isinstance(aud, str) or aud not in VALID_JWT_AUDIENCES:
+        raise AppError(
+            status_code=401,
+            code=ErrorCode.UNAUTHORIZED,
+            message="Token xác thực thiếu hoặc sai phạm vi (audience).",
+        )
+
+    if expected_audience is not None and aud != expected_audience:
+        raise AppError(
+            status_code=403,
+            code=ErrorCode.ADMIN_REQUIRED if expected_audience == AUDIENCE_ADMIN else ErrorCode.FORBIDDEN,
+            message=(
+                "Yêu cầu quyền quản trị viên để truy cập cổng Admin."
+                if expected_audience == AUDIENCE_ADMIN
+                else "Token quản trị không được phép truy cập không gian khách hàng."
+            ),
+        )
     return dict(decoded)
 
 
@@ -140,7 +182,7 @@ def set_refresh_cookie(response: Response, refresh_token: str, settings: Setting
         httponly=True,
         secure=not cfg.is_local,
         samesite="lax",
-        path="/api/v3/auth",
+        path=REFRESH_COOKIE_PATH,
         max_age=cfg.refresh_token_expire_days * 86400,
     )
 
@@ -152,7 +194,31 @@ def clear_refresh_cookie(response: Response, settings: Settings | None = None) -
         httponly=True,
         secure=not cfg.is_local,
         samesite="lax",
-        path="/api/v3/auth",
+        path=REFRESH_COOKIE_PATH,
+    )
+
+
+def set_admin_refresh_cookie(response: Response, refresh_token: str, settings: Settings | None = None) -> None:
+    cfg = settings or get_settings()
+    response.set_cookie(
+        key=ADMIN_REFRESH_COOKIE_NAME,
+        value=refresh_token,
+        httponly=True,
+        secure=not cfg.is_local,
+        samesite="lax",
+        path=ADMIN_REFRESH_COOKIE_PATH,
+        max_age=cfg.refresh_token_expire_days * 86400,
+    )
+
+
+def clear_admin_refresh_cookie(response: Response, settings: Settings | None = None) -> None:
+    cfg = settings or get_settings()
+    response.delete_cookie(
+        key=ADMIN_REFRESH_COOKIE_NAME,
+        httponly=True,
+        secure=not cfg.is_local,
+        samesite="lax",
+        path=ADMIN_REFRESH_COOKIE_PATH,
     )
 
 

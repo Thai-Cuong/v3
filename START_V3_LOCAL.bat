@@ -146,6 +146,7 @@ set "PG_APP_AUTH="
 set "SMTP_PASSWORD="
 set "REDIS_QUEUE_PASSWORD="
 set "REDIS_CACHE_PASSWORD="
+set "SVS_BOOTSTRAP_ADMIN_PASSWORD="
 start "SVS V3 Frontend Vite (:5176)" /D "%V3_ROOT%\frontend" cmd /k "npm run dev -- --port 5176"
 
 rem --- Tuy chon mo ShopeeVideo.exe o che do Local Dev (SVS_DEV_MODE=true) ---

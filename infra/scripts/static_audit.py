@@ -366,7 +366,7 @@ def run_audit(repo_root: Path, contract: Path | None, role: str, base_ref: str |
                     violations.append({"rule": "R3_TODO_FIXME", "file": rel, "line": idx, "message": "Con comment TODO/FIXME trong ma nguon san pham."})
 
         # Rule 4: Single API prefix (/api/v3/...)
-        if rel.startswith("backend/app/routers/") and suffix == ".py":
+        if (rel.startswith("backend/app/routers/") or rel.startswith("backend/app/api/")) and suffix == ".py":
             for idx, line in enumerate(content.splitlines(), 1):
                 if re.search(r"['\"]/api/v[12]/", line):
                     violations.append({"rule": "R4_LEGACY_API_PREFIX", "file": rel, "line": idx, "message": "Cam route alias /api/v1/ hoac /api/v2/."})
@@ -388,6 +388,19 @@ def run_audit(repo_root: Path, contract: Path | None, role: str, base_ref: str |
     mig_rel = "backend/migrations/versions/001_initial_v3_schema.py"
     if (repo_root / mig_rel).exists():
         violations.extend(check_migration_security(repo_root / mig_rel, mig_rel))
+
+    mig005_rel = "backend/migrations/versions/005_admin_separation_and_clean_schema.py"
+    mig005_path = repo_root / mig005_rel
+    if mig005_path.exists():
+        m5_txt = mig005_path.read_text(encoding="utf-8", errors="replace")
+        for req_tok, msg in (
+            ("CREATE TABLE admin_users", "Migration 005 thieu bang admin_users."),
+            ("CREATE TABLE admin_audit_logs", "Migration 005 thieu bang admin_audit_logs."),
+            ("GRANT SELECT, INSERT ON TABLE admin_audit_logs TO svs_app", "Migration 005 phai khoa append-only cho admin_audit_logs."),
+            ("ON DELETE SET NULL (preset_id)", "Migration 005 phai dung PG16 column-scoped composite FK ON DELETE SET NULL (preset_id)."),
+        ):
+            if req_tok not in m5_txt:
+                violations.append({"rule": "R5_MIGRATION_005_SECURITY", "file": mig005_rel, "line": 0, "message": msg})
 
     # Rule 6: Plain-text cookie, uvloop Windows marker, NO Alpine Python
     shopee_model = repo_root / "backend/app/models/shopee.py"

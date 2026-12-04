@@ -34,11 +34,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetApiClientState, setAccessToken } from '@/api/client'
 import { createQueryClient } from '@/api/queryClient'
 import { ACCOUNTS_QUERY_KEYS, type ShopeeAccountRow } from '@/api/queries/accounts'
-import { ADMIN_QUERY_KEYS } from '@/api/queries/admin'
+import { ADMIN_QUERY_KEYS, type AdminProfile } from '@/apps/admin/api/adminQueries'
+import { setAdminAccessToken } from '@/apps/admin/api/adminHttpClient'
+import { AdminAuthProvider } from '@/apps/admin/AdminAuthProvider'
+import { ShopeeUidsPage } from '@/apps/admin/pages/ShopeeUidsPage'
 import type { paths } from '@/api/schema'
 import { AppShell } from '@/components/AppShell'
 import AccountsPage from '@/pages/AccountsPage'
-import AdminPage from '@/pages/AdminPage'
 import AccountDetailDrawer from '@/pages/accounts/AccountDetailDrawer'
 import { AuthProvider } from '@/shared/authContext'
 import {
@@ -155,7 +157,6 @@ const R1_SELLER_USER: AuthUser = {
   id: '22222222-2222-4222-8222-222222222222',
   email: 'seller-r1@svs.local',
   name: 'Phạm Minh Châu',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
   plan_code: 'vip2',
@@ -163,15 +164,13 @@ const R1_SELLER_USER: AuthUser = {
   created_at: '2026-12-01T00:00:00Z',
 }
 
-const R1_ADMIN_USER: AuthUser = {
+const R1_ADMIN_USER: AdminProfile = {
   id: '99999999-9999-4999-8999-999999999999',
   email: 'admin-r1@svs.local',
-  name: 'Quản Trị Hệ Thống',
-  role: 'admin',
-  email_verified: true,
-  is_suspended: false,
-  plan_code: 'vip3',
-  plan_expires_at: null,
+  full_name: 'Quản Trị Hệ Thống',
+  role: 'super_admin',
+  is_active: true,
+  last_login_at: null,
   created_at: '2026-12-01T00:00:00Z',
 }
 
@@ -334,8 +333,13 @@ describe('P2_T4 R1 Acceptance — OpenAPI 55-Path Contract & Hook Safety', () =>
 
     const bannedWebHost = ['creator', 'shopee', 'vn'].join('.')
     const bannedThirdParty = ['minmintool', 'site'].join('.')
-    for (const qFile of ['desktop.ts', 'accounts.ts', 'system.ts', 'admin.ts']) {
-      const content = fs.readFileSync(path.join(feRoot, 'src/api/queries', qFile), 'utf-8')
+    for (const relPath of [
+      'src/api/queries/desktop.ts',
+      'src/api/queries/accounts.ts',
+      'src/api/queries/system.ts',
+      'src/apps/admin/api/adminQueries.ts',
+    ]) {
+      const content = fs.readFileSync(path.join(feRoot, relPath), 'utf-8')
       expect(content).not.toContain('/api/v1/')
       expect(content).not.toContain('/api/v2/')
       expect(content).not.toContain(bannedWebHost)
@@ -1231,7 +1235,7 @@ describe('P2_T4 R1 Acceptance — AdminPage Shopee UID Registry & Release Cache 
           ],
         })
       }
-      if (url === '/api/v3/admin/shopee-uids/888999000/release' && method === 'POST') {
+      if (url.startsWith('/api/v3/admin/shopee-uids/888999000/release') && method === 'POST') {
         releasedUid = '888999000'
         return jsonResp({
           spc_u: '888999000',
@@ -1245,24 +1249,25 @@ describe('P2_T4 R1 Acceptance — AdminPage Shopee UID Registry & Release Cache 
       return jsonResp({ ok: true, items: [] })
     }) as typeof fetch
 
+    setAdminAccessToken('p2t4-admin-jwt')
     const qc = createQueryClient()
     const invalidateSpy = vi.spyOn(qc, 'invalidateQueries')
 
     render(
       <QueryClientProvider client={qc}>
-        <AuthProvider initialUser={R1_ADMIN_USER} initialQuota={R1_QUOTA} skipBootstrap>
-          <AdminPage />
-        </AuthProvider>
+        <AdminAuthProvider initialAdmin={R1_ADMIN_USER} initialRoute="uids" skipBootstrap>
+          <ShopeeUidsPage />
+        </AdminAuthProvider>
       </QueryClientProvider>
     )
 
-    fireEvent.click(await screen.findByTestId('admin-tab-uids'))
     expect(await screen.findByText('888999000')).toBeInTheDocument()
     expect(screen.getByText('seller-r1@svs.local')).toBeInTheDocument()
     expect(screen.getByText('dev_s22_888999000')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: /Mở khóa/i }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Xác nhận mở khóa' }))
+    fireEvent.click(screen.getByTestId('admin-release-uid-888999000'))
+    const dlg = await screen.findByRole('dialog')
+    fireEvent.click(within(dlg).getByRole('button', { name: 'Mở khóa UID' }))
 
     await waitFor(() => {
       expect(releasedUid).toBe('888999000')
@@ -1270,6 +1275,8 @@ describe('P2_T4 R1 Acceptance — AdminPage Shopee UID Registry & Release Cache 
     })
 
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ADMIN_QUERY_KEYS.uidsRoot })
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ACCOUNTS_QUERY_KEYS.root })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ADMIN_QUERY_KEYS.shopeeAccountsRoot })
+    expect(ACCOUNTS_QUERY_KEYS.root).toEqual(['accounts'])
+    setAdminAccessToken('')
   })
 })

@@ -809,8 +809,8 @@ async def crawl_channel(
         if ch is None:
             raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy kênh TikTok.")
 
-        # Fair-Use Gate 2: Cooldown per channel (Admin exempt)
-        if user.role != "admin" and effective.tiktok_crawl_cooldown_sec > 0:
+        # Fair-Use Gate 2: Cooldown per channel (configurable via plan or custom_limits_json >= 0)
+        if effective.tiktok_crawl_cooldown_sec > 0:
             cd_ttl = await check_crawl_cooldown(user.id, ch.id)
             if cd_ttl > 0:
                 await log_activity(
@@ -861,7 +861,7 @@ async def crawl_channel(
                 },
             )
 
-        if user.role != "admin" and effective.tiktok_crawl_cooldown_sec > 0:
+        if effective.tiktok_crawl_cooldown_sec > 0:
             await set_crawl_cooldown(user.id, ch.id, effective.tiktok_crawl_cooldown_sec)
 
         ch.crawl_status = "CRAWLING"
@@ -886,7 +886,6 @@ async def crawl_channel(
     )
 
     uid = user.id
-    user_role = user.role
     ch_handle = ch.handle
     async with track_task(
         uid,
@@ -909,7 +908,7 @@ async def crawl_channel(
                 target_machine_id=req.target_machine_id,
             )
         except Exception as exc:
-            if user_role != "admin" and effective.tiktok_crawl_cooldown_sec > 0:
+            if effective.tiktok_crawl_cooldown_sec > 0:
                 await clear_crawl_cooldown(uid, cid)
             if isinstance(exc, AppError) and exc.status_code == 503:
                 await refund_hourly_tiktok_crawl(uid)

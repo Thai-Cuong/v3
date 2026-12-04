@@ -83,6 +83,10 @@ class Settings(BaseSettings):
     db_pool_size: int = Field(default=10, alias="DB_POOL_SIZE")
     db_max_overflow: int = Field(default=20, alias="DB_MAX_OVERFLOW")
 
+    bootstrap_admin_email: str = Field(default="", alias="SVS_BOOTSTRAP_ADMIN_EMAIL")
+    bootstrap_admin_password: str = Field(default="", alias="SVS_BOOTSTRAP_ADMIN_PASSWORD")
+    bootstrap_admin_name: str = Field(default="Super Admin", alias="SVS_BOOTSTRAP_ADMIN_NAME")
+
     @field_validator("anti_replay_strict", mode="before")
     @classmethod
     def parse_anti_replay_strict(cls, value: object) -> object:

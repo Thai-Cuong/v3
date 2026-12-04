@@ -1,4 +1,4 @@
-"""Pydantic schemas for Admin RBAC endpoints (all 64-bit IDs strictly `str`)."""
+"""Pydantic schemas for Admin customer management, workspace inspection & plans."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ class AdminCustomLimitsPayload(BaseModel):
     max_tiktok_channels: int | None = Field(default=None, gt=0)
     max_desktop_devices: int | None = Field(default=None, gt=0)
     max_new_channels_per_day: int | None = Field(default=None, gt=0)
+    tiktok_crawl_cooldown_sec: int | None = Field(default=None, ge=0)
     tiktok_crawls_per_hour: int | None = Field(default=None, gt=0)
 
 
@@ -25,12 +26,12 @@ class AdminUserOverviewRow(BaseModel):
     id: uuid.UUID
     email: str
     name: str
-    role: str
     email_verified: bool
     plan_code: str
     plan_display_name: str
     plan_expires_at: datetime | None = None
     is_suspended: bool
+    suspended_reason: str = ""
     created_at: datetime
     shopee_accounts_count: int
     tiktok_requests_used: int
@@ -57,6 +58,8 @@ class AdminUpdateUserPlanRequest(BaseModel):
     duration_days: int | None = Field(default=None, ge=1, le=3650)
     apply_plan_default_duration: bool | None = None
     is_suspended: bool | None = None
+    suspended_reason: str | None = Field(default=None, max_length=500)
+    reason: str = Field(default="", max_length=500)
     custom_limits: AdminCustomLimitsPayload | None = None
     clear_custom_limits: bool = False
 
@@ -65,62 +68,6 @@ class AdminUpdateUserPlanResponse(BaseModel):
     user: UserProfile
     sessions_revoked: int
     ws_disconnected: bool
-
-
-class AdminUsageActionItem(BaseModel):
-    provider: str
-    action: str
-    is_signed: bool
-    units: int
-
-
-class AdminUsageSummaryRow(BaseModel):
-    usage_date: date
-    user_id: uuid.UUID
-    email: str
-    plan_code: str
-    tiktok_requests_used: int
-    shopee_requests_used: int
-    shopee_signs_used: int
-    publish_total_used: int
-    top_actions: list[AdminUsageActionItem]
-
-
-class AdminUsageSummaryResponse(BaseModel):
-    date_from: date
-    date_to: date
-    items: list[AdminUsageSummaryRow]
-    total_tiktok_requests: int
-    total_shopee_requests: int
-    total_shopee_signs: int
-    total_publish_used: int
-
-
-class AdminShopeeUidRow(BaseModel):
-    spc_u: str
-    owner_user_id: uuid.UUID | None = None
-    owner_email: str | None = None
-    last_owner_user_id: uuid.UUID | None = None
-    last_owner_email: str | None = None
-    device_profile_name: str
-    hw_model: str
-    bound_at: datetime
-    unbound_at: datetime | None = None
-    cooldown_until: datetime | None = None
-
-
-class AdminShopeeUidListResponse(BaseModel):
-    items: list[AdminShopeeUidRow]
-    total: int
-
-
-class AdminReleaseUidResponse(BaseModel):
-    spc_u: str
-    device_profile_name: str
-    released_from_user_id: uuid.UUID | None = None
-    accounts_archived: int
-    jobs_cancelled: int
-    message: str
 
 
 class PlanResponse(BaseModel):
@@ -138,10 +85,12 @@ class PlanResponse(BaseModel):
     duration_days: int | None = None
     users_count: int = 0
     extra_limits_json: dict[str, Any] = Field(default_factory=dict)
+    fair_use_json: dict[str, Any] = Field(default_factory=dict)
     max_new_channels_per_day: int = 3
     tiktok_crawl_cooldown_sec: int = 180
     tiktok_crawls_per_hour: int = 10
     created_at: datetime
+    updated_at: datetime | None = None
 
 
 class AdminPlansListResponse(BaseModel):
@@ -162,6 +111,7 @@ class AdminCreatePlanRequest(BaseModel):
     max_new_channels_per_day: int = Field(default=3, gt=0)
     tiktok_crawl_cooldown_sec: int = Field(default=180, ge=0)
     tiktok_crawls_per_hour: int = Field(default=10, gt=0)
+    reason: str = Field(default="", max_length=500)
 
 
 class AdminUpdatePlanRequest(BaseModel):
@@ -178,6 +128,7 @@ class AdminUpdatePlanRequest(BaseModel):
     max_new_channels_per_day: int | None = Field(default=None, gt=0)
     tiktok_crawl_cooldown_sec: int | None = Field(default=None, ge=0)
     tiktok_crawls_per_hour: int | None = Field(default=None, gt=0)
+    reason: str = Field(default="", max_length=500)
 
 
 class AdminDeletePlanResponse(BaseModel):
@@ -259,13 +210,13 @@ class AdminWorkspaceUserInfo(BaseModel):
     id: uuid.UUID
     email: str
     name: str
-    role: str
     email_verified: bool
     plan_code: str
     plan_display_name: str
     plan_expires_at: datetime | None = None
     custom_limits: dict[str, int] = Field(default_factory=dict)
     is_suspended: bool
+    suspended_reason: str = ""
     created_at: datetime
 
 
@@ -286,40 +237,3 @@ class AdminUserWorkspaceResponse(BaseModel):
     shopee_accounts: list[AdminUserShopeeAccountDetail]
     tiktok_channels: list[AdminUserTiktokChannelItem]
     desktop_devices: list[AdminUserDesktopDeviceItem]
-
-
-class AdminGlobalShopeeAccountRow(BaseModel):
-    id: uuid.UUID
-    owner_user_id: uuid.UUID
-    owner_email: str
-    owner_name: str
-    owner_plan_code: str
-    name: str
-    username: str
-    nickname: str
-    spc_u: str
-    shop_id: str
-    affiliate_id: str
-    cookie_status: str
-    can_post_video: bool | None = None
-    can_attach_cart: bool | None = None
-    can_live: bool | None = None
-    egress_mode: str
-    device_model: str
-    channel_video_count: int
-    channel_total_views: int
-    channel_total_likes: int
-    orders_30d: int
-    clicks_30d: int
-    gmv_30d: float
-    est_commission_30d: float
-    net_commission_30d: float
-    last_synced_at: datetime | None = None
-    updated_at: datetime
-
-
-class AdminGlobalShopeeAccountsResponse(BaseModel):
-    items: list[AdminGlobalShopeeAccountRow]
-    total: int
-    limit: int
-    offset: int

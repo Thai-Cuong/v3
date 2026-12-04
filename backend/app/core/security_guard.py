@@ -17,6 +17,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import Response
 
 from app.core.config import Settings, get_settings
+from app.core.constants import AUDIENCE_ADMIN, AUDIENCE_CUSTOMER
 from app.core.errors import AppError, ErrorCode, build_error_payload, get_request_id
 from app.core.quota import vn_now, vn_today
 from app.core.redis_client import check_rate_limit, get_redis_queue
@@ -27,6 +28,7 @@ WRITE_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 ANTI_REPLAY_EXEMPT_PATHS: frozenset[str] = frozenset(
     {
         "/api/v3/auth/refresh",
+        "/api/v3/admin/auth/refresh",
         "/api/v3/desktop/pair/exchange",
     }
 )
@@ -46,7 +48,6 @@ BULK_ACTION_EXACT_PATHS: frozenset[str] = frozenset(
         "/api/v3/publishing/jobs/batch",
         "/api/v3/downloads",
         "/api/v3/studio/mix/apply-bulk",
-        "/api/v3/studio/apply-bulk",
     }
 )
 
@@ -140,8 +141,9 @@ def _extract_bearer_sub(request: Request, settings: Settings) -> str | None:
     raw_token = auth[7:].strip()
     if not raw_token:
         return None
+    expected_aud = AUDIENCE_ADMIN if request.url.path.startswith("/api/v3/admin/") else AUDIENCE_CUSTOMER
     try:
-        payload = decode_access_token(raw_token, settings=settings)
+        payload = decode_access_token(raw_token, expected_audience=expected_aud, settings=settings)
     except AppError:
         return None
     sub = payload.get("sub")
@@ -186,6 +188,20 @@ async def revoke_all_user_tokens(
     return now_ms
 
 
+async def revoke_all_admin_tokens(
+    admin_id: uuid.UUID | str,
+    *,
+    ttl_seconds: int = 1200,
+    settings: Settings | None = None,
+) -> int:
+    cfg = settings or get_settings()
+    redis_q = get_redis_queue(cfg)
+    now_ms = int(time.time() * 1000)
+    key = cfg.prefixed_key(f"admin_tokens_revoked_before:{admin_id}")
+    await redis_q.set(key, str(now_ms), ex=max(60, ttl_seconds))
+    return now_ms
+
+
 async def is_token_revoked(
     payload: dict[str, Any],
     *,
@@ -195,11 +211,13 @@ async def is_token_revoked(
     redis_q = get_redis_queue(cfg)
     jti = str(payload.get("jti") or "").strip()
     sub = str(payload.get("sub") or "").strip()
+    aud = str(payload.get("aud") or AUDIENCE_CUSTOMER).strip()
     keys: list[str] = []
     if jti:
         keys.append(cfg.prefixed_key(f"revoked_jti:{jti}"))
     if sub:
-        keys.append(cfg.prefixed_key(f"user_tokens_revoked_before:{sub}"))
+        prefix = "admin_tokens_revoked_before" if aud == AUDIENCE_ADMIN else "user_tokens_revoked_before"
+        keys.append(cfg.prefixed_key(f"{prefix}:{sub}"))
     if not keys:
         return False
 

@@ -50,7 +50,7 @@ describe('shared/format.ts', () => {
 })
 
 describe('shared/router.ts', () => {
-  it('maps all 9 canonical V2 Next paths plus /admin', () => {
+  it('maps all 9 canonical V2 Next customer paths and falls back unknown /admin path to dashboard', () => {
     expect(routeFromPath('/')).toBe('dashboard')
     expect(routeFromPath('/accounts')).toBe('accounts')
     expect(routeFromPath('/tiktok/channels')).toBe('channels')
@@ -60,7 +60,7 @@ describe('shared/router.ts', () => {
     expect(routeFromPath('/publishing')).toBe('publishing')
     expect(routeFromPath('/logs')).toBe('logs')
     expect(routeFromPath('/settings')).toBe('settings')
-    expect(routeFromPath('/admin')).toBe('admin')
+    expect(routeFromPath('/admin')).toBe('dashboard')
   })
 
   it('builds and parses query parameters cleanly', () => {

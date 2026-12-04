@@ -137,7 +137,6 @@ const R1_USER: AuthUser = {
   id: '33333333-3333-4333-8333-333333333333',
   email: 'qa-r1-w3@svs.local',
   name: 'Trần Thị Kiểm Định',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
   plan_code: 'vip2',
@@ -235,7 +234,7 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
     const feRoot = path.resolve(__dirname, '../..')
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPathMatches = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPathMatches.length).toBe(107)
+    expect(topLevelPathMatches.length).toBe(118)
 
     for (const p of WAVE3_REQUIRED_PATHS) {
       expect(schemaText).toContain(`"${p}": {`)

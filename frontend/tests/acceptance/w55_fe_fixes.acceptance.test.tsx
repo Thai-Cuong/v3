@@ -77,7 +77,6 @@ const R1_USER: AuthUser = {
   id: '55555555-5555-4555-8555-555555555555',
   email: 'r1-w55@svs.local',
   name: 'Trần Kiểm Định R1 W55',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
   plan_code: 'vip2',

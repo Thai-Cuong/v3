@@ -524,6 +524,7 @@ def test_env_example_covers_config_py_and_has_no_real_secrets() -> None:
         "INTERNAL_SECRET",
         "SIGNER_POOL_SECRET",
         "SMTP_PASSWORD",
+        "SVS_BOOTSTRAP_ADMIN_PASSWORD",
     ):
         assert env_keys.get(secret_key, "") == "", f"{secret_key} must be empty in .env.example"
 

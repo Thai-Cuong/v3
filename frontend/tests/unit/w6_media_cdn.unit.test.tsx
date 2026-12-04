@@ -22,7 +22,6 @@ const TEST_USER: AuthUser = {
   id: '22222222-2222-4222-8222-222222222222',
   email: 'w6-unit@svs.local',
   name: 'W6 Unit Tester',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
   plan_code: 'vip2',

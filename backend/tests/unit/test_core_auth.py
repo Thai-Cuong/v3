@@ -271,14 +271,28 @@ async def test_tc_1_3_multitab_refresh_logout_lockout_and_password_reset(
     c_after_chg = kept_sess1.cookies.get(REFRESH_COOKIE_NAME)
     assert c_after_chg is not None
 
-    # 8. Forgot password -> non-existent email returns 404; valid email sends reset code -> revokes 100% of sessions
+    # 8. Forgot password & resend-verification -> anti-enumeration: non-existent email returns HTTP 200 with 0 outbox rows
+    outbox_before = (
+        await db_session.execute(
+            select(EmailOutbox).where(EmailOutbox.to_email == "nobody@test.local")
+        )
+    ).scalars().all()
+    assert len(outbox_before) == 0
+
     forgot_missing = await async_client.post("/api/v3/auth/forgot-password", json={"email": "nobody@test.local"})
-    assert forgot_missing.status_code == 404
-    assert "chưa được đăng ký" in forgot_missing.json()["error"]["message"]
+    assert forgot_missing.status_code == 200
+    assert forgot_missing.json()["ok"] is True
 
     resend_missing = await async_client.post("/api/v3/auth/resend-verification", json={"email": "nobody@test.local"})
-    assert resend_missing.status_code == 404
-    assert "chưa được đăng ký" in resend_missing.json()["error"]["message"]
+    assert resend_missing.status_code == 200
+    assert resend_missing.json()["ok"] is True
+
+    outbox_after = (
+        await db_session.execute(
+            select(EmailOutbox).where(EmailOutbox.to_email == "nobody@test.local")
+        )
+    ).scalars().all()
+    assert len(outbox_after) == 0
 
     forgot_resp = await async_client.post("/api/v3/auth/forgot-password", json={"email": u_a.email})
     assert forgot_resp.status_code == 200

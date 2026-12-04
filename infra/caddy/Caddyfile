@@ -34,6 +34,16 @@
 		respond 404
 	}
 
+	# OPTIONAL ADMIN IP ALLOWLIST (ready-to-enable — MUST stay BEFORE @api):
+	# Uncomment and replace with your office/VPN CIDRs to lock down both /admin/* and /api/v3/admin/*:
+	# @admin_blocked {
+	# 	path /admin /admin/* /api/v3/admin /api/v3/admin/*
+	# 	not remote_ip 127.0.0.1/32 10.0.0.0/8
+	# }
+	# handle @admin_blocked {
+	# 	respond 403
+	# }
+
 	# Backend REST API & Healthcheck
 	@api path /api/v3/* /healthz
 	handle @api {

@@ -40,7 +40,7 @@ from app.services.shopee_headers import (
     get_header_group_policy,
     parse_shopee_cookie,
 )
-from tests.conftest import UserFactory
+from tests.conftest import AdminFactory, UserFactory
 
 
 def _make_cookie(pairs: dict[str, str]) -> str:
@@ -629,12 +629,13 @@ async def test_tc32_advisory_lock_race_and_uid_binding(
 async def test_tc33_patch_mismatch_delete_cooldown_rebind_and_admin_release(
     domain_client: AsyncClient,
     create_verified_user: UserFactory,
+    create_admin_user: AdminFactory,
     db_session: AsyncSession,
 ) -> None:
     await _seed_prewarmed_profiles(db_session, count=2)
     user_a, token_a, _ = await create_verified_user(email="usera@test.local", plan_code="vip1")
     user_b, token_b, _ = await create_verified_user(email="userb@test.local", plan_code="vip1")
-    _, admin_token, _ = await create_verified_user(email="admin@test.local", role="admin", plan_code="vip3")
+    _, admin_token, _ = await create_admin_user(email="admin@test.local", role="super_admin")
 
     hdr_a = {"Authorization": f"Bearer {token_a}"}
     hdr_b = {"Authorization": f"Bearer {token_b}"}

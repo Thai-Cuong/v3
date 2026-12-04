@@ -338,7 +338,7 @@ async def run_stale_recovery_tick(
             session,
             stale_minutes=publish_stale_minutes,
         )
-        render_recovered, preparing_mix_recovered = await call_recover_stale_background_jobs(
+        render_recovered, preparing_mix_recovered, download_recovered = await call_recover_stale_background_jobs(
             session,
             stale_minutes=background_stale_minutes,
         )
@@ -346,6 +346,7 @@ async def run_stale_recovery_tick(
         "publish_recovered": int(publish_recovered),
         "render_recovered": int(render_recovered),
         "preparing_mix_recovered": int(preparing_mix_recovered),
+        "download_recovered": int(download_recovered),
     }
 
 

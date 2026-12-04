@@ -511,15 +511,24 @@ async def _fetch_otp_from_outbox(pg_dsn_mig: str, email: str) -> str:
         await conn.close()
 
 
-async def _promote_admin_user(pg_dsn_mig: str, email: str) -> None:
+async def _ensure_admin_user(pg_dsn_mig: str, email: str, password: str, name: str = "Admin R2") -> None:
+    from app.core.security import hash_password
+
     conn = await asyncpg.connect(pg_dsn_mig)
     try:
-        res = await conn.execute(
-            "UPDATE users SET role = 'admin', email_verified = true WHERE email = $1",
-            email,
+        await conn.execute(
+            """
+            INSERT INTO admin_users (email, password_hash, full_name, role, is_active)
+            VALUES ($1, $2, $3, 'super_admin', TRUE)
+            ON CONFLICT (email) DO UPDATE SET
+                password_hash = EXCLUDED.password_hash,
+                role = 'super_admin',
+                is_active = TRUE
+            """,
+            email.strip().lower(),
+            hash_password(password),
+            name,
         )
-        if not res.endswith("1"):
-            raise RuntimeError(f"Failed to promote admin user {email}: {res}")
     finally:
         await conn.close()
 
@@ -694,7 +703,7 @@ async def _register_verify_login_ui(
 
     await page.get_by_test_id("login-submit").wait_for(state="visible", timeout=15000)
     if promote_admin_before_login:
-        await _promote_admin_user(pg_dsn_mig, email)
+        await _ensure_admin_user(pg_dsn_mig, email, password, name=name)
     await page.get_by_test_id("login-email").fill(email)
     await page.get_by_test_id("login-password").fill(password)
     await page.get_by_test_id("login-submit").click()

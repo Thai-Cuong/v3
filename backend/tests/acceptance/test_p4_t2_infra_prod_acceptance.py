@@ -828,6 +828,7 @@ def test_python_dockerfiles_env_example_and_readme_completeness() -> None:
         "INTERNAL_SECRET",
         "SIGNER_POOL_SECRET",
         "SMTP_PASSWORD",
+        "SVS_BOOTSTRAP_ADMIN_PASSWORD",
     ):
         assert env_entries.get(secret_key) == "", f"{secret_key} in .env.example MUST be empty"
 

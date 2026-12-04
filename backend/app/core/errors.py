@@ -12,6 +12,8 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response
 
+from app.core.logging import bind_log_context
+
 
 class ErrorCode:
     UNAUTHORIZED = "UNAUTHORIZED"
@@ -95,7 +97,8 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
         incoming = request.headers.get("X-Request-Id", "").strip()
         request_id = incoming[:64] if incoming else f"req_{uuid.uuid4().hex[:16]}"
         request.state.request_id = request_id
-        response = await call_next(request)
+        with bind_log_context(correlation_id=request_id):
+            response = await call_next(request)
         response.headers["X-Request-Id"] = request_id
         return response
 

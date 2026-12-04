@@ -512,6 +512,7 @@ async def _seed_users_and_profiles(
 ) -> dict[str, str]:
     sys.path.insert(0, str(repo_root / "backend"))
     from app.core.security import hash_password
+    from app.models.admin import AdminUser
     from app.models.auth import User
     from sqlalchemy.ext.asyncio import (
         AsyncSession,
@@ -527,7 +528,6 @@ async def _seed_users_and_profiles(
                 email=user_a_email,
                 password_hash=hash_password(user_a_pass),
                 name="Nguyen Van A",
-                role="user",
                 email_verified=True,
                 email_verified_at=datetime.now(UTC),
                 plan_code="free",
@@ -536,19 +536,16 @@ async def _seed_users_and_profiles(
                 email=user_b_email,
                 password_hash=hash_password(user_b_pass),
                 name="Tran Van B",
-                role="user",
                 email_verified=True,
                 email_verified_at=datetime.now(UTC),
                 plan_code="vip2",
             )
-            u_adm = User(
+            u_adm = AdminUser(
                 email=admin_email,
                 password_hash=hash_password(admin_pass),
-                name="Quan Tri Vien",
-                role="admin",
-                email_verified=True,
-                email_verified_at=datetime.now(UTC),
-                plan_code="vip3",
+                full_name="Quan Tri Vien",
+                role="super_admin",
+                is_active=True,
             )
             session.add_all([u_a, u_b, u_adm])
             await session.commit()

@@ -50,7 +50,6 @@ const R1_W6_USER: AuthUser = {
   id: '66666666-6666-4666-8666-666666666666',
   email: 'r1-w6-fe@svs.local',
   name: 'Kiểm Định Viên R1 Wave 6',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
   plan_code: 'vip2',
@@ -168,7 +167,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
 
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPaths = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPaths.length).toBe(107)
+    expect(topLevelPaths.length).toBe(118)
     expect(schemaText).toContain('"/api/v3/matching/products/{product_id}/refresh-media": {')
     expect(schemaText).toContain('RefreshProductMediaResponse: {')
     expect(schemaText).toContain('refreshed_from_video_id: string;')

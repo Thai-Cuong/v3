@@ -20,7 +20,6 @@ const TEST_USER: AuthUser = {
   id: 'u-w7',
   email: 'w7@example.com',
   name: 'Wave 7 Tester',
-  role: 'user',
   email_verified: true,
   plan_code: 'vip_pro',
   plan_expires_at: '2027-01-01T00:00:00Z',

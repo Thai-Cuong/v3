@@ -26,7 +26,6 @@ const TEST_USER = {
   email: 'operator@svs.local',
   name: 'Operator',
   avatar_url: '',
-  role: 'user',
   email_verified: true,
   plan_code: 'vip1',
   plan_expires_at: null,

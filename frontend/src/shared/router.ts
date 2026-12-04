@@ -13,7 +13,6 @@ export const ROUTE_PATHS: Record<NavRoute, string> = {
   publishing: '/publishing',
   logs: '/logs',
   settings: '/settings',
-  admin: '/admin',
 }
 
 const PATH_TO_ROUTE: Record<string, NavRoute> = {
@@ -30,7 +29,6 @@ const PATH_TO_ROUTE: Record<string, NavRoute> = {
   publishing: 'publishing',
   logs: 'logs',
   settings: 'settings',
-  admin: 'admin',
   // Legacy route aliases
   downloads: 'library',
   'matching/memory': 'matching',
@@ -49,7 +47,6 @@ const PATH_TO_ROUTE: Record<string, NavRoute> = {
   'Đăng & Lịch': 'publishing',
   'Nhật ký': 'logs',
   'Cài đặt': 'settings',
-  'Quản trị': 'admin',
 }
 
 export interface RouteQueryParams {

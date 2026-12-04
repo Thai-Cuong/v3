@@ -12,7 +12,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -64,6 +63,7 @@ from app.schemas.system import (
 )
 from app.services.activity_log import emit_event_logged, log_activity
 from app.services.media_gc import get_protected_asset_ids, trigger_missing_asset_sync
+from app.services.settings import HIDDEN_SETTING_KEYS, settings_service
 from app.services.task_tracker import (
     build_unified_tasks_for_user,
     clear_finished_tasks,
@@ -1573,39 +1573,15 @@ async def get_settings_schema(
     )
 
 
-_INTERNAL_HIDDEN_SETTING_KEYS: frozenset[str] = frozenset({"tiktok.fallback_cookie_enc"})
+_INTERNAL_HIDDEN_SETTING_KEYS: frozenset[str] = HIDDEN_SETTING_KEYS
 
 
 async def _load_user_settings(session: AsyncSession, user: User) -> SettingsResponse:
-    values = default_settings_values()
-    revision = 1
-    db_keys: set[str] = set()
-    async with with_tenant_tx(session, user.id):
-        rows = (
-            await session.execute(
-                select(UserSetting.key, UserSetting.value_json, UserSetting.revision).where(
-                    UserSetting.user_id == user.id,
-                    UserSetting.key.notin_(_INTERNAL_HIDDEN_SETTING_KEYS),
-                )
-            )
-        ).all()
-        for key, val_json, rev in rows:
-            k_str = str(key)
-            db_keys.add(k_str)
-            values[k_str] = val_json
-            if int(rev) > revision:
-                revision = int(rev)
-    # Graceful migration for legacy DB values
-    if values.get("accounts.default_perf_range") == "yesterday":
-        values["accounts.default_perf_range"] = "2d"
-    if values.get("ffmpeg.preset") == "faster":
-        values["ffmpeg.preset"] = "fast"
-    legacy_sync = values.get("sync.max_concurrency")
-    if isinstance(legacy_sync, int) and not isinstance(legacy_sync, bool) and 1 <= legacy_sync <= 4:
-        if "tiktok.sync_max_concurrency" not in db_keys:
-            values["tiktok.sync_max_concurrency"] = legacy_sync
-        if "shopee.sync_max_concurrency" not in db_keys:
-            values["shopee.sync_max_concurrency"] = legacy_sync
+    revision, values = await settings_service.load_visible_settings(
+        session,
+        user.id,
+        defaults=default_settings_values(),
+    )
     return SettingsResponse(revision=revision, values=values)
 
 
@@ -1632,56 +1608,15 @@ async def patch_user_settings(
 
     now = datetime.now(UTC)
     async with with_tenant_tx(session, current_user.id):
-        existing_rows = (
-            await session.execute(
-                text(
-                    """
-                    SELECT key, revision
-                    FROM user_settings
-                    WHERE user_id = :uid
-                      AND NOT (key = ANY(:hidden_keys))
-                    FOR UPDATE
-                    """
-                ),
-                {"uid": current_user.id, "hidden_keys": list(_INTERNAL_HIDDEN_SETTING_KEYS)},
-            )
-        ).mappings().all()
-
-        cur_rev = max((int(r["revision"]) for r in existing_rows), default=1)
-        if payload.base_revision is not None and payload.base_revision != cur_rev:
-            raise AppError(
-                status_code=409,
-                code=ErrorCode.CONFLICT,
-                message="Cài đặt vừa được cập nhật ở tab hoặc phiên khác. Vui lòng tải lại.",
-                details={
-                    "current_revision": cur_rev,
-                    "base_revision": payload.base_revision,
-                },
-            )
+        await settings_service.save_visible_settings_tx(
+            session,
+            current_user.id,
+            patch=patch or {},
+            base_revision=payload.base_revision,
+            now=now,
+        )
 
         if patch:
-            new_rev = cur_rev + 1
-            for key, val in patch.items():
-                stmt = (
-                    pg_insert(UserSetting)
-                    .values(
-                        user_id=current_user.id,
-                        key=key,
-                        value_json=val,
-                        revision=new_rev,
-                        updated_at=now,
-                    )
-                    .on_conflict_do_update(
-                        index_elements=[UserSetting.user_id, UserSetting.key],
-                        set_={
-                            "value_json": val,
-                            "revision": new_rev,
-                            "updated_at": now,
-                        },
-                    )
-                )
-                await session.execute(stmt)
-
             changed_labels = [
                 SETTINGS_SCHEMA_INDEX[k].label if k in SETTINGS_SCHEMA_INDEX else k
                 for k in list(patch.keys())[:4]

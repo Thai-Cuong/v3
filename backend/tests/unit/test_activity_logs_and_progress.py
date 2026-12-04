@@ -22,7 +22,7 @@ from app.routers.library import get_realtime_dep
 from app.services.activity_log import log_activity, log_activity_batch, set_worker_realtime_proxy
 from app.services.publish_executor import PublishExecutor
 from app.services.task_tracker import enqueue_task, track_task, upsert_task
-from tests.conftest import UserFactory
+from tests.conftest import AdminFactory, UserFactory
 
 
 class _CaptureRealtimeHub:
@@ -462,9 +462,11 @@ async def test_events_coalesce_empty_area_days_filter_summary_days_and_live_task
 async def test_admin_plan_update_logs_into_target_user_tenant_under_rls(
     async_client: AsyncClient,
     create_verified_user: UserFactory,
+    create_admin_user: AdminFactory,
 ) -> None:
-    admin_user, admin_token, _ = await create_verified_user(email="admin_audit_rls@test.local", role="admin")
-    target_user, target_token, _ = await create_verified_user(email="target_audit_rls@test.local", role="user")
+    admin_user, admin_token, _ = await create_admin_user(email="admin_audit_rls@test.local", role="super_admin")
+    target_user, target_token, _ = await create_verified_user(email="target_audit_rls@test.local")
+    other_user, other_token, _ = await create_verified_user(email="other_audit_rls@test.local")
 
     resp = await async_client.patch(
         f"/api/v3/admin/users/{target_user.id}/plan",
@@ -480,13 +482,27 @@ async def test_admin_plan_update_logs_into_target_user_tenant_under_rls(
     assert target_events.status_code == 200
     assert any(it["action_status"] == "ADMIN_UPDATED" and "vip1" in it["message"] for it in target_events.json()["items"])
 
-    admin_events = await async_client.get(
+    # Other customer cannot see target_user's event (FORCE RLS isolation)
+    other_events = await async_client.get(
+        "/api/v3/events",
+        headers={"Authorization": f"Bearer {other_token}"},
+    )
+    assert other_events.status_code == 200
+    assert not any(it["action_status"] == "ADMIN_UPDATED" for it in other_events.json()["items"])
+
+    # Admin JWT is rejected from customer /api/v3/events (cross-audience 403), while audit log is in admin_audit_logs
+    admin_on_customer = await async_client.get(
         "/api/v3/events",
         headers={"Authorization": f"Bearer {admin_token}"},
     )
-    assert admin_events.status_code == 200
-    assert not any(it["action_status"] == "ADMIN_UPDATED" for it in admin_events.json()["items"])
-    _ = admin_user
+    assert admin_on_customer.status_code == 403
+    audit_resp = await async_client.get(
+        "/api/v3/admin/audit-logs",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert audit_resp.status_code == 200
+    assert any(it["target_id"] == str(target_user.id) for it in audit_resp.json()["items"])
+    _ = (admin_user, other_user)
 
 
 @pytest.mark.asyncio

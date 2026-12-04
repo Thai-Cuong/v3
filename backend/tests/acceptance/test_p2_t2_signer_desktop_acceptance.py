@@ -35,17 +35,19 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api import admin as admin_api
 from app.core.config import get_settings
 from app.core.database import get_session_factory, with_tenant_tx
 from app.core.errors import AppError, RequestIdMiddleware, register_exception_handlers
 from app.core.redis_client import get_redis_cache, get_redis_queue
 from app.core.security import sha256_hex
+from app.models.admin import AdminUser
 from app.models.auth import User
 from app.models.desktop import DesktopDevice
 from app.models.shopee import PrewarmedProfile
 from app.models.studio import MediaAsset
 from app.models.tiktok import TiktokVideo
-from app.routers import admin, auth, desktop, internal, ws
+from app.routers import auth, desktop, internal, ws
 from app.services.realtime_hub import RealtimeHub
 from app.services.signer_client import (
     SignerClient,
@@ -93,7 +95,7 @@ def _build_r1_p2_app() -> FastAPI:
     application.add_middleware(RequestIdMiddleware)
     register_exception_handlers(application)
     application.include_router(auth.router)
-    application.include_router(admin.router)
+    application.include_router(admin_api.router)
     application.include_router(desktop.router)
     application.include_router(ws.router)
     application.include_router(internal.router)
@@ -846,7 +848,7 @@ async def test_r1_tc22_multipc_ws_check_assets_and_target_routing(
 async def test_r1_tc22_ws_realtime_envelope_admin_suspend_db_sync_and_401_revoke(
     db_session: AsyncSession,
     create_verified_user: UserFactory,
-    admin_user: tuple[User, str, str],
+    admin_user: tuple[AdminUser, str, str],
 ) -> None:
     app_p2 = _build_r1_p2_app()
     tunnel_hub: TunnelHub = app_p2.state.tunnel_hub

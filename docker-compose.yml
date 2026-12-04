@@ -118,6 +118,9 @@ services:
       - SMTP_USE_TLS=${SMTP_USE_TLS:-true}
       - DESKTOP_DOWNLOAD_VERSION=${DESKTOP_DOWNLOAD_VERSION:-3.0.0}
       - DESKTOP_DOWNLOAD_URL=${DESKTOP_DOWNLOAD_URL:-/downloads/ShopeeVideo.exe}
+      - SVS_BOOTSTRAP_ADMIN_EMAIL=${SVS_BOOTSTRAP_ADMIN_EMAIL:-}
+      - SVS_BOOTSTRAP_ADMIN_PASSWORD=${SVS_BOOTSTRAP_ADMIN_PASSWORD:-}
+      - SVS_BOOTSTRAP_ADMIN_NAME=${SVS_BOOTSTRAP_ADMIN_NAME:-Super Admin}
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -25,14 +25,12 @@ import io
 import os
 import socket
 import sys
-import types
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import jwt
 import pytest
-from fastapi import APIRouter, FastAPI
 from httpx import AsyncClient
 from openpyxl import load_workbook
 from sqlalchemy import func, select, text
@@ -48,7 +46,7 @@ from app.core.ssrf import (
     validate_public_url,
     validate_redirect_chain,
 )
-from app.main import _attach_optional_hubs, _mount_optional_routers, _try_import_optional_module, app
+from app.main import app, create_app
 from app.models.publishing import ActivityEvent, PublishJob, UserSetting
 from app.models.shopee import ShopeeAccount
 from app.models.tiktok import DownloadJob, TiktokChannel, TiktokProduct, TiktokVideo
@@ -69,7 +67,7 @@ from app.services.sheet_importer import (
     parse_xlsx_bytes,
 )
 from app.workers.arq_settings import EVERY_5_MINUTES, build_worker_jobs
-from tests.conftest import BACKEND_DIR, UserFactory
+from tests.conftest import BACKEND_DIR, AdminFactory, UserFactory
 
 EXPECTED_V2_SECTION_COUNTS: list[tuple[str, int]] = [
     ("Tối ưu FFmpeg", 5),
@@ -154,7 +152,7 @@ async def test_r1_system_endpoints_strict_401_jwt_gate(
         {
             "sub": str(user_obj.id),
             "email": user_obj.email,
-            "role": user_obj.role,
+            "aud": "customer",
             "type": "access",
             "iat": int((datetime.now(UTC) - timedelta(hours=2)).timestamp()),
             "exp": int((datetime.now(UTC) - timedelta(hours=1)).timestamp()),
@@ -745,25 +743,21 @@ async def test_r1_events_prune_diagnostics_cleanup_and_webhook_redirect_ssrf(
 async def test_r1_dynamic_wiring_broken_subimport_admin_suspend_and_live_uvicorn(
     async_client: AsyncClient,
     create_verified_user: UserFactory,
-    monkeypatch: pytest.MonkeyPatch,
+    create_admin_user: AdminFactory,
 ) -> None:
-    # 1. Missing top-level optional module returns None, whereas broken sub-import MUST raise!
-    assert _try_import_optional_module("app.routers.unmerged_wave3_mod") is None
+    # 1. Explicit fail-fast app wiring mounts all routers, hubs, and ARQ worker jobs
+    probe_app = create_app()
+    assert probe_app.state.tunnel_hub is not None
+    assert probe_app.state.realtime_hub is not None
+    mounted_paths = set(probe_app.openapi()["paths"].keys())
+    assert "/api/v3/publishing/jobs" in mounted_paths
+    assert "/api/v3/admin/users" in mounted_paths
 
-    def _broken_import(name: str, package: str | None = None) -> types.ModuleType:
-        _ = package
-        if name == "app.routers.studio":
-            err = ModuleNotFoundError("No module named 'nonexistent_third_party_lib'")
-            err.name = "nonexistent_third_party_lib"
-            raise err
-        raise ModuleNotFoundError(name=name)
+    funcs, crons = build_worker_jobs()
+    assert len(funcs) >= 4
+    assert any(cj.minute == EVERY_5_MINUTES for cj in crons)
 
-    with monkeypatch.context() as mp:
-        mp.setattr("importlib.import_module", _broken_import)
-        with pytest.raises(ModuleNotFoundError, match="nonexistent_third_party_lib"):
-            _try_import_optional_module("app.routers.studio")
-
-    # 2. Optional hub singletons attached via `_attach_optional_hubs` receive `disconnect_user` on Admin suspend
+    # 2. Hub singletons receive `disconnect_user` on Admin suspend
     disconnected_tunnel: list[str] = []
     disconnected_realtime: list[str] = []
 
@@ -778,46 +772,9 @@ async def test_r1_dynamic_wiring_broken_subimport_admin_suspend_and_live_uvicorn
     tunnel_singleton = _HubRecorder(disconnected_tunnel)
     realtime_singleton = _HubRecorder(disconnected_realtime)
 
-    with monkeypatch.context() as mp:
-        t_mod = types.ModuleType("app.services.tunnel_hub")
-        t_mod.get_tunnel_hub = lambda: tunnel_singleton  # type: ignore[attr-defined]
-        r_mod = types.ModuleType("app.services.realtime_hub")
-        r_mod.get_realtime_hub = lambda: realtime_singleton  # type: ignore[attr-defined]
-        p_mod = types.ModuleType("app.workers.profile_prewarmer")
-
-        async def _prewarm_cron(ctx: dict[str, Any]) -> dict[str, int]:
-            _ = ctx
-            return {"ready": 5}
-
-        p_mod.run_profile_prewarmer = _prewarm_cron  # type: ignore[attr-defined]
-
-        r_router_mod = types.ModuleType("app.routers.publishing")
-        synth_router = APIRouter(prefix="/api/v3/publishing")
-
-        @synth_router.get("/r1-wire-check")
-        async def _r1_wire_check() -> dict[str, bool]:
-            return {"wired": True}
-
-        r_router_mod.router = synth_router  # type: ignore[attr-defined]
-
-        mp.setitem(sys.modules, "app.services.tunnel_hub", t_mod)
-        mp.setitem(sys.modules, "app.services.realtime_hub", r_mod)
-        mp.setitem(sys.modules, "app.workers.profile_prewarmer", p_mod)
-        mp.setitem(sys.modules, "app.routers.publishing", r_router_mod)
-
-        probe_app = FastAPI()
-        _attach_optional_hubs(probe_app)
-        mounted_mods = _mount_optional_routers(probe_app)
-        assert probe_app.state.tunnel_hub is tunnel_singleton
-        assert probe_app.state.realtime_hub is realtime_singleton
-        assert "app.routers.publishing" in mounted_mods
-
-        funcs, crons = build_worker_jobs()
-        assert _prewarm_cron in funcs
-        assert any(cj.minute == EVERY_5_MINUTES for cj in crons)
-
-    _, admin_token, _ = await create_verified_user(email="r1_admin_wire@test.local", role="admin", plan_code="vip3")
+    _, admin_token, _ = await create_admin_user(email="r1_admin_wire@test.local", role="super_admin")
     victim_user, _, _ = await create_verified_user(email="r1_victim_wire@test.local", plan_code="free")
+    _, customer_token, _ = await create_verified_user(email="r1_live_customer@test.local", plan_code="free")
 
     app.state.tunnel_hub = tunnel_singleton
     app.state.realtime_hub = realtime_singleton
@@ -899,7 +856,7 @@ async def test_r1_dynamic_wiring_broken_subimport_admin_suspend_and_live_uvicorn
 
             live_schema = await live_http.get(
                 "/api/v3/settings/schema",
-                headers={"Authorization": f"Bearer {admin_token}"},
+                headers={"Authorization": f"Bearer {customer_token}"},
             )
             assert live_schema.status_code == 200
             assert live_schema.json()["total"] == 27

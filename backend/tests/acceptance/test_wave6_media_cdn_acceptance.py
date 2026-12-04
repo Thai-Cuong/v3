@@ -598,7 +598,7 @@ async def test_r1_w6_schema_zero_migrations_and_svs_app_nobypassrls(
     assert role_row[2] is False
 
     ver = (await migrator_session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert ver == "004_drop_account_group_name"
+    assert ver == "005_admin_separation_schema"
 
     force_rls_count = (
         await migrator_session.execute(

@@ -1,8 +1,19 @@
-import React from 'react'
-import { QueryClientProvider } from '@tanstack/react-query'
-import { queryClient } from '@/api/queryClient'
-import { AuthProvider } from '@/shared/authContext'
-import { AppShell } from '@/components/AppShell'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
+import { LoaderCircle } from 'lucide-react'
+
+const CustomerApp = lazy(() => import('@/apps/customer/CustomerApp'))
+const AdminApp = lazy(() => import('@/apps/admin/AdminApp'))
+
+function resolveIsAdminLocation(): boolean {
+  const hash = window.location.hash || ''
+  if (/^#\/?admin(?:\/|\?|$)/i.test(hash)) {
+    const subPath = hash.replace(/^#\/?/, '/')
+    window.history.replaceState(null, '', subPath)
+    return true
+  }
+  const path = window.location.pathname || '/'
+  return path === '/admin' || path.startsWith('/admin/')
+}
 
 class RootErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -37,13 +48,30 @@ class RootErrorBoundary extends React.Component<
 }
 
 export default function App() {
+  const [isAdmin, setIsAdmin] = useState<boolean>(() => resolveIsAdminLocation())
+
+  useEffect(() => {
+    const sync = () => setIsAdmin(resolveIsAdminLocation())
+    window.addEventListener('popstate', sync)
+    window.addEventListener('hashchange', sync)
+    return () => {
+      window.removeEventListener('popstate', sync)
+      window.removeEventListener('hashchange', sync)
+    }
+  }, [])
+
   return (
     <RootErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <AppShell />
-        </AuthProvider>
-      </QueryClientProvider>
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center gap-2 bg-surface text-[13.5px] text-ink-muted">
+            <LoaderCircle className="h-4 w-4 animate-spin text-brand" />
+            <span>Đang tải ứng dụng...</span>
+          </div>
+        }
+      >
+        {isAdmin ? <AdminApp /> : <CustomerApp />}
+      </Suspense>
     </RootErrorBoundary>
   )
 }

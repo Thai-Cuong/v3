@@ -121,7 +121,6 @@ const NORMAL_USER = {
   email: 'operator@svs.local',
   name: 'Nguyễn Văn A',
   avatar_url: '',
-  role: 'user',
   email_verified: true,
   plan_code: 'vip1',
   plan_expires_at: null,
@@ -129,12 +128,11 @@ const NORMAL_USER = {
   created_at: '2026-12-01T00:00:00Z',
 } as unknown as AuthUser
 
-const ADMIN_USER = {
+const EXPIRED_USER = {
   id: '99999999-9999-4999-8999-999999999999',
-  email: 'admin@svs.local',
-  name: 'Quản Trị Viên',
+  email: 'vip-expired@svs.local',
+  name: 'Khách VIP Hết Hạn',
   avatar_url: '',
-  role: 'admin',
   email_verified: true,
   plan_code: 'vip3',
   plan_expires_at: null,
@@ -497,7 +495,7 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
         <AuthProvider
           initialUser={NORMAL_USER}
           initialQuota={SAMPLE_QUOTA_ACTIVE}
-          initialRoute="admin"
+          initialRoute="dashboard"
           skipBootstrap
         >
           <AppShell />
@@ -517,7 +515,7 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
       'Nhật ký',
       'Cài đặt',
     ]
-    expect(NAV_ITEMS.filter((i) => !i.adminOnly).map((i) => i.label)).toEqual(expectedNine)
+    expect(NAV_ITEMS.map((i) => i.label)).toEqual(expectedNine)
     for (const label of expectedNine) {
       expect(within(sidebar).getByText(label)).toBeInTheDocument()
     }
@@ -565,7 +563,7 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
     expect(duplicateGetUrls).toEqual([])
   })
 
-  it('exposes Quản trị for admin user, opens Quota modal (with plan_expired warning), Command Palette, and Logout flow', async () => {
+  it('opens Quota modal (with plan_expired warning), Command Palette without Admin item, and Logout flow', async () => {
     const fetchSpy = vi.fn(async (input?: RequestInfo | URL, _init?: RequestInit) =>
       mockAppShellApiResponse(String(input ?? ''), SAMPLE_QUOTA_EXPIRED)
     )
@@ -575,7 +573,7 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
     render(
       <QueryClientProvider client={qc}>
         <AuthProvider
-          initialUser={ADMIN_USER}
+          initialUser={EXPIRED_USER}
           initialQuota={SAMPLE_QUOTA_EXPIRED}
           initialRoute="dashboard"
           skipBootstrap
@@ -586,21 +584,17 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
     )
 
     const sidebar = screen.getByLabelText('Điều hướng chính')
-    const adminBtn = within(sidebar).getByText('Quản trị')
-    fireEvent.click(adminBtn)
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /Quản trị/i })).toBeInTheDocument()
-    })
+    expect(within(sidebar).queryByText('Quản trị')).toBeNull()
 
-    // Press '/' to open GlobalCommandPalette -> Admin item is visible for admin
+    // Press '/' to open GlobalCommandPalette -> zero Admin item inside Customer shell
     fireEvent.keyDown(window, { key: '/' })
     const dialog = await screen.findByRole('dialog')
     expect(dialog).toHaveAttribute('aria-label', 'Tìm kiếm và điều hướng nhanh')
-    expect(within(dialog).getByText('Quản trị')).toBeInTheDocument()
+    expect(within(dialog).queryByText('Quản trị')).toBeNull()
     fireEvent.keyDown(window, { key: 'Escape' })
 
     // Open Quota modal via user menu and verify expired VIP warning + TikTok/Shopee counters
-    const menuTrigger = screen.getByRole('button', { name: /Quản Trị Viên/i })
+    const menuTrigger = screen.getByRole('button', { name: /Khách VIP Hết Hạn/i })
     fireEvent.click(menuTrigger)
     fireEvent.click(screen.getByRole('menuitem', { name: /Gói dịch vụ/i }))
 
@@ -611,7 +605,7 @@ describe('P1_T3a R1 Acceptance — AppShell 9+1 Pages, RBAC & Modals (Zero Dupli
     fireEvent.keyDown(window, { key: 'Escape' })
 
     // Trigger Logout confirmation -> calls POST /api/v3/auth/logout once and renders Auth screen
-    fireEvent.click(screen.getByRole('button', { name: /Quản Trị Viên/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Khách VIP Hết Hạn/i }))
     fireEvent.click(screen.getByRole('menuitem', { name: 'Đăng xuất' }))
     const confirmDialog = await screen.findByRole('dialog')
     fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Đăng xuất' }))

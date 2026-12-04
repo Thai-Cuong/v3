@@ -50,6 +50,9 @@ EXPECTED_GLOBAL_TABLES = {
     "email_outbox",
     "shopee_uid_registry",
     "prewarmed_profiles",
+    "admin_users",
+    "admin_sessions",
+    "admin_audit_logs",
 }
 
 EXPECTED_TENANT_TABLES = {
@@ -87,17 +90,24 @@ EXPECTED_SEC_DEFINER_FUNCTIONS = {
     "recover_stale_background_jobs",
     "cleanup_expired_records",
     "reset_all_desktop_devices_offline",
+    "get_due_publish_campaigns",
+    "get_users_for_disk_gc",
     "admin_list_users_overview",
+    "admin_get_customer_workspace",
+    "admin_list_global_shopee_accounts",
     "admin_get_usage_summary",
-    "admin_update_plan",
+    "admin_manage_plan",
+    "admin_revoke_customer_sessions",
+    "admin_release_shopee_uid",
+    "admin_record_customer_notice",
 }
 
 
-async def test_schema_30_tables_24_force_rls_10_sec_definer_and_unaccent(
+async def test_schema_33_tables_24_force_rls_17_sec_definer_and_unaccent(
     db_session: AsyncSession,
     migrator_session: AsyncSession,
 ) -> None:
-    # 1. Exactly 30 physical domain tables (+ alembic_version)
+    # 1. Exactly 33 physical domain tables (+ alembic_version)
     tbl_rows = (
         await migrator_session.execute(
             text(
@@ -111,7 +121,7 @@ async def test_schema_30_tables_24_force_rls_10_sec_definer_and_unaccent(
     ).mappings().all()
     found_tables = {str(r["tablename"]) for r in tbl_rows}
     assert found_tables == (EXPECTED_GLOBAL_TABLES | EXPECTED_TENANT_TABLES)
-    assert len(found_tables) == 30
+    assert len(found_tables) == 33
 
     # 2. All 24 tenant tables have BOTH relrowsecurity=true AND relforcerowsecurity=true
     rls_rows = (
@@ -134,7 +144,7 @@ async def test_schema_30_tables_24_force_rls_10_sec_definer_and_unaccent(
     assert force_rls_tables == EXPECTED_TENANT_TABLES
     assert len(force_rls_tables) == 24
 
-    # 3. All 10 SECURITY DEFINER functions exist
+    # 3. All 17 SECURITY DEFINER functions exist
     fn_rows = (
         await migrator_session.execute(
             text(
@@ -147,7 +157,8 @@ async def test_schema_30_tables_24_force_rls_10_sec_definer_and_unaccent(
             )
         )
     ).scalars().all()
-    assert EXPECTED_SEC_DEFINER_FUNCTIONS.issubset(set(fn_rows))
+    assert set(fn_rows) == EXPECTED_SEC_DEFINER_FUNCTIONS
+    assert len(fn_rows) == 17
 
     # 4. unaccent_vi immutable function
     res = await db_session.execute(text("SELECT unaccent_vi('Đầm Áo Len Mùa Đông 2026')"))
@@ -381,11 +392,12 @@ async def test_core_constraints_and_scheduler_sec_definer_functions(
     assert len(runnable) == 1
     assert runnable[0]["id"] == job_sched_id
 
-    # recover_stale_background_jobs recovers render_stale + job_prep
+    # recover_stale_background_jobs recovers render_stale + job_prep (+ download_jobs)
     async with db_session.begin():
-        render_rec, mix_rec = await call_recover_stale_background_jobs(db_session, stale_minutes=30)
+        render_rec, mix_rec, dl_rec = await call_recover_stale_background_jobs(db_session, stale_minutes=30)
     assert render_rec == 1
     assert mix_rec == 1
+    assert dl_rec == 0
 
     async with with_tenant_tx(db_session, u_a.id):
         refreshed_prep = await db_session.get(PublishJob, job_prep_id)

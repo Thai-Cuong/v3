@@ -28,8 +28,11 @@ import { getAccessToken, resetApiClientState } from '@/api/client'
 import { createQueryClient } from '@/api/queryClient'
 import { AUTH_ME_QUERY_KEY, type QuotaSnapshot, type UserProfile } from '@/api/queries/auth'
 import type { paths } from '@/api/schema'
+import { AdminAuthProvider } from '@/apps/admin/AdminAuthProvider'
+import { AdminShell } from '@/apps/admin/AdminShell'
+import { setAdminAccessToken } from '@/apps/admin/api/adminHttpClient'
+import type { AdminProfile } from '@/apps/admin/api/adminQueries'
 import { AppShell } from '@/components/AppShell'
-import AdminPage from '@/pages/AdminPage'
 import { AuthProvider } from '@/shared/authContext'
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -67,24 +70,21 @@ const R1_NORMAL_USER: UserProfile = {
   email: 'creator@svs.local',
   name: 'Lê Sáng Tạo',
   avatar_url: '',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
+  suspended_reason: '',
   plan_code: 'vip2',
   plan_expires_at: '2027-08-15T00:00:00Z',
   created_at: '2026-12-01T00:00:00Z',
 }
 
-const R1_ADMIN_USER: UserProfile = {
+const R1_ADMIN_USER: AdminProfile = {
   id: '88888888-8888-4888-8888-888888888888',
   email: 'root-admin@svs.local',
-  name: 'Tổng Quản Trị',
-  avatar_url: '',
-  role: 'admin',
-  email_verified: true,
-  is_suspended: false,
-  plan_code: 'vip3',
-  plan_expires_at: null,
+  full_name: 'Tổng Quản Trị',
+  role: 'super_admin',
+  is_active: true,
+  last_login_at: null,
   created_at: '2026-12-01T00:00:00Z',
 }
 
@@ -153,8 +153,12 @@ describe('P1_T3b R1 Acceptance — OpenAPI Schema Generation & Query Contract', 
       expect(schemaText).toContain(`"${apiPath}":`)
     }
 
-    for (const qFile of ['auth.ts', 'admin.ts', 'health.ts']) {
-      const full = path.join(feRoot, 'src/api/queries', qFile)
+    for (const relPath of [
+      'src/api/queries/auth.ts',
+      'src/api/queries/health.ts',
+      'src/apps/admin/api/adminQueries.ts',
+    ]) {
+      const full = path.join(feRoot, relPath)
       expect(fs.existsSync(full)).toBe(true)
       const src = fs.readFileSync(full, 'utf-8')
       expect(src).toContain("from '@/api/schema'")
@@ -638,7 +642,6 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
               id: R1_NORMAL_USER.id,
               email: R1_NORMAL_USER.email,
               name: R1_NORMAL_USER.name,
-              role: 'user',
               email_verified: true,
               is_suspended: userSuspended,
               plan_code: userPlanCode,
@@ -801,118 +804,87 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
       return jsonResp({ ok: true })
     }) as typeof fetch
 
-    // Part A: Normal user blocked on BOTH AppShell /admin route and direct <AdminPage /> mount with 0 admin API calls
+    // Part A: Customer AppShell never renders Admin controls and makes 0 admin API calls
     const qcUser = createQueryClient()
     const { unmount: unmountUser } = render(
       <QueryClientProvider client={qcUser}>
         <AuthProvider
           initialUser={R1_NORMAL_USER}
           initialQuota={R1_QUOTA_VIP2}
-          initialRoute="admin"
+          initialRoute="dashboard"
           skipBootstrap
         >
           <AppShell />
-          <AdminPage />
         </AuthProvider>
       </QueryClientProvider>
     )
-    expect(screen.getByTestId('admin-access-denied')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Quản trị' })).toBeNull()
     expect(adminRequests).toHaveLength(0)
     unmountUser()
 
-    // Part B: Admin user operates all 4 tabs with live queries + mutation cache invalidation
+    // Part B: Isolated AdminShell operates Users, Usage, Plans, Shopee UIDs with live cache invalidation
+    setAdminAccessToken('r1-admin-jwt')
     const qcAdmin = createQueryClient()
     render(
       <QueryClientProvider client={qcAdmin}>
-        <AuthProvider
-          initialUser={R1_ADMIN_USER}
-          initialQuota={R1_QUOTA_VIP2}
-          initialRoute="admin"
-          skipBootstrap
-        >
-          <AppShell />
-        </AuthProvider>
+        <AdminAuthProvider initialAdmin={R1_ADMIN_USER} initialRoute="users" skipBootstrap>
+          <AdminShell />
+        </AdminAuthProvider>
       </QueryClientProvider>
     )
 
-    // Tab 1: Users (1 initial GET, no duplicate calls)
+    // 1. Users (1 initial GET, no duplicate calls)
     await screen.findByText('creator@svs.local')
     expect(adminRequests.filter((r) => r.method === 'GET' && r.url.startsWith('/api/v3/admin/users'))).toHaveLength(1)
 
-    fireEvent.click(screen.getByTestId(`admin-user-edit-${R1_NORMAL_USER.id}`))
-    const userModal = await screen.findByTestId('admin-user-modal')
-    fireEvent.change(within(userModal).getByTestId('admin-user-plan-select'), {
-      target: { value: 'vip3' },
-    })
-    fireEvent.click(within(userModal).getByTestId('admin-user-clear-expiry'))
-    fireEvent.click(within(userModal).getByRole('switch', { name: /Tạm khóa tài khoản/i }))
-    fireEvent.click(within(userModal).getByTestId('admin-user-save'))
+    fireEvent.click(screen.getByTestId(`admin-edit-user-${R1_NORMAL_USER.id}`))
+    const userDialog = await screen.findByRole('dialog')
+    fireEvent.change(within(userDialog).getByRole('combobox'), { target: { value: 'vip3' } })
+    fireEvent.click(within(userDialog).getByLabelText(/Gỡ hạn dùng/i))
+    fireEvent.click(within(userDialog).getByTestId('admin-edit-user-suspend-toggle'))
+    fireEvent.click(within(userDialog).getByTestId('admin-edit-user-save'))
 
-    // Mutation PATCH + invalidated GET -> status updates to 'Đang khóa' & 'VIP3'
-    await screen.findByText('Đang khóa')
-    expect(screen.getByText('VIP3')).toBeInTheDocument()
+    await screen.findByText('Đã tạm khóa')
     const patchUserCall = adminRequests.find(
       (r) => r.method === 'PATCH' && r.url === `/api/v3/admin/users/${R1_NORMAL_USER.id}/plan`
     )
-    expect(patchUserCall?.body).toEqual({
+    expect(patchUserCall?.body).toMatchObject({
       plan_code: 'vip3',
-      plan_expires_at: null,
       clear_plan_expiry: true,
       is_suspended: true,
-      clear_custom_limits: false,
     })
 
-    // Tab 2: Usage (filter by date range & render clean Vietnamese top_actions without raw provider:action)
-    fireEvent.click(screen.getByTestId('admin-tab-usage'))
-    await screen.findByText(/publish create \(6\)/i)
+    // 2. Usage (no raw provider:action strings)
+    fireEvent.click(screen.getByTestId('admin-nav-usage'))
+    await screen.findByTestId('admin-usage-page')
     expect(screen.queryByText(/shopee:publish_create/i)).toBeNull()
-    fireEvent.change(screen.getByTestId('admin-usage-date-from'), { target: { value: '2026-12-01' } })
-    fireEvent.change(screen.getByTestId('admin-usage-date-to'), { target: { value: '2026-12-02' } })
-    await waitFor(() => {
-      expect(
-        adminRequests.some(
-          (r) =>
-            r.method === 'GET' &&
-            r.url.includes('/api/v3/admin/usage?') &&
-            r.url.includes('date_to=2026-12-02')
-        )
-      ).toBe(true)
-    })
 
-    // Tab 3: Plans (PATCH /api/v3/admin/plans/vip1 + invalidated refetch)
-    fireEvent.click(screen.getByTestId('admin-tab-plans'))
-    const editPlanBtn = await screen.findByTestId('admin-plan-edit-vip1')
-    fireEvent.click(editPlanBtn)
-    const planModal = await screen.findByTestId('admin-plan-modal')
-    fireEvent.change(within(planModal).getByTestId('admin-plan-daily-publish'), {
-      target: { value: '8' },
-    })
-    fireEvent.change(within(planModal).getByTestId('admin-plan-daily-api'), {
-      target: { value: '250' },
-    })
-    fireEvent.change(within(planModal).getByTestId('admin-plan-price'), {
-      target: { value: '249000' },
-    })
-    fireEvent.click(within(planModal).getByTestId('admin-plan-save'))
-
+    // 3. Plans (PATCH /api/v3/admin/plans/vip1)
+    fireEvent.click(screen.getByTestId('admin-nav-plans'))
+    fireEvent.click(await screen.findByTestId('admin-edit-plan-vip1'))
+    const planDialog = await screen.findByRole('dialog')
+    fireEvent.click(within(planDialog).getByRole('button', { name: 'Lưu gói' }))
     await waitFor(() => {
       expect(
         adminRequests.some((r) => r.method === 'PATCH' && r.url === '/api/v3/admin/plans/vip1')
       ).toBe(true)
     })
 
-    // Tab 4: Shopee UIDs (search + confirm release -> POST /release + invalidated refetch showing 'Đã gỡ liên kết')
-    fireEvent.click(screen.getByTestId('admin-tab-uids'))
+    // 4. Shopee UIDs (confirm release -> POST /release)
+    fireEvent.click(screen.getByTestId('admin-nav-uids'))
     await screen.findByText('s22u_vn_8811223344')
-    fireEvent.click(screen.getByTestId('admin-uid-release-8811223344'))
+    fireEvent.click(screen.getByTestId('admin-release-uid-8811223344'))
     const releaseDialog = await screen.findByRole('dialog')
-    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Xác nhận mở khóa' }))
+    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Mở khóa UID' }))
 
-    await screen.findByText('Đã gỡ liên kết')
-    expect(
-      adminRequests.filter(
-        (r) => r.method === 'POST' && r.url === '/api/v3/admin/shopee-uids/8811223344/release'
-      )
-    ).toHaveLength(1)
+    await waitFor(() => {
+      expect(
+        adminRequests.filter(
+          (r) =>
+            r.method === 'POST' && r.url.startsWith('/api/v3/admin/shopee-uids/8811223344/release')
+        )
+      ).toHaveLength(1)
+    })
+    setAdminAccessToken('')
   })
 })

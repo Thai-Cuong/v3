@@ -93,12 +93,12 @@ class UserProfile(BaseModel):
     email: str
     name: str
     avatar_url: str
-    role: str
     email_verified: bool
     plan_code: str
     plan_expires_at: datetime | None = None
     custom_limits_json: dict[str, int] = Field(default_factory=dict)
     is_suspended: bool
+    suspended_reason: str = ""
     created_at: datetime
 
 

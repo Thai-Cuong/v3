@@ -23,17 +23,18 @@ class Plan(Base):
     daily_api_units_limit: Mapped[int] = mapped_column(Integer, nullable=False)
     max_tiktok_channels: Mapped[int] = mapped_column(Integer, nullable=False)
     max_desktop_devices: Mapped[int] = mapped_column(Integer, nullable=False)
+    duration_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     price_vnd_monthly: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
-    extra_limits_json: Mapped[dict[str, Any]] = mapped_column(
+    fair_use_json: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class User(Base):
     __tablename__ = "users"
-    __table_args__ = (CheckConstraint("role IN ('user', 'admin')", name="ck_users_role"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
@@ -43,7 +44,6 @@ class User(Base):
     google_sub: Mapped[str | None] = mapped_column(Text, nullable=True, unique=True)
     name: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     avatar_url: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
-    role: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'user'"))
     email_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("FALSE"))
     email_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     plan_code: Mapped[str] = mapped_column(
@@ -56,6 +56,7 @@ class User(Base):
     failed_login_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("FALSE"))
+    suspended_reason: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

@@ -183,7 +183,6 @@ const R1_USER: AuthUser = {
   id: '44444444-4444-4444-8444-444444444444',
   email: 'qa-r1-w4@svs.local',
   name: 'Lê Minh Kiểm Định W4',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
   plan_code: 'vip2',
@@ -191,12 +190,11 @@ const R1_USER: AuthUser = {
   created_at: '2026-12-01T00:00:00Z',
 }
 
-const R1_ADMIN: AuthUser = {
+const R1_VIP_USER: AuthUser = {
   ...R1_USER,
   id: '99999999-9999-4999-8999-999999999999',
-  email: 'admin-r1-w4@svs.local',
-  name: 'Quản Trị W4',
-  role: 'admin',
+  email: 'vip-r1-w4@svs.local',
+  name: 'Khách VIP W4',
   plan_code: 'vip3',
 }
 
@@ -291,7 +289,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     const feRoot = path.resolve(__dirname, '../..')
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPathMatches = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPathMatches.length).toBe(107)
+    expect(topLevelPathMatches.length).toBe(118)
 
     for (const p of [...WAVE4_PUBLISHING_PATHS, ...WAVE4_SYSTEM_PATHS]) {
       expect(schemaText).toContain(`"${p}": {`)
@@ -1683,7 +1681,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     const qc = createQueryClient()
     render(
       <QueryClientProvider client={qc}>
-        <AuthProvider initialUser={R1_ADMIN} initialQuota={R1_QUOTA} skipBootstrap>
+        <AuthProvider initialUser={R1_VIP_USER} initialQuota={R1_QUOTA} skipBootstrap>
           <AppShell />
         </AuthProvider>
       </QueryClientProvider>
@@ -1701,7 +1699,6 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
       ['Lịch đăng', 'Lịch đăng'],
       ['Nhật ký', 'Nhật ký'],
       ['Cài đặt', 'Cài đặt'],
-      ['Quản trị', 'Quản trị'],
       // Revisit Dashboard & Settings inside staleTime window -> MUST reuse TanStack Query cache (0 extra GETs!)
       ['Tổng quan', 'Tổng quan'],
       ['Cài đặt', 'Cài đặt'],
@@ -1715,7 +1712,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     }
 
     // Open QuotaPlanModal (via user menu) & DesktopManagerModal
-    fireEvent.click(screen.getByRole('button', { name: /Quản Trị W4/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Khách VIP W4/i }))
     fireEvent.click(await screen.findByRole('menuitem', { name: /Gói dịch vụ/i }))
     expect(await screen.findByTestId('quota-modal')).toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'Escape' })

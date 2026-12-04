@@ -1,5 +1,6 @@
-"""Export all 30 SQLAlchemy 2.0 ORM models."""
+"""Export all 33 SQLAlchemy 2.0 ORM models."""
 
+from app.models.admin import AdminAuditLog, AdminSession, AdminUser
 from app.models.auth import EmailOutbox, EmailToken, Plan, User, UserSession
 from app.models.base import Base
 from app.models.desktop import DesktopDevice
@@ -30,6 +31,9 @@ from app.models.tiktok import (
 
 __all__ = [
     "Base",
+    "AdminUser",
+    "AdminSession",
+    "AdminAuditLog",
     "Plan",
     "User",
     "UserSession",

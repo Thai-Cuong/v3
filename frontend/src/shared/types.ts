@@ -8,7 +8,6 @@ export type NavRoute =
   | 'publishing'
   | 'logs'
   | 'settings'
-  | 'admin'
 
 export type SemanticTone = 'success' | 'info' | 'warning' | 'danger' | 'neutral'
 
@@ -28,9 +27,9 @@ export interface AuthUser {
   email: string
   name: string
   avatar_url?: string
-  role: 'user' | 'admin' | string
   email_verified?: boolean
   is_suspended?: boolean
+  suspended_reason?: string
   plan_code: string
   plan_expires_at?: string | null
   created_at?: string

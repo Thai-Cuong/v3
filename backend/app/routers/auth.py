@@ -12,6 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
+from app.core.constants import AUDIENCE_CUSTOMER
 from app.core.database import (
     call_lookup_user_session_by_hash,
     get_db_session,
@@ -167,7 +168,7 @@ async def get_current_user(
             message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
-    payload = decode_access_token(raw_token)
+    payload = decode_access_token(raw_token, expected_audience=AUDIENCE_CUSTOMER)
     if await is_token_revoked(payload):
         raise AppError(
             status_code=401,
@@ -211,16 +212,6 @@ async def get_current_user(
     return user
 
 
-async def require_admin(current_user: User = Depends(get_current_user)) -> User:
-    if current_user.role != "admin":
-        raise AppError(
-            status_code=403,
-            code=ErrorCode.ADMIN_REQUIRED,
-            message="Bạn không có quyền thực hiện thao tác này.",
-        )
-    return current_user
-
-
 @router.post("/register", response_model=RegisterResponse, status_code=201)
 async def register(
     payload: RegisterRequest,
@@ -248,7 +239,10 @@ async def register(
 
     free_plan = await session.get(Plan, "free")
     default_days = (
-        extract_plan_duration_days(getattr(free_plan, "extra_limits_json", None))
+        extract_plan_duration_days(
+            getattr(free_plan, "fair_use_json", None),
+            column_value=getattr(free_plan, "duration_days", None),
+        )
         if free_plan is not None
         else None
     )
@@ -263,7 +257,6 @@ async def register(
         email=email,
         password_hash=await hash_password_async(payload.password),
         name=payload.name.strip(),
-        role="user",
         email_verified=False,
         plan_code="free",
         plan_expires_at=default_expires_at,
@@ -399,10 +392,9 @@ async def resend_verification(
 
     user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if user is None:
-        raise AppError(
-            status_code=404,
-            code=ErrorCode.NOT_FOUND,
-            message="Email này chưa được đăng ký trong hệ thống.",
+        return MessageResponse(
+            ok=True,
+            message="Nếu email tồn tại và chưa xác nhận, mã xác nhận mới đã được gửi đến hộp thư của bạn.",
         )
     if user.is_suspended:
         raise AppError(
@@ -584,7 +576,7 @@ async def login(
     access_token = create_access_token(
         user_id=user.id,
         email=user.email,
-        role=user.role,
+        audience=AUDIENCE_CUSTOMER,
         settings=settings,
     )
     set_refresh_cookie(response, raw_refresh, settings)
@@ -751,7 +743,7 @@ async def refresh_session(
     access_token = create_access_token(
         user_id=user.id,
         email=user.email,
-        role=user.role,
+        audience=AUDIENCE_CUSTOMER,
         settings=settings,
     )
     quota_dict = await quota_guard.get_user_quota_snapshot(session, user)
@@ -776,7 +768,7 @@ async def logout(
         raw_token = authorization[7:].strip()
         if raw_token:
             try:
-                tok_payload = decode_access_token(raw_token, settings=settings)
+                tok_payload = decode_access_token(raw_token, expected_audience=AUDIENCE_CUSTOMER, settings=settings)
                 await revoke_jti(
                     str(tok_payload.get("jti") or ""),
                     tok_payload.get("exp"),
@@ -861,7 +853,7 @@ async def change_password(
         raw_token = authorization[7:].strip()
         if raw_token:
             try:
-                tok_payload = decode_access_token(raw_token, settings=settings)
+                tok_payload = decode_access_token(raw_token, expected_audience=AUDIENCE_CUSTOMER, settings=settings)
                 await revoke_jti(
                     str(tok_payload.get("jti") or ""),
                     tok_payload.get("exp"),
@@ -911,10 +903,9 @@ async def forgot_password(
 
     user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
     if user is None:
-        raise AppError(
-            status_code=404,
-            code=ErrorCode.NOT_FOUND,
-            message="Email này chưa được đăng ký trong hệ thống.",
+        return MessageResponse(
+            ok=True,
+            message="Nếu email tồn tại trong hệ thống, mã đặt lại mật khẩu đã được gửi đến hộp thư của bạn.",
         )
     if user.is_suspended:
         raise AppError(

@@ -710,7 +710,6 @@ async def _run_controlled_http403_tier1_tier2_check(
                 email=chaos_email,
                 password_hash=hash_password("ChaosPass123!"),
                 name="Chaos 403 Verifier",
-                role="user",
                 email_verified=True,
                 email_verified_at=datetime.now(UTC),
                 plan_code="vip1",

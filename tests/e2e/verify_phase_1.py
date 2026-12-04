@@ -468,6 +468,7 @@ async def _run_tc_1_4_and_seed_for_ui(
     from app.core.errors import AppError
     from app.core.quota import quota_guard, vn_today
     from app.core.security import encrypt_secret, hash_password
+    from app.models.admin import AdminUser
     from app.models.auth import User
     from app.models.publishing import PublishJob
     from app.models.shopee import ShopeeAccount, ShopeeUidRegistry
@@ -486,24 +487,21 @@ async def _run_tc_1_4_and_seed_for_ui(
         async with app_factory() as session:
             u_a = (await session.execute(select(User).where(User.email == user_a_email))).scalar_one()
 
-            # Create verified user_b & admin via svs_app (users is global table with INSERT/UPDATE grant)
+            # Create verified user_b & isolated AdminUser via svs_app
             u_b = User(
                 email="userb@test.local",
                 password_hash=hash_password("UserBPass123!"),
                 name="Tran Van B",
-                role="user",
                 email_verified=True,
                 email_verified_at=datetime.now(UTC),
                 plan_code="free",
             )
-            u_adm = User(
+            u_adm = AdminUser(
                 email="admin@test.local",
                 password_hash=hash_password("AdminPass123!"),
-                name="Quan Tri Vien",
-                role="admin",
-                email_verified=True,
-                email_verified_at=datetime.now(UTC),
-                plan_code="vip3",
+                full_name="Quan Tri Vien",
+                role="super_admin",
+                is_active=True,
             )
             session.add_all([u_b, u_adm])
             await session.commit()

@@ -1,4 +1,4 @@
-"""Async SQLAlchemy/asyncpg engine, `with_tenant_tx` RLS helper, and 10 SECURITY DEFINER wrappers."""
+"""Async SQLAlchemy/asyncpg engine, `with_tenant_tx` RLS helper, and 17 SECURITY DEFINER wrappers."""
 
 from __future__ import annotations
 
@@ -118,7 +118,7 @@ async def with_tenant_tx(session: AsyncSession, user_id: uuid.UUID | str) -> Asy
 
 
 # =============================================================================
-# 10 PostgreSQL SECURITY DEFINER Function Helpers (7 Core + 3 Admin)
+# 17 PostgreSQL SECURITY DEFINER Function Helpers (9 Core/Worker + 8 Admin)
 # =============================================================================
 
 
@@ -157,13 +157,17 @@ async def call_authenticate_desktop_device(
 async def call_get_runnable_publish_jobs(
     session: AsyncSession,
     max_rows: int = 10,
-) -> list[dict[str, uuid.UUID]]:
+) -> list[dict[str, Any]]:
     res = await session.execute(
-        text("SELECT id, user_id FROM get_runnable_publish_jobs(:max_rows)"),
-        {"max_rows": max_rows},
+        text("SELECT id, user_id, attempt_count FROM get_runnable_publish_jobs(:p_limit)"),
+        {"p_limit": max_rows},
     )
     return [
-        {"id": uuid.UUID(str(row["id"])), "user_id": uuid.UUID(str(row["user_id"]))}
+        {
+            "id": uuid.UUID(str(row["id"])),
+            "user_id": uuid.UUID(str(row["user_id"])),
+            "attempt_count": int(row["attempt_count"] or 0),
+        }
         for row in res.mappings().all()
     ]
 
@@ -173,8 +177,8 @@ async def call_recover_stale_running_publish_jobs(
     stale_minutes: int = 15,
 ) -> int:
     res = await session.execute(
-        text("SELECT recover_stale_running_publish_jobs(:stale_minutes)"),
-        {"stale_minutes": stale_minutes},
+        text("SELECT recover_stale_running_publish_jobs(:p_stale_minutes)"),
+        {"p_stale_minutes": stale_minutes},
     )
     return int(res.scalar() or 0)
 
@@ -182,15 +186,24 @@ async def call_recover_stale_running_publish_jobs(
 async def call_recover_stale_background_jobs(
     session: AsyncSession,
     stale_minutes: int = 30,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     res = await session.execute(
-        text("SELECT render_recovered, preparing_mix_recovered FROM recover_stale_background_jobs(:stale_minutes)"),
-        {"stale_minutes": stale_minutes},
+        text(
+            """
+            SELECT render_recovered, preparing_mix_recovered, download_recovered
+            FROM recover_stale_background_jobs(:p_stale_minutes)
+            """
+        ),
+        {"p_stale_minutes": stale_minutes},
     )
     row = res.mappings().first()
     if row is None:
-        return (0, 0)
-    return (int(row["render_recovered"]), int(row["preparing_mix_recovered"]))
+        return (0, 0, 0)
+    return (
+        int(row["render_recovered"]),
+        int(row["preparing_mix_recovered"]),
+        int(row["download_recovered"]),
+    )
 
 
 async def call_cleanup_expired_records(session: AsyncSession) -> dict[str, int]:
@@ -209,12 +222,105 @@ async def call_reset_all_desktop_devices_offline(session: AsyncSession) -> int:
     return int(res.scalar() or 0)
 
 
+async def call_get_due_publish_campaigns(
+    session: AsyncSession,
+    target_date: date,
+) -> list[dict[str, uuid.UUID]]:
+    res = await session.execute(
+        text("SELECT user_id, campaign_id FROM get_due_publish_campaigns(:p_target_date)"),
+        {"p_target_date": target_date},
+    )
+    return [
+        {
+            "user_id": uuid.UUID(str(row["user_id"])),
+            "campaign_id": uuid.UUID(str(row["campaign_id"])),
+        }
+        for row in res.mappings().all()
+    ]
+
+
+async def call_get_users_for_disk_gc(session: AsyncSession) -> list[dict[str, Any]]:
+    res = await session.execute(
+        text("SELECT user_id, retention_days, protected_asset_ids FROM get_users_for_disk_gc()")
+    )
+    return [
+        {
+            "user_id": uuid.UUID(str(row["user_id"])),
+            "retention_days": int(row["retention_days"]),
+            "protected_asset_ids": list(row["protected_asset_ids"] or []),
+        }
+        for row in res.mappings().all()
+    ]
+
+
 async def call_admin_list_users_overview(
     session: AsyncSession,
     *,
-    admin_user_id: uuid.UUID,
+    admin_id: uuid.UUID | None = None,
+    admin_user_id: uuid.UUID | None = None,
     usage_date: date,
     search: str = "",
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    resolved_admin_id = admin_id or admin_user_id
+    if resolved_admin_id is None:
+        raise ValueError("admin_id is required")
+    res = await session.execute(
+        text(
+            """
+            SELECT
+                id, email, name, email_verified,
+                plan_code, plan_display_name, plan_expires_at,
+                is_suspended, suspended_reason, created_at,
+                shopee_accounts_count, tiktok_requests_used, shopee_requests_used,
+                shopee_signs_used, publish_total_used, daily_api_units_limit, total_count
+            FROM admin_list_users_overview(
+                :p_admin_id, :p_usage_date, :p_search, :p_limit, :p_offset
+            )
+            """
+        ),
+        {
+            "p_admin_id": resolved_admin_id,
+            "p_usage_date": usage_date,
+            "p_search": search,
+            "p_limit": limit,
+            "p_offset": offset,
+        },
+    )
+    return [dict(row) for row in res.mappings().all()]
+
+
+async def call_admin_get_customer_workspace(
+    session: AsyncSession,
+    *,
+    admin_id: uuid.UUID,
+    customer_id: uuid.UUID,
+    usage_date: date,
+) -> dict[str, Any] | None:
+    res = await session.execute(
+        text("SELECT admin_get_customer_workspace(:p_admin_id, :p_customer_id, :p_usage_date)"),
+        {
+            "p_admin_id": admin_id,
+            "p_customer_id": customer_id,
+            "p_usage_date": usage_date,
+        },
+    )
+    val = res.scalar()
+    if val is None:
+        return None
+    if isinstance(val, str):
+        parsed = json.loads(val)
+        return dict(parsed) if isinstance(parsed, dict) else None
+    return dict(val) if isinstance(val, dict) else None
+
+
+async def call_admin_list_global_shopee_accounts(
+    session: AsyncSession,
+    *,
+    admin_id: uuid.UUID,
+    search: str = "",
+    status: str = "",
     limit: int = 50,
     offset: int = 0,
 ) -> list[dict[str, Any]]:
@@ -222,21 +328,21 @@ async def call_admin_list_users_overview(
         text(
             """
             SELECT
-                id, email, name, role, email_verified,
-                plan_code, plan_display_name, plan_expires_at, is_suspended, created_at,
-                shopee_accounts_count, tiktok_requests_used, shopee_requests_used,
-                shopee_signs_used, publish_total_used, daily_api_units_limit, total_count
-            FROM admin_list_users_overview(
-                :admin_user_id, :usage_date, :search, :limit, :offset
+                id, owner_user_id, owner_email, owner_name, owner_plan_code,
+                name, username, nickname, spc_u, shop_id, affiliate_id,
+                cookie_status, egress_mode, device_model,
+                permissions_json, perf_30d_json, last_synced_at, updated_at, total_count
+            FROM admin_list_global_shopee_accounts(
+                :p_admin_id, :p_search, :p_status, :p_limit, :p_offset
             )
             """
         ),
         {
-            "admin_user_id": admin_user_id,
-            "usage_date": usage_date,
-            "search": search,
-            "limit": limit,
-            "offset": offset,
+            "p_admin_id": admin_id,
+            "p_search": search,
+            "p_status": status,
+            "p_limit": limit,
+            "p_offset": offset,
         },
     )
     return [dict(row) for row in res.mappings().all()]
@@ -245,11 +351,15 @@ async def call_admin_list_users_overview(
 async def call_admin_get_usage_summary(
     session: AsyncSession,
     *,
-    admin_user_id: uuid.UUID,
+    admin_id: uuid.UUID | None = None,
+    admin_user_id: uuid.UUID | None = None,
     date_from: date,
     date_to: date,
     target_user_id: uuid.UUID | None = None,
 ) -> list[dict[str, Any]]:
+    resolved_admin_id = admin_id or admin_user_id
+    if resolved_admin_id is None:
+        raise ValueError("admin_id is required")
     res = await session.execute(
         text(
             """
@@ -258,24 +368,25 @@ async def call_admin_get_usage_summary(
                 tiktok_requests_used, shopee_requests_used,
                 shopee_signs_used, publish_total_used, top_actions
             FROM admin_get_usage_summary(
-                :admin_user_id, :date_from, :date_to, :target_user_id
+                :p_admin_id, :p_date_from, :p_date_to, :p_target_user_id
             )
             """
         ),
         {
-            "admin_user_id": admin_user_id,
-            "date_from": date_from,
-            "date_to": date_to,
-            "target_user_id": target_user_id,
+            "p_admin_id": resolved_admin_id,
+            "p_date_from": date_from,
+            "p_date_to": date_to,
+            "p_target_user_id": target_user_id,
         },
     )
     return [dict(row) for row in res.mappings().all()]
 
 
-async def call_admin_update_plan(
+async def call_admin_manage_plan(
     session: AsyncSession,
     *,
-    admin_user_id: uuid.UUID,
+    admin_id: uuid.UUID,
+    op: str,
     code: str,
     display_name: str | None = None,
     max_shopee_accounts: int | None = None,
@@ -285,88 +396,112 @@ async def call_admin_update_plan(
     max_desktop_devices: int | None = None,
     price_vnd_monthly: int | None = None,
     is_active: bool | None = None,
-    extra_limits_json: dict[str, Any] | None = None,
-    create_if_missing: bool = False,
-    delete_plan: bool = False,
+    duration_days: int | None = None,
+    clear_duration: bool = False,
+    fair_use_json: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    extra_str = json.dumps(extra_limits_json) if extra_limits_json is not None else None
+    fair_str = json.dumps(fair_use_json) if fair_use_json is not None else None
     res = await session.execute(
         text(
             """
             SELECT
                 code, display_name, max_shopee_accounts, daily_publish_per_account,
                 daily_api_units_limit, max_tiktok_channels, max_desktop_devices,
-                price_vnd_monthly, is_active, extra_limits_json, created_at
-            FROM admin_update_plan(
-                :admin_user_id, :code, :display_name, :max_shopee_accounts,
-                :daily_publish_per_account, :daily_api_units_limit,
-                :max_tiktok_channels, :max_desktop_devices,
-                :price_vnd_monthly, :is_active,
-                CAST(:extra_limits_json AS jsonb), :create_if_missing, :delete_plan
+                duration_days, price_vnd_monthly, is_active, fair_use_json,
+                created_at, updated_at
+            FROM admin_manage_plan(
+                :p_admin_id, :p_op, :p_code, :p_display_name, :p_max_shopee_accounts,
+                :p_daily_publish_per_account, :p_daily_api_units_limit,
+                :p_max_tiktok_channels, :p_max_desktop_devices,
+                :p_price_vnd_monthly, :p_is_active,
+                :p_duration_days, :p_clear_duration,
+                CAST(:p_fair_use_json AS jsonb)
             )
             """
         ),
         {
-            "admin_user_id": admin_user_id,
-            "code": code,
-            "display_name": display_name,
-            "max_shopee_accounts": max_shopee_accounts,
-            "daily_publish_per_account": daily_publish_per_account,
-            "daily_api_units_limit": daily_api_units_limit,
-            "max_tiktok_channels": max_tiktok_channels,
-            "max_desktop_devices": max_desktop_devices,
-            "price_vnd_monthly": price_vnd_monthly,
-            "is_active": is_active,
-            "extra_limits_json": extra_str,
-            "create_if_missing": create_if_missing,
-            "delete_plan": delete_plan,
+            "p_admin_id": admin_id,
+            "p_op": op,
+            "p_code": code,
+            "p_display_name": display_name,
+            "p_max_shopee_accounts": max_shopee_accounts,
+            "p_daily_publish_per_account": daily_publish_per_account,
+            "p_daily_api_units_limit": daily_api_units_limit,
+            "p_max_tiktok_channels": max_tiktok_channels,
+            "p_max_desktop_devices": max_desktop_devices,
+            "p_price_vnd_monthly": price_vnd_monthly,
+            "p_is_active": is_active,
+            "p_duration_days": duration_days,
+            "p_clear_duration": clear_duration,
+            "p_fair_use_json": fair_str,
         },
     )
     row = res.mappings().first()
     return dict(row) if row is not None else None
 
 
-async def call_admin_delete_plan(
+async def call_admin_revoke_customer_sessions(
     session: AsyncSession,
     *,
-    admin_user_id: uuid.UUID,
-    code: str,
-) -> dict[str, Any] | None:
-    return await call_admin_update_plan(
-        session,
-        admin_user_id=admin_user_id,
-        code=code,
-        delete_plan=True,
+    admin_id: uuid.UUID,
+    customer_id: uuid.UUID,
+) -> int:
+    res = await session.execute(
+        text("SELECT admin_revoke_customer_sessions(:p_admin_id, :p_customer_id)"),
+        {"p_admin_id": admin_id, "p_customer_id": customer_id},
     )
+    return int(res.scalar() or 0)
 
 
-async def call_admin_create_plan(
+async def call_admin_release_shopee_uid(
     session: AsyncSession,
     *,
-    admin_user_id: uuid.UUID,
-    code: str,
-    display_name: str,
-    max_shopee_accounts: int,
-    daily_publish_per_account: int,
-    daily_api_units_limit: int,
-    max_tiktok_channels: int,
-    max_desktop_devices: int,
-    price_vnd_monthly: int = 0,
-    is_active: bool = True,
-    extra_limits_json: dict[str, Any] | None = None,
+    admin_id: uuid.UUID,
+    spc_u: str,
+    clear_cooldown: bool = True,
 ) -> dict[str, Any] | None:
-    return await call_admin_update_plan(
-        session,
-        admin_user_id=admin_user_id,
-        code=code,
-        display_name=display_name,
-        max_shopee_accounts=max_shopee_accounts,
-        daily_publish_per_account=daily_publish_per_account,
-        daily_api_units_limit=daily_api_units_limit,
-        max_tiktok_channels=max_tiktok_channels,
-        max_desktop_devices=max_desktop_devices,
-        price_vnd_monthly=price_vnd_monthly,
-        is_active=is_active,
-        extra_limits_json=extra_limits_json or {},
-        create_if_missing=True,
+    res = await session.execute(
+        text(
+            """
+            SELECT spc_u, device_profile_name, released_from_user_id, accounts_archived, jobs_cancelled
+            FROM admin_release_shopee_uid(:p_admin_id, :p_spc_u, :p_clear_cooldown)
+            """
+        ),
+        {
+            "p_admin_id": admin_id,
+            "p_spc_u": spc_u,
+            "p_clear_cooldown": clear_cooldown,
+        },
     )
+    row = res.mappings().first()
+    return dict(row) if row is not None else None
+
+
+async def call_admin_record_customer_notice(
+    session: AsyncSession,
+    *,
+    admin_id: uuid.UUID,
+    customer_id: uuid.UUID,
+    area: str,
+    action_status: str,
+    message: str,
+    level: str = "INFO",
+) -> int:
+    res = await session.execute(
+        text(
+            """
+            SELECT admin_record_customer_notice(
+                :p_admin_id, :p_customer_id, :p_area, :p_action_status, :p_message, :p_level
+            )
+            """
+        ),
+        {
+            "p_admin_id": admin_id,
+            "p_customer_id": customer_id,
+            "p_area": area,
+            "p_action_status": action_status,
+            "p_message": message,
+            "p_level": level,
+        },
+    )
+    return int(res.scalar() or 0)

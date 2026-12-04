@@ -15,7 +15,6 @@ import {
   Search,
   Settings,
   Share2,
-  Shield,
   ShieldCheck,
   Users,
 } from 'lucide-react'
@@ -42,14 +41,12 @@ const StudioPage = lazy(() => import('@/pages/StudioPage'))
 const PublishingPage = lazy(() => import('@/pages/PublishingPage'))
 const LogsPage = lazy(() => import('@/pages/LogsPage'))
 const SettingsPage = lazy(() => import('@/pages/SettingsPage'))
-const AdminPage = lazy(() => import('@/pages/AdminPage'))
 
 export interface NavItem {
   id: NavRoute
   label: string
   section: string
   icon: typeof LayoutDashboard
-  adminOnly?: boolean
 }
 
 export const NAV_ITEMS: NavItem[] = [
@@ -62,7 +59,6 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'publishing', label: 'Lịch đăng', section: 'Đăng bài', icon: CalendarClock },
   { id: 'logs', label: 'Nhật ký', section: 'Hệ thống', icon: ScrollText },
   { id: 'settings', label: 'Cài đặt', section: 'Hệ thống', icon: Settings },
-  { id: 'admin', label: 'Quản trị', section: 'Hệ thống', icon: Shield, adminOnly: true },
 ]
 
 class PageErrorBoundary extends React.Component<
@@ -122,10 +118,7 @@ export function AppShell() {
 
   useDesktopDevices(Boolean(user))
 
-  const visibleNavItems = useMemo(
-    () => NAV_ITEMS.filter((item) => !item.adminOnly || user?.role === 'admin'),
-    [user?.role]
-  )
+  const visibleNavItems = useMemo(() => NAV_ITEMS, [])
 
   useEffect(() => {
     if (!userMenuOpen) return
@@ -298,22 +291,6 @@ export function AppShell() {
                     <span>Đổi mật khẩu</span>
                   </button>
 
-                  {user.role === 'admin' && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      data-testid="usermenu-admin"
-                      onClick={() => {
-                        setUserMenuOpen(false)
-                        navigate('admin')
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
-                    >
-                      <Shield className="h-3.5 w-3.5 text-ink-muted" />
-                      <span>Quản trị</span>
-                    </button>
-                  )}
-
                   <button
                     type="button"
                     role="menuitem"
@@ -428,8 +405,6 @@ export function AppShell() {
                 {route === 'publishing' && <PublishingPage />}
                 {route === 'logs' && <LogsPage />}
                 {route === 'settings' && <SettingsPage />}
-                {route === 'admin' && user.role === 'admin' && <AdminPage />}
-                {route === 'admin' && user.role !== 'admin' && <DashboardPage />}
               </Suspense>
             </PageErrorBoundary>
           </div>

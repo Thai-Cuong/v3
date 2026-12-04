@@ -38,7 +38,7 @@ from app.core.config import Settings, get_settings
 from app.core.database import (
     call_admin_get_usage_summary,
     call_admin_list_users_overview,
-    call_admin_update_plan,
+    call_admin_manage_plan,
     call_authenticate_desktop_device,
     call_cleanup_expired_records,
     call_get_runnable_publish_jobs,
@@ -57,6 +57,7 @@ from app.core.security import (
     sha256_hex,
 )
 from app.main import app
+from app.models.admin import AdminUser
 from app.models.auth import EmailOutbox, User
 from app.models.desktop import DesktopDevice
 from app.models.publishing import PublishJob
@@ -244,7 +245,7 @@ async def test_tc_1_1_protected_endpoints_enforce_401_and_error_envelope(
     expired_jwt = create_access_token(
         user_id=u_a.id,
         email=u_a.email,
-        role=u_a.role,
+        audience="customer",
         expires_minutes=-5,
     )
     resp_exp = await async_client.get("/api/v3/auth/me", headers={"Authorization": f"Bearer {expired_jwt}"})
@@ -469,7 +470,7 @@ async def test_tc_1_4_pg16_30_tables_24_force_rls_grants_unaccent_and_sec_define
     assert role_info["rolsuper"] is False
     assert role_info["rolbypassrls"] is False
 
-    # 2. Verify 30 application tables (excluding alembic_version): 6 Global + 24 FORCE RLS
+    # 2. Verify 33 application tables (excluding alembic_version): 9 Global + 24 FORCE RLS
     tbl_rows = (
         await migrator_session.execute(
             text(
@@ -484,11 +485,21 @@ async def test_tc_1_4_pg16_30_tables_24_force_rls_grants_unaccent_and_sec_define
             )
         )
     ).mappings().all()
-    assert len(tbl_rows) == 30
+    assert len(tbl_rows) == 33
     rls_forced = {r["relname"] for r in tbl_rows if r["relrowsecurity"] and r["relforcerowsecurity"]}
     no_rls = {r["relname"] for r in tbl_rows if not r["relrowsecurity"]}
     assert len(rls_forced) == 24
-    assert no_rls == {"plans", "users", "email_tokens", "email_outbox", "shopee_uid_registry", "prewarmed_profiles"}
+    assert no_rls == {
+        "plans",
+        "users",
+        "email_tokens",
+        "email_outbox",
+        "shopee_uid_registry",
+        "prewarmed_profiles",
+        "admin_users",
+        "admin_sessions",
+        "admin_audit_logs",
+    }
 
     # 3. Direct WRITE to `plans` or `alembic_version` as `svs_app` must fail with InsufficientPrivilege
     with pytest.raises(DBAPIError):
@@ -593,8 +604,15 @@ async def test_tc_1_4_pg16_30_tables_24_force_rls_grants_unaccent_and_sec_define
         bg_rec = await call_recover_stale_background_jobs(db_session, stale_minutes=30)
         cleaned = await call_cleanup_expired_records(db_session)
     assert recovered == 1
-    assert bg_rec == (0, 0)
-    assert set(cleaned.keys()) == {"user_sessions", "email_tokens", "activity_events", "api_usage_ledger"}
+    assert bg_rec == (0, 0, 0)
+    assert set(cleaned.keys()) == {
+        "user_sessions",
+        "admin_sessions",
+        "email_tokens",
+        "email_outbox",
+        "activity_events",
+        "api_usage_ledger",
+    }
 
     async with with_tenant_tx(db_session, u_a.id):
         st_after = (
@@ -695,7 +713,7 @@ async def test_tc_1_6_admin_rbac_sql_guards_cross_tenant_suspend_ws_and_uid_rele
     db_session: AsyncSession,
     user_a: tuple[User, str, str],
     user_b: tuple[User, str, str],
-    admin_user: tuple[User, str, str],
+    admin_user: tuple[AdminUser, str, str],
 ) -> None:
     u_a, jwt_a, pass_a = user_a
     u_b, _, _ = user_b
@@ -711,7 +729,7 @@ async def test_tc_1_6_admin_rbac_sql_guards_cross_tenant_suspend_ws_and_uid_rele
         lambda: call_admin_get_usage_summary(
             db_session, admin_user_id=u_a.id, date_from=vn_today(), date_to=vn_today()
         ),
-        lambda: call_admin_update_plan(db_session, admin_user_id=u_a.id, code="vip1", max_shopee_accounts=9),
+        lambda: call_admin_manage_plan(db_session, admin_id=u_a.id, op="update", code="vip1", max_shopee_accounts=9),
     ):
         with pytest.raises(DBAPIError, match="admin_required"):
             await sql_call()

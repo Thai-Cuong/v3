@@ -24,7 +24,6 @@ import {
   Search,
   Settings,
   Share2,
-  Shield,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -51,7 +50,6 @@ interface QuickNavItem {
   label: string
   description: string
   icon: typeof LayoutDashboard
-  adminOnly?: boolean
 }
 
 const QUICK_NAV_ITEMS: QuickNavItem[] = [
@@ -64,7 +62,6 @@ const QUICK_NAV_ITEMS: QuickNavItem[] = [
   { id: 'publishing', label: 'Lịch đăng', description: 'Tạo bài đăng, lịch tự động và nhập Excel', icon: CalendarClock },
   { id: 'logs', label: 'Nhật ký', description: 'Xem lịch sử hoạt động và lỗi', icon: ScrollText },
   { id: 'settings', label: 'Cài đặt', description: 'Cài đặt mặc định của phần mềm', icon: Settings },
-  { id: 'admin', label: 'Quản trị', description: 'Quản lý người dùng, gói dịch vụ và UID Shopee', icon: Shield, adminOnly: true },
 ]
 
 interface PaletteEntry {
@@ -81,7 +78,6 @@ export function GlobalCommandPalette() {
     commandOpen,
     setCommandOpen,
     navigate,
-    user,
     openDesktopModal,
     openQuotaModal,
     privacyMode,
@@ -143,7 +139,6 @@ export function GlobalCommandPalette() {
     const list: PaletteEntry[] = []
 
     QUICK_NAV_ITEMS.forEach((item) => {
-      if (item.adminOnly && user?.role !== 'admin') return
       if (!q || item.label.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)) {
         list.push({
           id: `page_${item.id}`,
@@ -272,7 +267,6 @@ export function GlobalCommandPalette() {
     return list.slice(0, 20)
   }, [
     query,
-    user?.role,
     debouncedQuery,
     remoteResults,
     privacyMode,
@@ -729,12 +723,11 @@ export function DesktopManagerModal() {
 }
 
 export function QuotaPlanModal() {
-  const { quotaModalOpen, closeQuotaModal, quota, user, navigate } = useAuth()
+  const { quotaModalOpen, closeQuotaModal, quota } = useAuth()
   const q = normalizeQuota(quota)
   const limit = q.dailyApiUnitsLimit > 0 ? q.dailyApiUnitsLimit : 30
   const shopeePct = Math.min(100, Math.round((q.shopeeRequestsUsed / limit) * 100))
   const tiktokPct = Math.min(100, Math.round((q.tiktokRequestsUsed / limit) * 100))
-  const isAdmin = user?.role === 'admin'
 
   const barTone = (pct: number) =>
     pct >= 90 ? 'bg-red-500' : pct >= 70 ? 'bg-amber-500' : 'bg-brand'
@@ -827,21 +820,6 @@ export function QuotaPlanModal() {
               <span>{statusMeta.text}</span>
             </span>
           </div>
-
-          {isAdmin && (
-            <button
-              type="button"
-              data-testid="quota-manage-plans-btn"
-              onClick={() => {
-                closeQuotaModal()
-                navigate('admin', { tab: 'plans' })
-              }}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12.5px] font-medium text-brand transition-colors hover:bg-brand-soft"
-            >
-              <span>Quản lý gói</span>
-              <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          )}
         </div>
 
         {/* Nhóm 1: Hoạt động trong ngày */}

@@ -53,7 +53,7 @@ from app.services.realtime_hub import RealtimeHub
 from app.services.shopee_gateway import ShopeeGateway
 from app.services.tiktok_crawler import CrawlChannelSummary, TiktokCrawlerService
 from app.services.tunnel_hub import TunnelHub
-from tests.conftest import BACKEND_DIR, UserFactory, get_test_migration_url
+from tests.conftest import BACKEND_DIR, AdminFactory, UserFactory, get_test_migration_url
 
 LONG_VID_A = "7456789012345678901"
 LONG_PROD_A = "1729384756192837401"
@@ -543,12 +543,15 @@ async def test_tc_w8_3_tiktok_exempt_from_daily_api_units_limit_shopee_capped(
 async def test_tc_w8_4_tiktok_fairuse_three_redis_gates_and_admin_exempt(
     w8_bundle: tuple[FastAPI, AsyncClient, _FakeW8TunnelHub, _FakeW8Crawler, MatcherEngine],
     create_verified_user: UserFactory,
+    create_admin_user: AdminFactory,
     db_session: AsyncSession,
 ) -> None:
     _, client, _, _, _ = w8_bundle
     user, tok_u, _ = await create_verified_user(email="w8_tc4_u@test.local", plan_code="free")
-    admin, tok_adm, _ = await create_verified_user(email="w8_tc4_adm@test.local", role="admin", plan_code="vip3")
+    vip_exempt, tok_exempt, _ = await create_verified_user(email="w8_tc4_vip_exempt@test.local", plan_code="vip3")
+    _, tok_adm, _ = await create_admin_user(email="w8_tc4_adm@test.local", role="super_admin")
     hdr_u = {"Authorization": f"Bearer {tok_u}"}
+    hdr_exempt = {"Authorization": f"Bearer {tok_exempt}"}
     hdr_adm = {"Authorization": f"Bearer {tok_adm}"}
 
     # Gate 1: free plan has max_new_channels_per_day=3; deleting channels NEVER refunds daily creation slots!
@@ -573,7 +576,7 @@ async def test_tc_w8_4_tiktok_fairuse_three_redis_gates_and_admin_exempt(
     assert r_bulk.status_code == 429
     assert r_bulk.json()["error"]["code"] == ErrorCode.CHANNEL_DAILY_CREATE_LIMIT
 
-    # Gate 2: Cooldown per channel (180s on free); Admin is exempt
+    # Gate 2: Cooldown per channel (180s on free); Admin grants cooldown=0 via custom_limits_json
     ch_id = created_ids[2]
     c1 = await client.post(f"/api/v3/channels/{ch_id}/crawl", headers=hdr_u, json={})
     assert c1.status_code == 200, c1.text
@@ -582,9 +585,15 @@ async def test_tc_w8_4_tiktok_fairuse_three_redis_gates_and_admin_exempt(
     assert c2.json()["error"]["code"] == ErrorCode.CRAWL_COOLDOWN
     assert c2.json()["error"]["details"]["retry_after_sec"] > 0
 
-    adm_ch = (await client.post("/api/v3/channels", headers=hdr_adm, json={"handle": "@w8admin_ch"})).json()["id"]
-    assert (await client.post(f"/api/v3/channels/{adm_ch}/crawl", headers=hdr_adm, json={})).status_code == 200
-    assert (await client.post(f"/api/v3/channels/{adm_ch}/crawl", headers=hdr_adm, json={})).status_code == 200
+    r_exempt = await client.patch(
+        f"/api/v3/admin/users/{vip_exempt.id}/plan",
+        headers=hdr_adm,
+        json={"custom_limits": {"tiktok_crawl_cooldown_sec": 0}},
+    )
+    assert r_exempt.status_code == 200, r_exempt.text
+    exempt_ch = (await client.post("/api/v3/channels", headers=hdr_exempt, json={"handle": "@w8exempt_ch"})).json()["id"]
+    assert (await client.post(f"/api/v3/channels/{exempt_ch}/crawl", headers=hdr_exempt, json={})).status_code == 200
+    assert (await client.post(f"/api/v3/channels/{exempt_ch}/crawl", headers=hdr_exempt, json={})).status_code == 200
 
     # Gate 3: Hourly crawl limit (set custom_limits tiktok_crawls_per_hour=2 on fresh user)
     u_hr, tok_hr, _ = await create_verified_user(email="w8_tc4_hr@test.local", plan_code="vip1")
@@ -716,10 +725,11 @@ async def test_tc_w8_5_security_guard_anti_replay_timestamp_strict_and_tiered_rl
 async def test_tc_w8_6_instant_jti_revocation_on_logout_pw_change_reset_and_suspend(
     async_client: AsyncClient,
     create_verified_user: UserFactory,
+    create_admin_user: AdminFactory,
     db_session: AsyncSession,
 ) -> None:
     user, _, pwd = await create_verified_user(email="w8_tc6@test.local", plan_code="vip1")
-    _, admin_tok, _ = await create_verified_user(email="w8_tc6_adm@test.local", role="admin", plan_code="vip3")
+    _, admin_tok, _ = await create_admin_user(email="w8_tc6_adm@test.local", role="super_admin")
 
     # 1. Logout immediately revokes access token via Redis jti
     lg1 = await async_client.post("/api/v3/auth/login", json={"email": user.email, "password": pwd})
@@ -977,6 +987,7 @@ async def test_tc_w8_8_ws_desktop_duplicate_machine_id_closes_old_with_4009(
 async def test_tc_w8_9_migration_002_admin_plans_custom_limits_and_abuse_flags(
     async_client: AsyncClient,
     create_verified_user: UserFactory,
+    create_admin_user: AdminFactory,
     db_session: AsyncSession,
     migrator_session: AsyncSession,
 ) -> None:
@@ -1010,9 +1021,9 @@ async def test_tc_w8_9_migration_002_admin_plans_custom_limits_and_abuse_flags(
     )
     assert p_up.returncode == 0, f"Alembic upgrade head failed:\n{p_up.stdout}"
 
-    # Verify schema invariants after roundtrip: 30 tables, 24 FORCE RLS, 10 SECURITY DEFINER, rev=004
+    # Verify schema invariants after roundtrip: 33 tables, 24 FORCE RLS, 17 SECURITY DEFINER, rev=005
     ver = (await migrator_session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert ver == "004_drop_account_group_name"
+    assert ver == "005_admin_separation_schema"
     counts = (
         await migrator_session.execute(
             text(
@@ -1027,10 +1038,10 @@ async def test_tc_w8_9_migration_002_admin_plans_custom_limits_and_abuse_flags(
             )
         )
     ).one()
-    assert tuple(int(x) for x in counts) == (30, 24, 10)
+    assert tuple(int(x) for x in counts) == (33, 24, 17)
 
     # 2. Admin creates new plan `agency` & updates Fair-Use parameters + duration_days
-    _, admin_tok, _ = await create_verified_user(email="w8_tc9_adm@test.local", role="admin", plan_code="free")
+    _, admin_tok, _ = await create_admin_user(email="w8_tc9_adm@test.local", role="super_admin")
     u_a, _, _ = await create_verified_user(email="w8_tc9_a@test.local", plan_code="free")
     u_b, _, _ = await create_verified_user(email="w8_tc9_b@test.local", plan_code="free")
     hdr_adm = {"Authorization": f"Bearer {admin_tok}"}

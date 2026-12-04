@@ -22,7 +22,6 @@ const TEST_USER: AuthUser = {
   id: '44444444-4444-4444-8444-444444444444',
   email: 'operator@svs.local',
   name: 'Nguyễn Văn Vận Hành',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
   plan_code: 'vip1',

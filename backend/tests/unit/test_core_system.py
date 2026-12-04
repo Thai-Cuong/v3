@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import io
 import socket
-import sys
-import types
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
-from fastapi import APIRouter, FastAPI
 from httpx import AsyncClient
 from openpyxl import load_workbook
 from sqlalchemy import func, select
@@ -26,7 +23,7 @@ from app.core.ssrf import (
     validate_public_url,
     validate_redirect_chain,
 )
-from app.main import _attach_optional_hubs, _mount_optional_routers, _try_import_optional_module, app
+from app.main import app, create_app
 from app.models.publishing import ActivityEvent, PublishJob
 from app.models.shopee import ShopeeAccount
 from app.models.tiktok import TiktokChannel, TiktokProduct, TiktokVideo
@@ -725,57 +722,32 @@ async def test_webhook_endpoint_ssrf_guard_blocks_private_and_allows_https_publi
 
 
 # =============================================================================
-# 4. Dynamic Zero-Conflict Multi-Router, Hub & ARQ Wiring
+# 4. Explicit Fail-Fast Multi-Router, Hub & ARQ Wiring (Phase 1.3)
 # =============================================================================
 
 
-async def test_dynamic_wiring_loads_optional_routers_hubs_and_arq_jobs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Unmerged optional module returns None cleanly
-    assert _try_import_optional_module("app.routers.nonexistent_future_module") is None
+async def test_explicit_wiring_mounts_all_routers_hubs_and_arq_jobs() -> None:
+    test_app = create_app()
+    assert test_app.state.tunnel_hub is not None
+    assert test_app.state.realtime_hub is not None
 
-    # Fake optional router & hub modules in sys.modules
-    fake_router_mod = types.ModuleType("app.routers.desktop")
-    dummy_router = APIRouter(prefix="/api/v3/desktop")
-
-    @dummy_router.get("/ping-wire")
-    async def _ping_wire() -> dict[str, bool]:
-        return {"ok": True}
-
-    fake_router_mod.router = dummy_router  # type: ignore[attr-defined]
-
-    fake_tunnel_mod = types.ModuleType("app.services.tunnel_hub")
-    sentinel_tunnel = object()
-    fake_tunnel_mod.get_tunnel_hub = lambda: sentinel_tunnel  # type: ignore[attr-defined]
-
-    fake_rt_mod = types.ModuleType("app.services.realtime_hub")
-    sentinel_rt = object()
-    fake_rt_mod.get_realtime_hub = lambda: sentinel_rt  # type: ignore[attr-defined]
-
-    fake_prewarm_mod = types.ModuleType("app.workers.profile_prewarmer")
-
-    async def _fake_prewarmer(ctx: dict[str, Any] | None = None) -> dict[str, int]:
-        _ = ctx
-        return {"provisioned": 0}
-
-    fake_prewarm_mod.run_profile_prewarmer = _fake_prewarmer  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "app.routers.desktop", fake_router_mod)
-    monkeypatch.setitem(sys.modules, "app.services.tunnel_hub", fake_tunnel_mod)
-    monkeypatch.setitem(sys.modules, "app.services.realtime_hub", fake_rt_mod)
-    monkeypatch.setitem(sys.modules, "app.workers.profile_prewarmer", fake_prewarm_mod)
-
-    test_app = FastAPI()
-    _attach_optional_hubs(test_app)
-    mounted = _mount_optional_routers(test_app)
-
-    assert test_app.state.tunnel_hub is sentinel_tunnel
-    assert test_app.state.realtime_hub is sentinel_rt
-    assert "app.routers.desktop" in mounted
+    route_paths = set(test_app.openapi()["paths"].keys())
+    for expected in (
+        "/healthz",
+        "/api/v3/health",
+        "/api/v3/auth/login",
+        "/api/v3/admin/auth/login",
+        "/api/v3/admin/users",
+        "/api/v3/admin/audit-logs",
+        "/api/v3/admin/system/health",
+        "/api/v3/desktop/devices",
+        "/api/v3/settings",
+        "/api/v3/publishing/jobs",
+    ):
+        assert expected in route_paths, f"Missing expected mounted route: {expected}"
 
     funcs, crons = build_worker_jobs()
-    assert _fake_prewarmer in funcs
+    assert len(funcs) >= 4
     assert len(crons) >= 2
 
 

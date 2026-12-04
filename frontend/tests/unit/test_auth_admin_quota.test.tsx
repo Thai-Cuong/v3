@@ -4,8 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetApiClientState } from '@/api/client'
 import { createQueryClient } from '@/api/queryClient'
 import type { QuotaSnapshot, UserProfile } from '@/api/queries/auth'
+import { AdminAuthProvider } from '@/apps/admin/AdminAuthProvider'
+import { AdminShell } from '@/apps/admin/AdminShell'
+import { setAdminAccessToken } from '@/apps/admin/api/adminHttpClient'
+import type { AdminProfile } from '@/apps/admin/api/adminQueries'
 import { AppShell } from '@/components/AppShell'
-import AdminPage from '@/pages/AdminPage'
 import { AuthProvider } from '@/shared/authContext'
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -20,21 +23,22 @@ const OPENAPI_USER: UserProfile = {
   email: 'seller@svs.local',
   name: 'Trần Bán Hàng',
   avatar_url: '',
-  role: 'user',
   email_verified: true,
   is_suspended: false,
+  suspended_reason: '',
   plan_code: 'vip1',
   plan_expires_at: '2027-06-01T00:00:00Z',
   created_at: '2026-12-01T00:00:00Z',
 }
 
-const OPENAPI_ADMIN: UserProfile = {
-  ...OPENAPI_USER,
+const OPENAPI_ADMIN: AdminProfile = {
   id: '99999999-9999-4999-8999-999999999999',
   email: 'admin@svs.local',
-  name: 'Quản Trị Viên',
-  role: 'admin',
-  plan_code: 'vip3',
+  full_name: 'Quản Trị Viên',
+  role: 'super_admin',
+  is_active: true,
+  last_login_at: null,
+  created_at: '2026-12-01T00:00:00Z',
 }
 
 const OPENAPI_QUOTA_ACTIVE: QuotaSnapshot = {
@@ -372,8 +376,8 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
     expect(within(modal).getByTestId('quota-limit-publish')).toHaveTextContent('2')
   })
 
-  it('blocks AdminPage for normal user with 0 admin API requests', () => {
-    const fetchSpy = vi.fn(async () => jsonResp({ ok: true }))
+  it('isolates Customer AppShell with 0 admin buttons and 0 admin API requests', () => {
+    const fetchSpy = vi.fn(async (_input?: RequestInfo | URL) => jsonResp({ ok: true }))
     globalThis.fetch = fetchSpy as typeof fetch
 
     const qc = createQueryClient()
@@ -382,20 +386,22 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
         <AuthProvider
           initialUser={OPENAPI_USER}
           initialQuota={OPENAPI_QUOTA_ACTIVE}
-          initialRoute="admin"
+          initialRoute="dashboard"
           skipBootstrap
         >
-          <AdminPage />
+          <AppShell />
         </AuthProvider>
       </QueryClientProvider>
     )
 
-    expect(screen.getByTestId('admin-access-denied')).toBeInTheDocument()
-    expect(fetchSpy).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'Quản trị' })).toBeNull()
+    const calledUrls = fetchSpy.mock.calls.map(([input]) => String(input ?? ''))
+    expect(calledUrls.filter((u) => u.includes('/api/v3/admin'))).toEqual([])
   })
 
-  it('loads all 4 AdminPage tabs and dispatches PATCH user plan, PATCH plan, and POST UID release', async () => {
+  it('loads isolated AdminShell pages and dispatches PATCH user plan, PATCH plan, and POST UID release', async () => {
     const calls: { method: string; url: string; body?: unknown }[] = []
+    setAdminAccessToken('unit-admin-jwt')
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -403,18 +409,30 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
       const body = init?.body ? JSON.parse(String(init.body)) : undefined
       calls.push({ method, url, body })
 
+      if (url === '/api/v3/admin/system/health' && method === 'GET') {
+        return jsonResp({
+          ok: true,
+          postgres_ok: true,
+          redis_queue_ok: true,
+          redis_cache_ok: true,
+          signer_pool_ok: true,
+          active_admins: 1,
+          total_customers: 1,
+          online_desktops: 0,
+        })
+      }
       if (url === `/api/v3/admin/users/${OPENAPI_USER.id}/workspace` && method === 'GET') {
         return jsonResp({
           user: {
             id: OPENAPI_USER.id,
             email: OPENAPI_USER.email,
             name: OPENAPI_USER.name,
-            role: 'user',
             email_verified: true,
             plan_code: 'vip1',
             plan_display_name: 'VIP 1',
             plan_expires_at: null,
             is_suspended: false,
+            suspended_reason: '',
             created_at: '2026-12-01T00:00:00Z',
           },
           summary: {
@@ -536,9 +554,9 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
               id: OPENAPI_USER.id,
               email: OPENAPI_USER.email,
               name: OPENAPI_USER.name,
-              role: 'user',
               email_verified: true,
               is_suspended: false,
+              suspended_reason: '',
               plan_code: 'vip1',
               plan_display_name: 'VIP 1',
               plan_expires_at: null,
@@ -600,6 +618,22 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
               max_desktop_devices: 2,
               price_vnd_monthly: 199000,
               is_active: true,
+              duration_days: 30,
+              users_count: 1,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            {
+              code: 'vip2',
+              display_name: 'VIP 2',
+              max_shopee_accounts: 5,
+              daily_publish_per_account: 20,
+              daily_api_units_limit: 1000,
+              max_tiktok_channels: 30,
+              max_desktop_devices: 3,
+              price_vnd_monthly: 399000,
+              is_active: true,
+              duration_days: 30,
+              users_count: 0,
               created_at: '2026-12-01T00:00:00Z',
             },
           ],
@@ -616,6 +650,8 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
           max_desktop_devices: 2,
           price_vnd_monthly: 199000,
           is_active: true,
+          duration_days: 30,
+          users_count: 1,
           created_at: '2026-12-01T00:00:00Z',
         })
       }
@@ -638,7 +674,7 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
           total: 1,
         })
       }
-      if (url === '/api/v3/admin/shopee-uids/8003605475/release' && method === 'POST') {
+      if (url.startsWith('/api/v3/admin/shopee-uids/8003605475/release') && method === 'POST') {
         return jsonResp({
           spc_u: '8003605475',
           released_from_user_id: OPENAPI_USER.id,
@@ -648,28 +684,24 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
           message: 'Đã mở khóa UID 8003605475',
         })
       }
-      return jsonResp({ ok: true })
+      return jsonResp({ ok: true, items: [], total: 0 })
     }) as typeof fetch
 
     const qc = createQueryClient()
     render(
       <QueryClientProvider client={qc}>
-        <AuthProvider
-          initialUser={OPENAPI_ADMIN}
-          initialQuota={OPENAPI_QUOTA_ACTIVE}
-          initialRoute="admin"
-          skipBootstrap
-        >
-          <AdminPage />
-        </AuthProvider>
+        <AdminAuthProvider initialAdmin={OPENAPI_ADMIN} initialRoute="users" skipBootstrap>
+          <AdminShell />
+        </AdminAuthProvider>
       </QueryClientProvider>
     )
 
-    // Tab 1: Users -> edit plan & save + open Customer Workspace Drawer
-    const editBtn = await screen.findByTestId(`admin-user-edit-${OPENAPI_USER.id}`)
+    // 1. Users -> edit plan & save + inspect Customer Workspace Drawer
+    const editBtn = await screen.findByTestId(`admin-edit-user-${OPENAPI_USER.id}`)
     fireEvent.click(editBtn)
-    fireEvent.change(screen.getByTestId('admin-user-plan-select'), { target: { value: 'vip2' } })
-    fireEvent.click(screen.getByTestId('admin-user-save'))
+    const editDialog = await screen.findByRole('dialog')
+    fireEvent.change(within(editDialog).getByRole('combobox'), { target: { value: 'vip2' } })
+    fireEvent.click(within(editDialog).getByTestId('admin-edit-user-save'))
     await waitFor(() => {
       expect(
         calls.some(
@@ -678,47 +710,47 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
       ).toBe(true)
     })
 
-    fireEvent.click(screen.getByTestId(`admin-user-view-${OPENAPI_USER.id}`))
-    const wsDrawer = await screen.findByTestId('admin-user-workspace-drawer')
+    fireEvent.click(screen.getByTestId(`admin-inspect-workspace-${OPENAPI_USER.id}`))
+    const wsDrawer = await screen.findByTestId('admin-workspace-drawer')
     expect(await within(wsDrawer).findByText('Shop VIP Gia Dụng')).toBeInTheDocument()
-    expect(within(wsDrawer).getByText('Review nồi chiên không dầu')).toBeInTheDocument()
+    expect(within(wsDrawer).getByText('@reviewgiadung')).toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'Escape' })
 
-    // Tab 2: Global Shopee Accounts
-    fireEvent.click(screen.getByTestId('admin-tab-shopee-accounts'))
+    // 2. Global Shopee Accounts
+    fireEvent.click(screen.getByTestId('admin-nav-shopee-accounts'))
     expect(await screen.findByText('Shop VIP Gia Dụng')).toBeInTheDocument()
 
-    // Tab 2: Usage (clean Vietnamese columns, zero raw technical strings)
-    fireEvent.click(screen.getByTestId('admin-tab-usage'))
+    // 3. Usage
+    fireEvent.click(screen.getByTestId('admin-nav-usage'))
     await waitFor(() => {
       expect(screen.getByText(OPENAPI_USER.email)).toBeInTheDocument()
     })
     expect(screen.queryByText(/shopee:check_live/i)).toBeNull()
 
-    // Tab 3: Plans -> edit vip1 & save
-    fireEvent.click(screen.getByTestId('admin-tab-plans'))
-    const editPlanBtn = await screen.findByTestId('admin-plan-edit-vip1')
-    fireEvent.click(editPlanBtn)
-    fireEvent.change(screen.getByTestId('admin-plan-daily-api'), { target: { value: '250' } })
-    fireEvent.click(screen.getByTestId('admin-plan-save'))
+    // 4. Plans -> edit vip1 & save
+    fireEvent.click(screen.getByTestId('admin-nav-plans'))
+    fireEvent.click(await screen.findByTestId('admin-edit-plan-vip1'))
+    const planDialog = await screen.findByRole('dialog')
+    fireEvent.click(within(planDialog).getByRole('button', { name: 'Lưu gói' }))
     await waitFor(() => {
       expect(
         calls.some((c) => c.method === 'PATCH' && c.url === '/api/v3/admin/plans/vip1')
       ).toBe(true)
     })
 
-    // Tab 4: UID Shopee -> release
-    fireEvent.click(screen.getByTestId('admin-tab-uids'))
-    const releaseBtn = await screen.findByTestId('admin-uid-release-8003605475')
-    fireEvent.click(releaseBtn)
+    // 5. UID Shopee -> release
+    fireEvent.click(screen.getByTestId('admin-nav-uids'))
+    fireEvent.click(await screen.findByTestId('admin-release-uid-8003605475'))
     const confirmDialog = await screen.findByRole('dialog')
-    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Xác nhận mở khóa' }))
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Mở khóa UID' }))
     await waitFor(() => {
       expect(
         calls.some(
-          (c) => c.method === 'POST' && c.url === '/api/v3/admin/shopee-uids/8003605475/release'
+          (c) =>
+            c.method === 'POST' && c.url.startsWith('/api/v3/admin/shopee-uids/8003605475/release')
         )
       ).toBe(true)
     })
+    setAdminAccessToken('')
   })
 })

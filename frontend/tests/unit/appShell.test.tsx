@@ -36,12 +36,11 @@ const SAMPLE_QUOTA: QuotaStatus = {
   daily_api_units_limit: 200,
 }
 
-function renderShell(role: 'user' | 'admin') {
+function renderShell() {
   const user: AuthUser = {
-    id: `u_${role}`,
-    email: `${role}@example.com`,
-    name: role === 'admin' ? 'Quản Trị Viên' : 'Người Dùng Thường',
-    role,
+    id: 'u_customer',
+    email: 'customer@example.com',
+    name: 'Người Dùng Thường',
     plan_code: 'vip1',
   }
   const qc = createQueryClient()
@@ -60,8 +59,8 @@ describe('AppShell & Sidebar', () => {
     window.history.pushState({}, '', '/')
   })
 
-  it('renders all 9 Vietnamese V2 Next labels and hides Quản trị for role="user"', () => {
-    renderShell('user')
+  it('renders all 9 Vietnamese V2 Next labels and never exposes Quản trị in Customer AppShell', () => {
+    renderShell()
     const sidebar = screen.getByLabelText('Điều hướng chính')
 
     for (const label of EXPECTED_9_LABELS) {
@@ -70,23 +69,16 @@ describe('AppShell & Sidebar', () => {
     expect(within(sidebar).queryByRole('button', { name: 'Quản trị' })).not.toBeInTheDocument()
   })
 
-  it('renders all 9 labels plus Quản trị for role="admin" and allows navigating to /admin', async () => {
-    renderShell('admin')
+  it('navigates cleanly between customer routes in AppShell', async () => {
+    renderShell()
     const sidebar = screen.getByLabelText('Điều hướng chính')
-
-    for (const label of EXPECTED_9_LABELS) {
-      expect(within(sidebar).getByRole('button', { name: label })).toBeInTheDocument()
-    }
-    const adminBtn = within(sidebar).getByRole('button', { name: 'Quản trị' })
-    expect(adminBtn).toBeInTheDocument()
-
-    fireEvent.click(adminBtn)
-    expect(window.location.pathname).toBe('/admin')
-    expect(await screen.findByRole('heading', { name: /Quản trị/i })).toBeInTheDocument()
+    fireEvent.click(within(sidebar).getByRole('button', { name: 'Cài đặt' }))
+    expect(window.location.pathname).toBe('/settings')
+    expect(await screen.findByRole('heading', { level: 1, name: /Cài đặt/i })).toBeInTheDocument()
   })
 
   it('shows Gói & Lượt dùng, Đổi mật khẩu, and Đăng xuất in the user menu', () => {
-    renderShell('user')
+    renderShell()
     fireEvent.click(screen.getByRole('button', { name: /Người Dùng Thường/i }))
 
     const menu = screen.getByRole('menu')

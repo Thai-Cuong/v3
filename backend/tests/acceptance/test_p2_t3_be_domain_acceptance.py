@@ -59,7 +59,7 @@ from app.services.shopee_headers import (
     get_header_group_policy,
     parse_shopee_cookie,
 )
-from tests.conftest import UserFactory
+from tests.conftest import AdminFactory, UserFactory
 
 RAW_SPC_ST_1 = "SpcSt_R1Secret_MobileSession_6638062355_Alpha"
 RAW_SPC_ST_2 = "SpcSt_R1Secret_MobileSession_15483421273_Beta"
@@ -421,7 +421,7 @@ async def test_r1_accounts_strict_401_jwt_gate_and_no_device_mutation_routes(
         {
             "sub": str(user_obj.id),
             "email": user_obj.email,
-            "role": user_obj.role,
+            "aud": "customer",
             "type": "access",
             "iat": int((datetime.now(UTC) - timedelta(hours=2)).timestamp()),
             "exp": int((datetime.now(UTC) - timedelta(hours=1)).timestamp()),
@@ -792,12 +792,13 @@ async def test_r1_tc_3_3_patch_mismatch_bulk_ops_cooldown_rebind_and_admin_relea
     r1_domain_env: tuple[AsyncClient, R1ReplayTunnelHub, R1ReplaySigner],
     db_session: AsyncSession,
     create_verified_user: UserFactory,
+    create_admin_user: AdminFactory,
 ) -> None:
     client, _, _ = r1_domain_env
     await _seed_ready_profiles(db_session, count=3)
     user_a, token_a, _ = await create_verified_user(email="tc33_a@test.local", plan_code="vip2")
     user_b, token_b, _ = await create_verified_user(email="tc33_b@test.local", plan_code="vip2")
-    _, admin_tok, _ = await create_verified_user(email="tc33_admin@test.local", role="admin", plan_code="vip3")
+    _, admin_tok, _ = await create_admin_user(email="tc33_admin@test.local", role="super_admin")
 
     hdr_a = {"Authorization": f"Bearer {token_a}"}
     hdr_b = {"Authorization": f"Bearer {token_b}"}

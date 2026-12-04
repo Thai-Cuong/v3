@@ -25,7 +25,6 @@ const TEST_USER: AuthUser = {
   id: 'u-settings-test',
   email: 'seller@example.com',
   name: 'Seller',
-  role: 'user',
   plan_code: 'vip1',
   plan_expires_at: null,
   email_verified: true,

@@ -1,20 +1,29 @@
-"""Atomic QuotaGuard with Reserve & Refund, plan_expires_at fallback, VN timezone reset, and target_date D checks."""
+"""Atomic QuotaGuard with Reserve & Refund, plan_expires_at fallback, and target_date D checks."""
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_initialized_session_factory, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
+from app.core.quota.plan_limits import (
+    ACTIVE_PUBLISH_STATUSES,
+    EffectivePlan,
+    QuotaReservation,
+    extract_plan_duration_days,
+    extract_plan_extra_limits,
+    next_vn_midnight_iso,
+    sanitize_custom_limits,
+    vn_date_of,
+    vn_today,
+)
 from app.models.auth import Plan, User
 from app.models.desktop import DesktopDevice
 from app.models.publishing import PublishJob
@@ -22,153 +31,12 @@ from app.models.quota import ApiUsageLedger, UsageDaily, UsageDailyAccount
 from app.models.shopee import ShopeeAccount
 from app.models.tiktok import TiktokChannel
 
-VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
-ACTIVE_PUBLISH_STATUSES = ("SCHEDULED", "PREPARING_MIX", "READY", "RUNNING", "RETRY_WAIT")
-
-DEFAULT_EXTRA_LIMITS_BY_PLAN: dict[str, dict[str, int]] = {
-    "free": {"max_new_channels_per_day": 3, "tiktok_crawl_cooldown_sec": 180, "tiktok_crawls_per_hour": 10},
-    "vip1": {"max_new_channels_per_day": 10, "tiktok_crawl_cooldown_sec": 180, "tiktok_crawls_per_hour": 20},
-    "vip2": {"max_new_channels_per_day": 25, "tiktok_crawl_cooldown_sec": 120, "tiktok_crawls_per_hour": 40},
-    "vip3": {"max_new_channels_per_day": 50, "tiktok_crawl_cooldown_sec": 60, "tiktok_crawls_per_hour": 60},
-}
-FALLBACK_EXTRA_LIMITS: dict[str, int] = {
-    "max_new_channels_per_day": 3,
-    "tiktok_crawl_cooldown_sec": 180,
-    "tiktok_crawls_per_hour": 10,
-}
-CUSTOM_LIMIT_KEYS: tuple[str, ...] = (
-    "max_shopee_accounts",
-    "daily_publish_per_account",
-    "daily_api_units_limit",
-    "max_tiktok_channels",
-    "max_desktop_devices",
-    "max_new_channels_per_day",
-    "tiktok_crawls_per_hour",
-)
-
-
-def extract_plan_extra_limits(plan_code: str, raw_extra: Any) -> dict[str, int]:
-    defaults = DEFAULT_EXTRA_LIMITS_BY_PLAN.get(plan_code, FALLBACK_EXTRA_LIMITS)
-    src = raw_extra if isinstance(raw_extra, dict) else {}
-
-    def _pick(key: str, *, allow_zero: bool = False) -> int:
-        val = src.get(key)
-        if isinstance(val, bool) or val is None:
-            return defaults[key]
-        try:
-            iv = int(val)
-        except (TypeError, ValueError):
-            return defaults[key]
-        if allow_zero:
-            return iv if iv >= 0 else defaults[key]
-        return iv if iv > 0 else defaults[key]
-
-    return {
-        "max_new_channels_per_day": _pick("max_new_channels_per_day"),
-        "tiktok_crawl_cooldown_sec": _pick("tiktok_crawl_cooldown_sec", allow_zero=True),
-        "tiktok_crawls_per_hour": _pick("tiktok_crawls_per_hour"),
-    }
-
-
-def extract_plan_duration_days(raw_extra: Any) -> int | None:
-    """Return positive duration in days for a plan, or None when unlimited (permanent)."""
-    if not isinstance(raw_extra, dict):
-        return None
-    val = raw_extra.get("duration_days")
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        iv = int(val)
-    except (TypeError, ValueError):
-        return None
-    return iv if iv > 0 else None
-
-
-def sanitize_custom_limits(raw_custom: Any) -> dict[str, int]:
-    if not isinstance(raw_custom, dict):
-        return {}
-    clean: dict[str, int] = {}
-    for key in CUSTOM_LIMIT_KEYS:
-        val = raw_custom.get(key)
-        if isinstance(val, bool) or val is None:
-            continue
-        try:
-            iv = int(val)
-        except (TypeError, ValueError):
-            continue
-        if iv > 0:
-            clean[key] = iv
-    return clean
-
-
-def vn_now() -> datetime:
-    return datetime.now(VN_TZ)
-
-
-def vn_today() -> date:
-    return vn_now().date()
-
-
-def vn_date_of(dt_or_date: datetime | date) -> date:
-    if isinstance(dt_or_date, datetime):
-        if dt_or_date.tzinfo is None:
-            dt_or_date = dt_or_date.replace(tzinfo=UTC)
-        return dt_or_date.astimezone(VN_TZ).date()
-    return dt_or_date
-
-
-def next_vn_midnight_iso(ref_date: date | None = None) -> str:
-    base_date = ref_date or vn_today()
-    next_day = base_date + timedelta(days=1)
-    midnight = datetime.combine(next_day, time.min, tzinfo=VN_TZ)
-    return midnight.isoformat()
-
-
-@dataclass(frozen=True)
-class EffectivePlan:
-    plan_code: str
-    effective_plan_code: str
-    display_name: str
-    plan_expired: bool
-    plan_expires_at: datetime | None
-    max_shopee_accounts: int
-    daily_publish_per_account: int
-    daily_api_units_limit: int
-    max_tiktok_channels: int
-    max_desktop_devices: int
-    max_new_channels_per_day: int = 3
-    tiktok_crawl_cooldown_sec: int = 180
-    tiktok_crawls_per_hour: int = 10
-    duration_days: int | None = None
-    hard_expired: bool = False
-    custom_limits: dict[str, int] = field(default_factory=dict)
-
-
-@dataclass
-class QuotaReservation:
-    user_id: uuid.UUID
-    usage_date: date
-    provider: Literal["tiktok", "shopee"]
-    action: str
-    is_signed: bool
-    account_id: uuid.UUID | None
-    units: int
-    committed: bool = False
-    refunded: bool = False
-
 
 @asynccontextmanager
 async def _independent_quota_session(
     caller_session: AsyncSession | None,
 ) -> AsyncIterator[tuple[AsyncSession, bool]]:
-    """Open a short independent DB session whenever the app session factory is initialized.
-
-    Guarantees quota reservations, ledger entries, refunds, and publish counts commit
-    immediately without holding row locks across outbound I/O and regardless of whether
-    the caller's request handler commits its session (e.g. GET endpoints).
-    Falls back to `caller_session` only when tests inject a mock/isolated session without
-    an initialized factory.
-    """
+    """Open a short independent DB session whenever the app session factory is initialized."""
     factory = get_initialized_session_factory()
     if factory is not None and (caller_session is None or isinstance(caller_session, AsyncSession)):
         async with factory() as q_session:
@@ -217,9 +85,12 @@ class QuotaGuard:
                     message="Không tìm thấy cấu hình gói dịch vụ trong hệ thống.",
                 )
 
-            raw_extra = getattr(plan, "extra_limits_json", None)
-            extra = extract_plan_extra_limits(plan.code, raw_extra)
-            duration_days = extract_plan_duration_days(raw_extra)
+            raw_fair_use = getattr(plan, "fair_use_json", None)
+            extra = extract_plan_extra_limits(plan.code, raw_fair_use)
+            duration_days = extract_plan_duration_days(
+                raw_fair_use,
+                column_value=getattr(plan, "duration_days", None),
+            )
             overrides = (
                 {}
                 if is_expired
@@ -242,7 +113,9 @@ class QuotaGuard:
                 max_new_channels_per_day=overrides.get(
                     "max_new_channels_per_day", extra["max_new_channels_per_day"]
                 ),
-                tiktok_crawl_cooldown_sec=extra["tiktok_crawl_cooldown_sec"],
+                tiktok_crawl_cooldown_sec=overrides.get(
+                    "tiktok_crawl_cooldown_sec", extra["tiktok_crawl_cooldown_sec"]
+                ),
                 tiktok_crawls_per_hour=overrides.get(
                     "tiktok_crawls_per_hour", extra["tiktok_crawls_per_hour"]
                 ),
@@ -323,8 +196,6 @@ class QuotaGuard:
                     shopee_used = int(row["shopee_requests_used"])
 
                     if provider == "tiktok":
-                        # Wave 8 Pillar 2: TikTok calls are tracked for Admin analytics ONLY and never deducted
-                        # or blocked against `daily_api_units_limit` (protected by 3 Redis Fair-Use gates instead).
                         await q_session.execute(
                             text(
                                 """
@@ -503,8 +374,6 @@ class QuotaGuard:
             )
 
             async with with_tenant_tx(session, user.id):
-                # Serialize concurrent publish scheduling / rescheduling for the same (account_id, target_date)
-                # until the caller's transaction commits the PublishJob insert/update (AUD-039).
                 lock_key = f"pub_quota:{account_id}:{target_day.isoformat()}"
                 await session.execute(
                     text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),

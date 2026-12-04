@@ -27,7 +27,10 @@ from app.models.base import Base
 
 class MixPreset(Base):
     __tablename__ = "mix_presets"
-    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_mix_presets_user_name"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_mix_presets_user_name"),
+        UniqueConstraint("user_id", "id", name="uq_mix_presets_user_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")

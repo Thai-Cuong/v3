@@ -50,6 +50,7 @@ class PublishCampaign(Base):
     )
     auto_attach_product: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("TRUE"))
+    last_scheduled_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
@@ -65,6 +66,11 @@ class PublishJob(Base):
             ["user_id", "tiktok_video_id"],
             ["tiktok_videos.user_id", "tiktok_videos.video_id"],
             name="fk_publish_jobs_video",
+        ),
+        ForeignKeyConstraint(
+            ["user_id", "preset_id"],
+            ["mix_presets.user_id", "mix_presets.id"],
+            name="fk_publish_jobs_preset",
         ),
     )
 
@@ -83,6 +89,8 @@ class PublishJob(Base):
     )
     tiktok_video_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     local_asset_id: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    target_machine_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preset_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     caption: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     shopee_products_json: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
