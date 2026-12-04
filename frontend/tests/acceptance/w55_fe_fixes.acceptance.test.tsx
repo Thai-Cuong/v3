@@ -343,7 +343,8 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
         item === 'apps/customer/features/library/VideoDetailSheet.tsx:safeOriginUrl' ||
         item === 'apps/customer/features/matching/CompareModal.tsx:safeOfferLink' ||
         item === 'apps/customer/features/matching/SearchCandidateCard.tsx:safeShopeeLink' ||
-        item === 'apps/customer/features/publishing/JobDetailSheet.tsx:safePostUrl'
+        item === 'apps/customer/features/publishing/JobDetailSheet.tsx:safePostUrl' ||
+        item === 'shared/ui/ShopeeVideoPreviewModal.tsx:safeVideoUrl'
       expect(allowed).toBe(true)
     }
 

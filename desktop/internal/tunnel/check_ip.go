@@ -30,8 +30,30 @@ type pcIPResult struct {
 	LatencyMS int64
 }
 
+var defaultIPv4CheckIPClient = newIPv4PreferredHTTPClient(8 * time.Second)
+
+func newIPv4PreferredHTTPClient(timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network == "tcp" {
+				if conn, err := dialer.DialContext(ctx, "tcp4", addr); err == nil {
+					return conn, nil
+				}
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+		ForceAttemptHTTP2:     true,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: timeout,
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
 func executeCheckIP(ctx context.Context) (pcIPResult, error) {
-	return executeCheckIPWithEndpoints(ctx, defaultIPCheckEndpoints, &http.Client{Timeout: 8 * time.Second})
+	return executeCheckIPWithEndpoints(ctx, defaultIPCheckEndpoints, defaultIPv4CheckIPClient)
 }
 
 func executeCheckIPWithEndpoints(ctx context.Context, endpoints []ipCheckEndpoint, client *http.Client) (pcIPResult, error) {
@@ -91,6 +113,8 @@ func parseIPCheckBody(format string, raw []byte) (pcIPResult, error) {
 		var payload struct {
 			Success     *bool  `json:"success"`
 			IP          string `json:"ip"`
+			City        string `json:"city"`
+			Region      string `json:"region"`
 			CountryCode string `json:"country_code"`
 			Country     string `json:"country"`
 			ISP         string `json:"isp"`
@@ -115,6 +139,17 @@ func parseIPCheckBody(format string, raw []byte) (pcIPResult, error) {
 		country := strings.TrimSpace(payload.CountryCode)
 		if country == "" {
 			country = strings.TrimSpace(payload.Country)
+		}
+		city := strings.TrimSpace(payload.City)
+		region := strings.TrimSpace(payload.Region)
+		loc := city
+		if loc == "" {
+			loc = region
+		}
+		if loc != "" && country != "" && !strings.EqualFold(loc, country) {
+			country = loc + ", " + country
+		} else if loc != "" && country == "" {
+			country = loc
 		}
 		return pcIPResult{IP: ipStr, ISP: isp, Country: country}, nil
 

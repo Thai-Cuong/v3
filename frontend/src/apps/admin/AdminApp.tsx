@@ -31,7 +31,7 @@ export default function AdminApp() {
         defaultOptions: {
           queries: {
             retry: false,
-            refetchOnWindowFocus: false,
+            refetchOnWindowFocus: true,
             staleTime: 15_000,
           },
           mutations: { retry: false },

@@ -1,21 +1,45 @@
-import React, { useState } from 'react'
-import { Eye, RefreshCw, Search } from 'lucide-react'
+import React, { useEffect, useState } from 'react'
+import { Search, User, X } from 'lucide-react'
 import { fmtInt, fmtShortDateTime, fmtVnd } from '@/shared/format'
-import { Button, StatusText } from '@/shared/ui'
+import { StatusText } from '@/shared/ui'
 import { useAdminShopeeAccountsQuery } from '../api/adminQueries'
 import { AdminPagination } from '../components/AdminPagination'
 
-interface Props {
-  onInspectWorkspace: (userId: string) => void
+function cookieStatusVi(status: string): string {
+  if (status === 'LIVE') return 'Đang hoạt động'
+  if (status === 'EXPIRED') return 'Hết hạn'
+  if (status === 'ERROR') return 'Lỗi cookie'
+  if (status === 'NO_SPC_ST') return 'Thiếu SPC_ST'
+  return 'Chưa kiểm tra'
 }
 
-export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
+interface Props {
+  filterUser?: { id: string; email: string } | null
+  onClearFilterUser?: () => void
+  onInspectAccount: (userId: string, accountId: string) => void
+}
+
+export function GlobalShopeeAccountsPage({
+  filterUser = null,
+  onClearFilterUser,
+  onInspectAccount,
+}: Props) {
   const [search, setSearch] = useState('')
   const [status, setStatus] = useState('')
   const [offset, setOffset] = useState(0)
   const limit = 25
 
-  const accountsQ = useAdminShopeeAccountsQuery({ search, status, limit, offset })
+  useEffect(() => {
+    setOffset(0)
+  }, [filterUser?.id])
+
+  const accountsQ = useAdminShopeeAccountsQuery({
+    search,
+    status,
+    user_id: filterUser?.id,
+    limit,
+    offset,
+  })
   const rows = accountsQ.data?.items ?? []
   const total = accountsQ.data?.total ?? 0
 
@@ -23,12 +47,14 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
     <div data-testid="admin-shopee-accounts-page" className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[18px] font-bold text-ink">Tài khoản Shopee toàn hệ thống</h1>
+          <h1 className="text-[18px] font-bold text-ink">Tài khoản Shopee</h1>
           <p className="text-[12.5px] text-ink-muted">
-            Phân trang & lọc trực tiếp trên SQL · Tổng {fmtInt(total)} tài khoản đang hoạt động
+            {filterUser
+              ? `Đang lọc của ${filterUser.email} · ${fmtInt(total)} tài khoản`
+              : `${fmtInt(total)} tài khoản · Chọn một hàng để xem chi tiết`}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-ink-muted" />
             <input
@@ -39,7 +65,7 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
                 setSearch(e.target.value)
                 setOffset(0)
               }}
-              placeholder="Tìm shop, SPC_U, email chủ..."
+              placeholder="Tìm tên shop, UID, email..."
               className="rounded-lg border border-line bg-surface py-1.5 pr-3 pl-8 text-[13px] outline-none focus:border-brand"
             />
           </div>
@@ -51,17 +77,38 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
             }}
             className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[13px]"
           >
-            <option value="">Mọi trạng thái</option>
-            <option value="LIVE">LIVE</option>
-            <option value="EXPIRED">EXPIRED</option>
-            <option value="UNKNOWN">UNKNOWN</option>
+            <option value="">Tất cả trạng thái</option>
+            <option value="LIVE">Đang hoạt động</option>
+            <option value="EXPIRED">Hết hạn</option>
+            <option value="UNKNOWN">Chưa kiểm tra</option>
           </select>
-          <Button variant="secondary" size="sm" onClick={() => void accountsQ.refetch()}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            Làm mới
-          </Button>
         </div>
       </div>
+
+      {filterUser && (
+        <div
+          data-testid="admin-shopee-accounts-user-filter-chip"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand-border bg-brand-soft/60 px-3.5 py-2 text-[12.5px]"
+        >
+          <div className="flex items-center gap-2 text-ink">
+            <User className="h-4 w-4 text-brand" />
+            <span>
+              Đang lọc theo khách hàng: <strong className="font-semibold text-brand">{filterUser.email}</strong>
+            </span>
+          </div>
+          {onClearFilterUser && (
+            <button
+              type="button"
+              data-testid="admin-shopee-accounts-clear-user-filter"
+              onClick={onClearFilterUser}
+              className="inline-flex items-center gap-1 rounded-md border border-brand-border bg-surface px-2 py-0.5 text-[11.5px] font-medium text-ink-secondary hover:text-ink"
+            >
+              <X className="h-3.5 w-3.5" />
+              Xem tất cả khách hàng
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="overflow-x-auto rounded-xl border border-line bg-surface">
         <table className="w-full border-collapse text-left text-[12.5px]">
@@ -69,22 +116,26 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
             <tr className="border-b border-line bg-surface-subtle text-[11.5px] font-semibold text-ink-muted">
               <th className="px-3.5 py-2.5">Shop / SPC_U</th>
               <th className="px-3.5 py-2.5">Chủ sở hữu</th>
-              <th className="px-3.5 py-2.5">Cookie & Quyền</th>
+              <th className="px-3.5 py-2.5">Cookie &amp; Quyền</th>
               <th className="px-3.5 py-2.5">Hiệu suất 30 ngày</th>
               <th className="px-3.5 py-2.5">Cập nhật</th>
-              <th className="px-3.5 py-2.5 text-right">Thao tác</th>
             </tr>
           </thead>
           <tbody>
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-ink-muted">
+                <td colSpan={5} className="px-4 py-8 text-center text-ink-muted">
                   {accountsQ.isLoading ? 'Đang tải...' : 'Không có tài khoản Shopee nào.'}
                 </td>
               </tr>
             ) : (
               rows.map((r) => (
-                <tr key={r.id} className="border-b border-line last:border-b-0 hover:bg-surface-subtle/50">
+                <tr
+                  key={r.id}
+                  data-testid={`admin-shopee-account-row-${r.id}`}
+                  onClick={() => onInspectAccount(r.owner_user_id, r.id)}
+                  className="cursor-pointer border-b border-line transition-colors last:border-b-0 hover:bg-surface-subtle/70"
+                >
                   <td className="px-3.5 py-2.5">
                     <div className="font-semibold text-ink">{r.name}</div>
                     <div className="text-[11.5px] text-ink-muted">
@@ -106,11 +157,11 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
                               : 'warning'
                         }
                       >
-                        {r.cookie_status}
+                        {cookieStatusVi(r.cookie_status)}
                       </StatusText>
                       <span className="text-[11px] text-ink-muted">
-                        {r.can_post_video === false ? 'Khóa đăng' : 'Đăng OK'} ·{' '}
-                        {r.can_attach_cart === false ? 'Không giỏ' : 'Giỏ OK'}
+                        {r.can_post_video === false ? 'Khóa đăng' : 'Được đăng'} ·{' '}
+                        {r.can_attach_cart === false ? 'Không giỏ' : 'Có giỏ'}
                       </span>
                     </div>
                   </td>
@@ -124,16 +175,6 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
                     </div>
                   </td>
                   <td className="px-3.5 py-2.5 text-ink-muted">{fmtShortDateTime(r.updated_at)}</td>
-                  <td className="px-3.5 py-2.5 text-right">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => onInspectWorkspace(r.owner_user_id)}
-                    >
-                      <Eye className="h-3.5 w-3.5" />
-                      Chủ shop
-                    </Button>
-                  </td>
                 </tr>
               ))
             )}

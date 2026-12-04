@@ -436,11 +436,19 @@ class EgressClient:
                     continue
                 raw_conn = data.get("connection")
                 conn: dict[str, Any] = raw_conn if isinstance(raw_conn, dict) else {}
+                country_str = str(data.get("country_code") or data.get("country") or "").strip()
+                city_str = str(data.get("city") or "").strip()
+                region_str = str(data.get("region") or "").strip()
+                loc_str = city_str or region_str
+                if loc_str and country_str and loc_str.lower() != country_str.lower():
+                    country_str = f"{loc_str}, {country_str}"
+                elif loc_str and not country_str:
+                    country_str = loc_str
                 return ProxyTestResult(
                     ok=True,
                     proxy_status="OK",
                     proxy_ip=ip_val,
-                    proxy_country=str(data.get("country_code") or data.get("country") or ""),
+                    proxy_country=country_str,
                     proxy_isp=str(conn.get("isp") or data.get("isp") or ""),
                     proxy_latency_ms=elapsed,
                 )

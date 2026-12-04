@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { RefreshCw, Search, Unlock } from 'lucide-react'
+import { Search } from 'lucide-react'
 import { fmtInt, fmtShortDateTime } from '@/shared/format'
 import { Button, Dialog, StatusText } from '@/shared/ui'
 import { useAdminAuth } from '../AdminAuthProvider'
@@ -43,9 +43,9 @@ export function ShopeeUidsPage() {
     <div data-testid="admin-uids-page" className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[18px] font-bold text-ink">Kho khóa UID Shopee (SPC_U)</h1>
+          <h1 className="text-[18px] font-bold text-ink">Quản lý UID Shopee</h1>
           <p className="text-[12.5px] text-ink-muted">
-            Tổng {fmtInt(total)} định danh SPC_U gắn thiết bị ký 76B bất biến
+            {fmtInt(total)} UID đã liên kết thiết bị · Bấm vào hàng để mở khóa
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -59,14 +59,10 @@ export function ShopeeUidsPage() {
                 setSearch(e.target.value)
                 setOffset(0)
               }}
-              placeholder="Tìm SPC_U, profile, email..."
+              placeholder="Tìm UID, hồ sơ thiết bị, email..."
               className="rounded-lg border border-line bg-surface py-1.5 pr-3 pl-8 text-[13px] outline-none focus:border-brand"
             />
           </div>
-          <Button variant="secondary" size="sm" onClick={() => void uidsQ.refetch()}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            Làm mới
-          </Button>
         </div>
       </div>
 
@@ -74,23 +70,30 @@ export function ShopeeUidsPage() {
         <table className="w-full border-collapse text-left text-[12.5px]">
           <thead>
             <tr className="border-b border-line bg-surface-subtle text-[11.5px] font-semibold text-ink-muted">
-              <th className="px-3.5 py-2.5">SPC_U</th>
-              <th className="px-3.5 py-2.5">Device Profile (76B)</th>
+              <th className="px-3.5 py-2.5">UID Shopee</th>
+              <th className="px-3.5 py-2.5">Hồ sơ thiết bị</th>
               <th className="px-3.5 py-2.5">Chủ sở hữu hiện tại</th>
-              <th className="px-3.5 py-2.5">Cooldown / Gỡ gắn</th>
-              <th className="px-3.5 py-2.5 text-right">Thao tác</th>
+              <th className="px-3.5 py-2.5">Thời gian chờ</th>
             </tr>
           </thead>
           <tbody>
             {items.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-ink-muted">
+                <td colSpan={4} className="px-4 py-8 text-center text-ink-muted">
                   Chưa có bản ghi UID Shopee nào.
                 </td>
               </tr>
             ) : (
               items.map((row) => (
-                <tr key={row.spc_u} className="border-b border-line last:border-b-0">
+                <tr
+                  key={row.spc_u}
+                  data-testid={`admin-release-uid-${row.spc_u}`}
+                  onClick={() => {
+                    setReleaseTarget(row.spc_u)
+                    setReleaseReason('')
+                  }}
+                  className="cursor-pointer border-b border-line transition-colors last:border-b-0 hover:bg-surface-subtle/70"
+                >
                   <td className="px-3.5 py-2.5 font-mono font-semibold">{row.spc_u}</td>
                   <td className="px-3.5 py-2.5">
                     <div className="font-medium">{row.device_profile_name}</div>
@@ -107,22 +110,8 @@ export function ShopeeUidsPage() {
                   </td>
                   <td className="px-3.5 py-2.5 text-ink-muted">
                     {row.cooldown_until
-                      ? `Cooldown đến ${fmtShortDateTime(row.cooldown_until)}`
-                      : 'Không cooldown'}
-                  </td>
-                  <td className="px-3.5 py-2.5 text-right">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      data-testid={`admin-release-uid-${row.spc_u}`}
-                      onClick={() => {
-                        setReleaseTarget(row.spc_u)
-                        setReleaseReason('')
-                      }}
-                    >
-                      <Unlock className="h-3.5 w-3.5" />
-                      Mở khóa UID
-                    </Button>
+                      ? `Chờ đến ${fmtShortDateTime(row.cooldown_until)}`
+                      : 'Sẵn sàng'}
                   </td>
                 </tr>
               ))
@@ -143,12 +132,12 @@ export function ShopeeUidsPage() {
         open={Boolean(releaseTarget)}
         onOpenChange={(o) => !o && setReleaseTarget(null)}
         title={`Mở khóa UID Shopee ${releaseTarget || ''}?`}
-        description="Thao tác sẽ lưu trữ tài khoản Shopee cũ, hủy toàn bộ bài đăng đang chờ và xóa cooldown nhưng vẫn giữ nguyên Device Profile 76B cố định."
+        description="Tài khoản cũ sẽ được lưu trữ, các bài chờ đăng sẽ bị hủy và bỏ thời gian chờ. Hồ sơ thiết bị vẫn được giữ cố định."
         size="sm"
       >
         <form onSubmit={handleRelease} className="flex flex-col gap-3 text-[13px]">
           <label className="flex flex-col gap-1">
-            <span>Lý do mở khóa (ghi vào Nhật ký quản trị)</span>
+            <span>Lý do mở khóa</span>
             <input
               type="text"
               data-testid="admin-release-uid-reason"

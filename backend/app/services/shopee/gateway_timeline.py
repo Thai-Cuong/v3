@@ -83,19 +83,31 @@ class ShopeeGateway(ShopeeAnalyticsGateway):
             likes = safe_int(counts.get("likes"), 0)
             comments = safe_int(counts.get("comment_Total") or counts.get("comments"), 0)
             shares = safe_int(counts.get("shares"), 0)
-            create_time = safe_int(meta.get("create_time"), 0)
+            raw_ts = safe_int(
+                meta.get("create_time") or meta.get("ptime") or meta.get("ctime"),
+                0,
+            )
+            create_time = raw_ts // 1000 if raw_ts >= 10_000_000_000 else raw_ts
             total_views += views
             total_likes += likes
 
             post_id = str(meta.get("post_id") or "")
             if not post_id:
                 continue
+            cover_url = str(
+                video.get("cover")
+                or video.get("cover_url")
+                or video.get("watermark_cover_url")
+                or content.get("cover")
+                or content.get("cover_url")
+                or ""
+            ).strip()
             videos.append(
                 {
                     "post_id": post_id,
                     "video_id": str(video.get("video_id") or meta.get("video_id") or ""),
                     "caption": str(content.get("caption") or ""),
-                    "cover_url": str(video.get("cover_url") or content.get("cover_url") or ""),
+                    "cover_url": cover_url,
                     "video_url": str(video.get("url") or ""),
                     "create_time": create_time,
                     "posted_at": datetime.fromtimestamp(create_time, tz=UTC) if create_time > 0 else None,

@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { AlertTriangle, Eye, Pencil, RefreshCw, Search } from 'lucide-react'
+import { AlertTriangle, Pencil, Search } from 'lucide-react'
 import { fmtInt, fmtShortDateTime } from '@/shared/format'
 import { Button, StatusText } from '@/shared/ui'
 import { useAdminAuth } from '../AdminAuthProvider'
@@ -58,9 +58,9 @@ export function UsersPage({ onInspectWorkspace }: Props) {
     <div data-testid="admin-users-page" className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[18px] font-bold text-ink">Quản lý khách hàng</h1>
+          <h1 className="text-[18px] font-bold text-ink">Khách hàng</h1>
           <p className="text-[12.5px] text-ink-muted">
-            Tổng {fmtInt(total)} tài khoản · Ngày thống kê {usersQ.data?.usage_date || 'hôm nay'}
+            {fmtInt(total)} khách hàng · Thống kê ngày {usersQ.data?.usage_date || 'hôm nay'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -78,10 +78,6 @@ export function UsersPage({ onInspectWorkspace }: Props) {
               className="rounded-lg border border-line bg-surface py-1.5 pr-3 pl-8 text-[13px] outline-none focus:border-brand"
             />
           </div>
-          <Button variant="secondary" size="sm" onClick={() => void usersQ.refetch()}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            Làm mới
-          </Button>
         </div>
       </div>
 
@@ -91,9 +87,9 @@ export function UsersPage({ onInspectWorkspace }: Props) {
             <tr className="border-b border-line bg-surface-subtle text-[11.5px] font-semibold text-ink-muted">
               <th className="px-3.5 py-2.5">Khách hàng</th>
               <th className="px-3.5 py-2.5">Gói dịch vụ</th>
-              <th className="px-3.5 py-2.5">Shopee / Bài đăng</th>
-              <th className="px-3.5 py-2.5">API Shopee hôm nay</th>
-              <th className="px-3.5 py-2.5">Trạng thái & Cảnh báo</th>
+              <th className="px-3.5 py-2.5">Shop &amp; Bài đăng</th>
+              <th className="px-3.5 py-2.5">Lượt gọi hôm nay</th>
+              <th className="px-3.5 py-2.5">Trạng thái &amp; Cảnh báo</th>
               <th className="px-3.5 py-2.5 text-right">Thao tác</th>
             </tr>
           </thead>
@@ -110,7 +106,12 @@ export function UsersPage({ onInspectWorkspace }: Props) {
                 const flags = u.abuse_flags ?? []
                 const hasSevereFlag = flags.some((f) => /replay|rate-limit|chạm trần/i.test(f))
                 return (
-                  <tr key={u.id} className="border-b border-line last:border-b-0 hover:bg-surface-subtle/50">
+                  <tr
+                    key={u.id}
+                    data-testid={`admin-inspect-workspace-${u.id}`}
+                    onClick={() => onInspectWorkspace(u.id)}
+                    className="cursor-pointer border-b border-line transition-colors last:border-b-0 hover:bg-surface-subtle/70"
+                  >
                     <td className="px-3.5 py-2.5">
                       <div className="font-semibold text-ink">{u.email}</div>
                       <div className="text-[11.5px] text-ink-muted">
@@ -142,7 +143,7 @@ export function UsersPage({ onInspectWorkspace }: Props) {
                         {fmtInt(u.shopee_requests_used)} / {fmtInt(u.daily_api_units_limit)}
                       </span>
                       <div className="text-[11.5px] text-ink-muted">
-                        TikTok: {fmtInt(u.tiktok_requests_used)} · Ký: {fmtInt(u.shopee_signs_used)}
+                        TikTok: {fmtInt(u.tiktok_requests_used)} · Ký số: {fmtInt(u.shopee_signs_used)}
                       </div>
                     </td>
                     <td className="px-3.5 py-2.5">
@@ -150,7 +151,7 @@ export function UsersPage({ onInspectWorkspace }: Props) {
                         {u.is_suspended ? (
                           <StatusText tone="danger">Đã tạm khóa</StatusText>
                         ) : !u.email_verified ? (
-                          <StatusText tone="warning">Chưa xác nhận</StatusText>
+                          <StatusText tone="warning">Chưa xác thực email</StatusText>
                         ) : (
                           <StatusText tone="success">Hoạt động</StatusText>
                         )}
@@ -180,27 +181,22 @@ export function UsersPage({ onInspectWorkspace }: Props) {
                         )}
                       </div>
                     </td>
-                    <td className="px-3.5 py-2.5 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          data-testid={`admin-inspect-workspace-${u.id}`}
-                          onClick={() => onInspectWorkspace(u.id)}
-                        >
-                          <Eye className="h-3.5 w-3.5" />
-                          Workspace
-                        </Button>
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          data-testid={`admin-edit-user-${u.id}`}
-                          onClick={() => setEditing(u)}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                          Sửa
-                        </Button>
-                      </div>
+                    <td
+                      className="px-3.5 py-2.5 text-right"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid={`admin-edit-user-${u.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setEditing(u)
+                        }}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        Sửa
+                      </Button>
                     </td>
                   </tr>
                 )

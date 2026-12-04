@@ -45,6 +45,7 @@ from app.schemas.admin import (
     AdminUserTiktokChannelItem,
     AdminUserWorkspaceResponse,
     AdminWorkspaceSummary,
+    AdminWorkspaceUsageOverview,
     AdminWorkspaceUserInfo,
 )
 from app.schemas.auth import UserProfile
@@ -466,6 +467,7 @@ async def get_customer_workspace(
                     likes=safe_int(st.get("likes"), 0),
                     comments=safe_int(st.get("comments"), 0),
                     shares=safe_int(st.get("shares"), 0),
+                    create_time=safe_int(st.get("create_time"), 0),
                     posted_at=v.get("posted_at"),
                 )
             )
@@ -534,6 +536,22 @@ async def get_customer_workspace(
         if isinstance(d, dict)
     ]
 
+    usage_raw = as_dict(raw.get("usage_today"))
+    usage_overview = AdminWorkspaceUsageOverview(
+        usage_date=today,
+        tiktok_requests_used=safe_int(usage_raw.get("tiktok_requests_used"), 0),
+        shopee_requests_used=safe_int(usage_raw.get("shopee_requests_used"), 0),
+        shopee_signs_used=safe_int(usage_raw.get("shopee_signs_used"), 0),
+        publish_total_used=safe_int(usage_raw.get("publish_total_used"), 0),
+        daily_api_units_limit=eff_plan.daily_api_units_limit,
+        max_shopee_accounts=eff_plan.max_shopee_accounts,
+        max_tiktok_channels=eff_plan.max_tiktok_channels,
+        max_desktop_devices=eff_plan.max_desktop_devices,
+        daily_publish_per_account=eff_plan.daily_publish_per_account,
+        max_new_channels_per_day=eff_plan.max_new_channels_per_day,
+        tiktok_crawls_per_hour=eff_plan.tiktok_crawls_per_hour,
+    )
+
     return AdminUserWorkspaceResponse(
         user=AdminWorkspaceUserInfo(
             id=uuid.UUID(str(u_raw["id"])),
@@ -558,6 +576,7 @@ async def get_customer_workspace(
             tiktok_channels_count=len(tiktok_items),
             total_videos_count=safe_int(raw.get("total_videos_count"), 0),
         ),
+        usage=usage_overview,
         shopee_accounts=shopee_details,
         tiktok_channels=tiktok_items,
         desktop_devices=device_items,

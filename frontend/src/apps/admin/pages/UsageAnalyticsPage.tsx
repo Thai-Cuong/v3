@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
-import { Activity, RefreshCw } from 'lucide-react'
+import { Activity } from 'lucide-react'
 import { fmtInt } from '@/shared/format'
-import { Button, StatusText } from '@/shared/ui'
+import { DateRangePicker, getLocalTodayIso, StatusText } from '@/shared/ui'
 import { useAdminUsageQuery, type AdminSystemHealthResponse } from '../api/adminQueries'
 
 interface Props {
@@ -34,8 +34,9 @@ function formatUsageAction(provider: string, action: string, units: number): str
 }
 
 export function UsageAnalyticsPage({ health }: Props) {
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo] = useState('')
+  const todayIso = getLocalTodayIso()
+  const [dateFrom, setDateFrom] = useState(todayIso)
+  const [dateTo, setDateTo] = useState(todayIso)
 
   const usageQ = useAdminUsageQuery({
     date_from: dateFrom || undefined,
@@ -47,31 +48,21 @@ export function UsageAnalyticsPage({ health }: Props) {
     <div data-testid="admin-usage-page" className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[18px] font-bold text-ink">Mức sử dụng & Tình trạng hệ thống</h1>
+          <h1 className="text-[18px] font-bold text-ink">Mức sử dụng hệ thống</h1>
           <p className="text-[12.5px] text-ink-muted">
-            Thống kê API TikTok, Shopee, lượt ký 76B và số bài đăng toàn hệ thống
+            Lưu lượng API, lượt ký số và bài đăng theo ngày · Tự cập nhật mỗi 30 giây
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <input
-            type="date"
-            data-testid="admin-usage-date-from"
-            value={dateFrom}
-            onChange={(e) => setDateFrom(e.target.value)}
-            className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12.5px]"
-          />
-          <input
-            type="date"
-            data-testid="admin-usage-date-to"
-            value={dateTo}
-            onChange={(e) => setDateTo(e.target.value)}
-            className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12.5px]"
-          />
-          <Button variant="secondary" size="sm" onClick={() => void usageQ.refetch()}>
-            <RefreshCw className="h-3.5 w-3.5" />
-            Làm mới
-          </Button>
-        </div>
+        <DateRangePicker
+          startDate={dateFrom}
+          endDate={dateTo}
+          maxDate={todayIso}
+          testId="admin-usage-date-range"
+          onChange={(nextFrom, nextTo) => {
+            setDateFrom(nextFrom)
+            setDateTo(nextTo)
+          }}
+        />
       </div>
 
       {health && (
@@ -86,9 +77,9 @@ export function UsageAnalyticsPage({ health }: Props) {
           <StatusText tone={health.postgres_ok ? 'success' : 'danger'}>PostgreSQL</StatusText>
           <StatusText tone={health.redis_queue_ok ? 'success' : 'danger'}>Redis Queue</StatusText>
           <StatusText tone={health.redis_cache_ok ? 'success' : 'danger'}>Redis Cache</StatusText>
-          <StatusText tone={health.signer_pool_ok ? 'success' : 'warning'}>Signer Pool</StatusText>
+          <StatusText tone={health.signer_pool_ok ? 'success' : 'warning'}>Dịch vụ ký số</StatusText>
           <span className="ml-auto text-ink-muted">
-            Admin hoạt động: <b>{health.active_admins}</b> · Khách hàng: <b>{health.total_customers}</b> · PC Online:{' '}
+            Quản trị viên: <b>{health.active_admins}</b> · Khách hàng: <b>{health.total_customers}</b> · Máy tính trực tuyến:{' '}
             <b>{health.online_desktops}</b>
           </span>
         </div>
@@ -96,19 +87,19 @@ export function UsageAnalyticsPage({ health }: Props) {
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="rounded-xl border border-line bg-surface p-3.5">
-          <div className="text-[11.5px] text-ink-muted">TikTok Requests</div>
+          <div className="text-[11.5px] text-ink-muted">Lượt gọi TikTok</div>
           <div className="mt-1 text-[20px] font-bold">{fmtInt(data?.total_tiktok_requests ?? 0)}</div>
         </div>
         <div className="rounded-xl border border-line bg-surface p-3.5">
-          <div className="text-[11.5px] text-ink-muted">Shopee API Units</div>
+          <div className="text-[11.5px] text-ink-muted">Lượt gọi Shopee</div>
           <div className="mt-1 text-[20px] font-bold">{fmtInt(data?.total_shopee_requests ?? 0)}</div>
         </div>
         <div className="rounded-xl border border-line bg-surface p-3.5">
-          <div className="text-[11.5px] text-ink-muted">Shopee Signs 76B</div>
+          <div className="text-[11.5px] text-ink-muted">Lượt ký số</div>
           <div className="mt-1 text-[20px] font-bold">{fmtInt(data?.total_shopee_signs ?? 0)}</div>
         </div>
         <div className="rounded-xl border border-line bg-surface p-3.5">
-          <div className="text-[11.5px] text-ink-muted">Tổng bài đã đăng</div>
+          <div className="text-[11.5px] text-ink-muted">Bài đã đăng</div>
           <div className="mt-1 text-[20px] font-bold">{fmtInt(data?.total_publish_used ?? 0)}</div>
         </div>
       </div>
@@ -122,9 +113,9 @@ export function UsageAnalyticsPage({ health }: Props) {
               <th className="px-3.5 py-2.5">Gói</th>
               <th className="px-3.5 py-2.5">TikTok</th>
               <th className="px-3.5 py-2.5">Shopee API</th>
-              <th className="px-3.5 py-2.5">Ký 76B</th>
+              <th className="px-3.5 py-2.5">Ký số</th>
               <th className="px-3.5 py-2.5">Bài đăng</th>
-              <th className="px-3.5 py-2.5">Tác vụ nổi bật</th>
+              <th className="px-3.5 py-2.5">Tác vụ chính</th>
             </tr>
           </thead>
           <tbody>

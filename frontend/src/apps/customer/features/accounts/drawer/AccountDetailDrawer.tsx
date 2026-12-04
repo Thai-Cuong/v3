@@ -22,7 +22,7 @@ import {
 import { useCustomerAuth } from '@/apps/customer/shell/CustomerAuthProvider'
 import { useShellUI } from '@/apps/customer/shell/ShellUIProvider'
 import { cn } from '@/shared/format'
-import { Button, ConfirmDialog, SideSheet } from '@/shared/ui'
+import { Button, ConfirmDialog, ShopeeVideoPreviewModal, SideSheet, type ShopeeChannelVideoPreview } from '@/shared/ui'
 import { cookieStatusLabel, formatAccountApiError } from '../CookieProxySection'
 import { FinanceTab, extractMcnInvites, type ParsedMcnInvite } from './FinanceTab'
 import { NotificationsTab } from './NotificationsTab'
@@ -47,6 +47,7 @@ export default function AccountDetailDrawer({
   const [range, setRange] = useState<AccountPerfRange>('30d')
   const [quickCookie, setQuickCookie] = useState('')
   const [deletePostId, setDeletePostId] = useState<string | null>(null)
+  const [previewVideo, setPreviewVideo] = useState<ShopeeChannelVideoPreview | null>(null)
   const [selectedPostIds, setSelectedPostIds] = useState<string[]>([])
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false)
   const [videoPageStack, setVideoPageStack] = useState<AccountVideosResponse[]>([])
@@ -65,6 +66,7 @@ export default function AccountDetailDrawer({
       setTab(privacyMode ? 'overview' : 'performance')
       setQuickCookie('')
       setDeletePostId(null)
+      setPreviewVideo(null)
       setSelectedPostIds([])
       setBulkDeleteConfirmOpen(false)
       setVideoPageStack([])
@@ -553,6 +555,7 @@ export default function AccountDetailDrawer({
                   onToggleSelectVideo={toggleSelectVideo}
                   onClearSelection={() => setSelectedPostIds([])}
                   onRefreshVideos={() => void handleRefreshVideos()}
+                  onPreviewVideo={setPreviewVideo}
                   onRequestDeleteSingle={setDeletePostId}
                   onRequestBulkDelete={() => setBulkDeleteConfirmOpen(true)}
                   onPrevPage={handlePrevVideosPage}
@@ -602,6 +605,14 @@ export default function AccountDetailDrawer({
           )}
         </div>
       </SideSheet>
+
+      <ShopeeVideoPreviewModal
+        video={previewVideo}
+        open={Boolean(previewVideo)}
+        onOpenChange={(openState) => {
+          if (!openState) setPreviewVideo(null)
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(deletePostId)}

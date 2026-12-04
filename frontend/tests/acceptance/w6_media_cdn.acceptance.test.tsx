@@ -167,7 +167,7 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
 
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPaths = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPaths.length).toBe(118)
+    expect(topLevelPaths.length).toBe(119)
     expect(schemaText).toContain('"/api/v3/matching/products/{product_id}/refresh-media": {')
     expect(schemaText).toContain('RefreshProductMediaResponse: {')
     expect(schemaText).toContain('refreshed_from_video_id: string;')

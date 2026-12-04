@@ -4,6 +4,31 @@ import { MoreHorizontal, X } from 'lucide-react'
 import { cn } from '@/shared/format'
 import { Button } from './primitives'
 
+const escapeCloseStack: Array<() => void> = []
+
+function useTopmostEscapeClose(open: boolean, onClose: () => void) {
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+
+  useEffect(() => {
+    if (!open) return
+    const entry = () => closeRef.current()
+    escapeCloseStack.push(entry)
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (escapeCloseStack[escapeCloseStack.length - 1] !== entry) return
+      e.stopImmediatePropagation()
+      entry()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      const idx = escapeCloseStack.lastIndexOf(entry)
+      if (idx >= 0) escapeCloseStack.splice(idx, 1)
+    }
+  }, [open])
+}
+
 export function Dialog({
   open,
   onOpenChange,
@@ -21,14 +46,7 @@ export function Dialog({
   footer?: React.ReactNode
   children: React.ReactNode
 }) {
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onOpenChange(false)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onOpenChange])
+  useTopmostEscapeClose(open, () => onOpenChange(false))
 
   if (!open) return null
 
@@ -103,14 +121,7 @@ export function SideSheet({
   footer?: React.ReactNode
   children: React.ReactNode
 }) {
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onOpenChange(false)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onOpenChange])
+  useTopmostEscapeClose(open, () => onOpenChange(false))
 
   if (!open) return null
 

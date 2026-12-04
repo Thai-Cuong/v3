@@ -853,7 +853,7 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
     fireEvent.click(screen.getByTestId(`admin-edit-user-${R1_NORMAL_USER.id}`))
     const userDialog = await screen.findByRole('dialog')
     fireEvent.change(within(userDialog).getByRole('combobox'), { target: { value: 'vip3' } })
-    fireEvent.click(within(userDialog).getByLabelText(/Gỡ hạn dùng/i))
+    fireEvent.click(within(userDialog).getByLabelText(/Không giới hạn thời hạn/i))
     fireEvent.click(within(userDialog).getByTestId('admin-edit-user-suspend-toggle'))
     fireEvent.click(within(userDialog).getByTestId('admin-edit-user-save'))
 
@@ -872,19 +872,27 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
       reason: '',
     })
 
-    // 2. Usage (filter by date range & render clean Vietnamese top_actions without raw provider:action)
+    // 2. Usage (filter by dual-month DateRangePicker & render clean Vietnamese top_actions without raw provider:action)
     fireEvent.click(screen.getByTestId('admin-nav-usage'))
     await screen.findByText(/publish create \(6\)/i)
     expect(screen.queryByText(/shopee:publish_create/i)).toBeNull()
-    fireEvent.change(screen.getByTestId('admin-usage-date-from'), { target: { value: '2026-12-01' } })
-    fireEvent.change(screen.getByTestId('admin-usage-date-to'), { target: { value: '2026-12-02' } })
+    fireEvent.click(screen.getByTestId('admin-usage-date-range'))
+    const rangePopover = await screen.findByTestId('date-range-popover')
+    const now = new Date()
+    const prevMonthAnchor = new Date(now.getFullYear(), now.getMonth() - 1, 1)
+    const prevYm = `${prevMonthAnchor.getFullYear()}-${String(prevMonthAnchor.getMonth() + 1).padStart(2, '0')}`
+    const pickFrom = `${prevYm}-01`
+    const pickTo = `${prevYm}-02`
+    fireEvent.click(within(rangePopover).getByTestId(`date-cell-${pickFrom}`))
+    fireEvent.click(within(rangePopover).getByTestId(`date-cell-${pickTo}`))
     await waitFor(() => {
       expect(
         adminRequests.some(
           (r) =>
             r.method === 'GET' &&
             r.url.includes('/api/v3/admin/usage?') &&
-            r.url.includes('date_to=2026-12-02')
+            r.url.includes(`date_from=${pickFrom}`) &&
+            r.url.includes(`date_to=${pickTo}`)
         )
       ).toBe(true)
     })

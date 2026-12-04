@@ -24,7 +24,7 @@ const CUSTOM_LIMIT_FIELDS: Array<{
   { key: 'max_new_channels_per_day', label: 'Kênh TikTok mới/ngày', min: 1, testId: 'admin-user-custom-new-channels' },
   {
     key: 'tiktok_crawl_cooldown_sec',
-    label: 'Cooldown quét TikTok (giây, 0 = tắt)',
+    label: 'Giãn cách quét TikTok (giây, 0 = không chờ)',
     min: 0,
     testId: 'admin-user-custom-cooldown',
   },
@@ -136,7 +136,7 @@ export function UserEditModal({ user, plans, saving, onClose, onSubmit }: Props)
       open={Boolean(user)}
       onOpenChange={(open) => !open && onClose()}
       title={`Cập nhật khách hàng: ${user?.email || ''}`}
-      description="Mọi thay đổi đều tự động ghi nhận vào Nhật ký quản trị bất biến."
+      description="Mọi thay đổi sẽ được lưu vào nhật ký quản trị."
       size="lg"
     >
       <form data-testid="admin-user-modal" onSubmit={handleSave} className="flex flex-col gap-3.5 text-[13px]">
@@ -171,7 +171,7 @@ export function UserEditModal({ user, plans, saving, onClose, onSubmit }: Props)
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <label className="flex flex-col gap-1">
-            <span className="font-medium">Hoặc gia hạn thêm (ngày)</span>
+            <span className="font-medium">Gia hạn thêm (ngày)</span>
             <input
               type="number"
               min={1}
@@ -200,7 +200,7 @@ export function UserEditModal({ user, plans, saving, onClose, onSubmit }: Props)
               checked={clearExpiry}
               onChange={(e) => setClearExpiry(e.target.checked)}
             />
-            <span>Gỡ hạn dùng (Vĩnh viễn)</span>
+            <span>Không giới hạn thời hạn</span>
           </label>
         </div>
 
@@ -210,7 +210,7 @@ export function UserEditModal({ user, plans, saving, onClose, onSubmit }: Props)
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12.5px] font-semibold text-ink">
-              Giới hạn riêng cho khách hàng (để trống = dùng chuẩn gói)
+              Hạn mức riêng (để trống để dùng theo gói)
             </span>
             <label className="flex items-center gap-1.5 text-[12px]">
               <input
@@ -256,7 +256,7 @@ export function UserEditModal({ user, plans, saving, onClose, onSubmit }: Props)
             ) : (
               <ShieldCheck className="h-4 w-4 text-emerald-600" />
             )}
-            <span>Tạm khóa tài khoản khách hàng (thu hồi ngay toàn bộ phiên & WebSocket)</span>
+            <span>Tạm khóa tài khoản (đăng xuất ngay trên mọi thiết bị)</span>
           </label>
           {isSuspended && (
             <input
@@ -271,7 +271,7 @@ export function UserEditModal({ user, plans, saving, onClose, onSubmit }: Props)
         </div>
 
         <label className="flex flex-col gap-1">
-          <span className="font-medium">Ghi chú Audit (tùy chọn)</span>
+          <span className="font-medium">Lý do thay đổi (tùy chọn)</span>
           <input
             type="text"
             value={auditReason}

@@ -1,8 +1,10 @@
 import React from 'react'
-import { ChevronLeft, ChevronRight, RefreshCw, Trash2 } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Play, RefreshCw, Trash2 } from 'lucide-react'
 import type { AccountVideosResponse } from '@/api/queries/accounts'
 import { cn, fmtCompact, fmtInt, fmtShortDateTime } from '@/shared/format'
 import { Button, MediaThumb } from '@/shared/ui'
+
+type AccountVideoItem = NonNullable<AccountVideosResponse['items']>[number]
 
 export function TimelineTab({
   videoItems,
@@ -18,12 +20,13 @@ export function TimelineTab({
   onToggleSelectVideo,
   onClearSelection,
   onRefreshVideos,
+  onPreviewVideo,
   onRequestDeleteSingle,
   onRequestBulkDelete,
   onPrevPage,
   onNextPage,
 }: {
-  videoItems: NonNullable<AccountVideosResponse['items']>
+  videoItems: AccountVideoItem[]
   currentVideoPageNum: number
   canPrevPage: boolean
   hasMoreVideos: boolean
@@ -36,6 +39,7 @@ export function TimelineTab({
   onToggleSelectVideo: (postId: string) => void
   onClearSelection: () => void
   onRefreshVideos: () => void
+  onPreviewVideo?: (video: AccountVideoItem) => void
   onRequestDeleteSingle: (postId: string) => void
   onRequestBulkDelete: () => void
   onPrevPage: () => void
@@ -110,8 +114,10 @@ export function TimelineTab({
               <div
                 key={v.post_id}
                 data-testid={`drawer-video-row-${v.post_id}`}
+                onClick={() => onPreviewVideo?.(v)}
                 className={cn(
                   'flex items-center justify-between gap-3.5 p-3.5 transition-colors',
+                  onPreviewVideo && 'cursor-pointer hover:bg-surface-subtle/60',
                   checked ? 'bg-brand-soft/35' : 'bg-surface'
                 )}
               >
@@ -121,14 +127,22 @@ export function TimelineTab({
                     aria-label={`Chọn video ${v.post_id}`}
                     data-testid={`select-video-${v.post_id}`}
                     checked={checked}
+                    onClick={(e) => e.stopPropagation()}
                     onChange={() => onToggleSelectVideo(v.post_id)}
                     className="h-4 w-4 shrink-0 rounded border-line-strong accent-brand"
                   />
-                  <MediaThumb
-                    src={v.cover_url}
-                    alt={v.caption || v.post_id}
-                    className="h-16 w-12 shrink-0 rounded-md"
-                  />
+                  <div className="group relative h-16 w-12 shrink-0 overflow-hidden rounded-md">
+                    <MediaThumb
+                      src={v.cover_url}
+                      alt={v.caption || v.post_id}
+                      className="h-full w-full rounded-md"
+                    />
+                    {onPreviewVideo && (
+                      <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/30 opacity-80 transition-opacity group-hover:opacity-100">
+                        <Play className="h-4 w-4 fill-white text-white" />
+                      </span>
+                    )}
+                  </div>
                   <div className="min-w-0 flex-1">
                     <div className="line-clamp-2 text-[13px] font-medium text-ink">
                       {v.caption || `Video #${v.post_id}`}
@@ -148,15 +162,17 @@ export function TimelineTab({
                     </div>
                   </div>
                 </div>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  data-testid={`delete-video-${v.post_id}`}
-                  onClick={() => onRequestDeleteSingle(v.post_id)}
-                  className="shrink-0 text-red-600 hover:bg-red-50 hover:text-red-700"
-                >
-                  <Trash2 className="h-3.5 w-3.5" /> Xóa
-                </Button>
+                <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    data-testid={`delete-video-${v.post_id}`}
+                    onClick={() => onRequestDeleteSingle(v.post_id)}
+                    className="shrink-0 text-red-600 hover:bg-red-50 hover:text-red-700"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Xóa
+                  </Button>
+                </div>
               </div>
             )
           })}

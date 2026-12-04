@@ -13,6 +13,7 @@ from sqlalchemy.orm import aliased
 from app.core.config import get_settings
 from app.core.constants import AUDIT_TARGET_SHOPEE_UID
 from app.core.database import (
+    call_admin_get_customer_workspace,
     call_admin_get_usage_summary,
     call_admin_list_global_shopee_accounts,
     call_admin_record_customer_notice,
@@ -21,7 +22,7 @@ from app.core.database import (
 )
 from app.core.errors import AppError, ErrorCode
 from app.core.parsers import as_dict, opt_bool, safe_float, safe_int
-from app.core.quota import vn_today
+from app.core.quota import quota_guard, sanitize_custom_limits, vn_today
 from app.core.redis_client import ping_redis_cache, ping_redis_queue
 from app.models.admin import AdminUser
 from app.models.auth import User
@@ -30,12 +31,17 @@ from app.schemas.admin import (
     AdminGlobalShopeeAccountRow,
     AdminGlobalShopeeAccountsResponse,
     AdminReleaseUidResponse,
+    AdminShopeeAccountFullDetail,
+    AdminShopeeAccountFullDetailResponse,
+    AdminShopeeAccountNotificationItem,
+    AdminShopeeRecentVideoItem,
     AdminShopeeUidListResponse,
     AdminShopeeUidRow,
     AdminSystemHealthResponse,
     AdminUsageActionItem,
     AdminUsageSummaryResponse,
     AdminUsageSummaryRow,
+    AdminWorkspaceUserInfo,
 )
 from app.services.admin.admin_audit_service import record_admin_audit
 from app.services.infra.tunnel_hub import get_tunnel_hub
@@ -49,7 +55,80 @@ async def list_global_shopee_accounts(
     status: str,
     limit: int,
     offset: int,
+    user_id: uuid.UUID | None = None,
 ) -> AdminGlobalShopeeAccountsResponse:
+    if user_id is not None:
+        raw = await call_admin_get_customer_workspace(
+            session,
+            admin_id=admin.id,
+            customer_id=user_id,
+            usage_date=vn_today(),
+        )
+        if raw is None:
+            return AdminGlobalShopeeAccountsResponse(items=[], total=0, limit=limit, offset=offset)
+        u_raw = as_dict(raw.get("user"))
+        q_lower = search.strip().lower()
+        status_upper = status.strip().upper()
+        matched: list[AdminGlobalShopeeAccountRow] = []
+        for acc in raw.get("shopee_accounts") or []:
+            if not isinstance(acc, dict):
+                continue
+            cookie_st = str(acc.get("cookie_status") or "UNKNOWN")
+            if status_upper and cookie_st.upper() != status_upper:
+                continue
+            if q_lower:
+                haystack = " ".join(
+                    [
+                        str(u_raw.get("email") or ""),
+                        str(u_raw.get("name") or ""),
+                        str(acc.get("name") or ""),
+                        str(acc.get("username") or ""),
+                        str(acc.get("nickname") or ""),
+                        str(acc.get("spc_u") or ""),
+                        str(acc.get("shop_id") or ""),
+                        str(acc.get("affiliate_id") or ""),
+                    ]
+                ).lower()
+                if q_lower not in haystack:
+                    continue
+            perms = as_dict(acc.get("permissions_json"))
+            perf = as_dict(acc.get("perf_30d_json"))
+            updated_at_val = acc.get("updated_at") or acc.get("last_synced_at") or u_raw.get("created_at") or datetime.now(UTC)
+            matched.append(
+                AdminGlobalShopeeAccountRow(
+                    id=uuid.UUID(str(acc["id"])),
+                    owner_user_id=uuid.UUID(str(u_raw["id"])),
+                    owner_email=str(u_raw.get("email") or ""),
+                    owner_name=str(u_raw.get("name") or ""),
+                    owner_plan_code=str(u_raw.get("plan_code") or ""),
+                    name=str(acc.get("name") or ""),
+                    username=str(acc.get("username") or ""),
+                    nickname=str(acc.get("nickname") or ""),
+                    spc_u=str(acc.get("spc_u") or ""),
+                    shop_id=str(acc.get("shop_id") or ""),
+                    affiliate_id=str(acc.get("affiliate_id") or ""),
+                    cookie_status=cookie_st,
+                    can_post_video=opt_bool(perms.get("can_post_video")),
+                    can_attach_cart=opt_bool(perms.get("can_attach_cart")),
+                    can_live=opt_bool(perms.get("can_live")),
+                    egress_mode=str(acc.get("egress_mode") or "pc_tunnel"),
+                    device_model=str(acc.get("device_model") or ""),
+                    channel_video_count=safe_int(perf.get("channel_video_count"), len(acc.get("recent_videos") or [])),
+                    channel_total_views=safe_int(perf.get("channel_total_views"), 0),
+                    channel_total_likes=safe_int(perf.get("channel_total_likes"), 0),
+                    orders_30d=safe_int(perf.get("orders_30d"), 0),
+                    clicks_30d=safe_int(perf.get("clicks_30d"), 0),
+                    gmv_30d=safe_float(perf.get("gmv_30d"), 0.0),
+                    est_commission_30d=safe_float(perf.get("est_commission_30d"), 0.0),
+                    net_commission_30d=safe_float(perf.get("net_commission_30d"), 0.0),
+                    last_synced_at=acc.get("last_synced_at"),
+                    updated_at=updated_at_val,
+                )
+            )
+        total = len(matched)
+        page_items = matched[offset : offset + limit]
+        return AdminGlobalShopeeAccountsResponse(items=page_items, total=total, limit=limit, offset=offset)
+
     rows = await call_admin_list_global_shopee_accounts(
         session,
         admin_id=admin.id,
@@ -95,6 +174,184 @@ async def list_global_shopee_accounts(
             )
         )
     return AdminGlobalShopeeAccountsResponse(items=items, total=total, limit=limit, offset=offset)
+
+
+async def get_admin_shopee_account_detail(
+    session: AsyncSession,
+    *,
+    admin: AdminUser,
+    user_id: uuid.UUID,
+    account_id: uuid.UUID,
+) -> AdminShopeeAccountFullDetailResponse:
+    raw = await call_admin_get_customer_workspace(
+        session,
+        admin_id=admin.id,
+        customer_id=user_id,
+        usage_date=vn_today(),
+    )
+    if raw is None:
+        raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy người dùng.")
+
+    target_user = await session.get(User, user_id)
+    assert target_user is not None
+    eff_plan = await quota_guard.resolve_effective_plan(session, target_user)
+
+    target_acc: dict[str, object] | None = None
+    for acc in raw.get("shopee_accounts") or []:
+        if isinstance(acc, dict) and str(acc.get("id")) == str(account_id):
+            target_acc = acc
+            break
+
+    if target_acc is None:
+        raise AppError(
+            status_code=404,
+            code=ErrorCode.NOT_FOUND,
+            message="Không tìm thấy tài khoản Shopee này.",
+        )
+
+    u_raw = as_dict(raw.get("user"))
+    perms = as_dict(target_acc.get("permissions_json"))
+    fin = as_dict(target_acc.get("finance_json"))
+    perf = as_dict(target_acc.get("perf_30d_json"))
+    pmeta = as_dict(target_acc.get("proxy_meta_json"))
+
+    configured_quota = target_acc.get("daily_quota")
+    eff_daily_quota = (
+        min(int(configured_quota), eff_plan.daily_publish_per_account)
+        if isinstance(configured_quota, int) and configured_quota > 0
+        else eff_plan.daily_publish_per_account
+    )
+
+    egress_mode = str(target_acc.get("egress_mode") or "pc_tunnel")
+    proxy_status = str(pmeta.get("proxy_status") or ("DIRECT" if egress_mode == "pc_tunnel" else "UNCHECKED"))
+
+    videos: list[AdminShopeeRecentVideoItem] = []
+    raw_videos = target_acc.get("recent_videos")
+    if isinstance(raw_videos, list):
+        for v in raw_videos:
+            if not isinstance(v, dict):
+                continue
+            st = as_dict(v.get("stats_json"))
+            videos.append(
+                AdminShopeeRecentVideoItem(
+                    post_id=str(v.get("post_id") or ""),
+                    video_id=str(v.get("video_id") or ""),
+                    caption=str(v.get("caption") or ""),
+                    cover_url=str(v.get("cover_url") or ""),
+                    video_url=str(v.get("video_url") or ""),
+                    products_count=safe_int(v.get("products_count"), 0),
+                    views=safe_int(st.get("views"), 0),
+                    likes=safe_int(st.get("likes"), 0),
+                    comments=safe_int(st.get("comments"), 0),
+                    shares=safe_int(st.get("shares"), 0),
+                    create_time=safe_int(st.get("create_time"), 0),
+                    posted_at=v.get("posted_at"),
+                )
+            )
+
+    read_ids_raw = target_acc.get("notifications_read_ids_json")
+    read_ids = {str(x) for x in read_ids_raw} if isinstance(read_ids_raw, list) else set()
+    notifs: list[AdminShopeeAccountNotificationItem] = []
+    raw_notifs = target_acc.get("notifications_json")
+    if isinstance(raw_notifs, list):
+        for it in raw_notifs:
+            if not isinstance(it, dict):
+                continue
+            action_id = str(it.get("action_id") or "")
+            is_unread = bool(it.get("is_unread")) and action_id not in read_ids
+            imgs_raw = it.get("images")
+            notifs.append(
+                AdminShopeeAccountNotificationItem(
+                    action_id=action_id,
+                    action_cate=safe_int(it.get("action_cate"), 0),
+                    action_type=safe_int(it.get("action_type"), 0),
+                    title=str(it.get("title") or ""),
+                    content=str(it.get("content") or ""),
+                    images=[str(x) for x in imgs_raw] if isinstance(imgs_raw, list) else [],
+                    createtime=safe_int(it.get("createtime"), 0),
+                    is_unread=is_unread,
+                    url=str(it.get("url") or ""),
+                )
+            )
+
+    raw_mcn = fin.get("mcn_pending") if isinstance(fin.get("mcn_pending"), list) else perms.get("mcn_pending")
+    mcn_pending = [dict(x) for x in raw_mcn if isinstance(x, dict)] if isinstance(raw_mcn, list) else []
+    raw_cookie_keys = target_acc.get("cookie_keys_json")
+    cookie_keys = [str(k) for k in raw_cookie_keys] if isinstance(raw_cookie_keys, list) else []
+
+    owner_info = AdminWorkspaceUserInfo(
+        id=uuid.UUID(str(u_raw["id"])),
+        email=str(u_raw["email"]),
+        name=str(u_raw.get("name") or ""),
+        email_verified=bool(u_raw.get("email_verified")),
+        plan_code=str(u_raw["plan_code"]),
+        plan_display_name=str(u_raw.get("plan_display_name") or eff_plan.display_name),
+        plan_expires_at=u_raw.get("plan_expires_at"),
+        custom_limits=sanitize_custom_limits(u_raw.get("custom_limits_json")),
+        is_suspended=bool(u_raw.get("is_suspended")),
+        suspended_reason=str(u_raw.get("suspended_reason") or ""),
+        created_at=u_raw["created_at"],
+    )
+
+    detail = AdminShopeeAccountFullDetail(
+        id=uuid.UUID(str(target_acc["id"])),
+        name=str(target_acc.get("name") or ""),
+        username=str(target_acc.get("username") or ""),
+        nickname=str(target_acc.get("nickname") or ""),
+        avatar_url=str(target_acc.get("avatar_url") or ""),
+        spc_u=str(target_acc.get("spc_u") or ""),
+        shop_id=str(target_acc.get("shop_id") or ""),
+        affiliate_id=str(target_acc.get("affiliate_id") or ""),
+        email_masked=str(perms.get("email_masked") or ""),
+        phone_masked=str(perms.get("phone_masked") or ""),
+        notes=str(target_acc.get("notes") or ""),
+        enabled=bool(target_acc.get("enabled", True)),
+        cookie_status=str(target_acc.get("cookie_status") or "UNKNOWN"),
+        cookie_error=str(target_acc.get("cookie_error") or ""),
+        cookie_keys=cookie_keys,
+        has_spc_st=bool(target_acc.get("has_spc_st", False)),
+        egress_mode=egress_mode,
+        proxy_status=proxy_status,
+        proxy_ip=str(pmeta.get("proxy_ip") or ""),
+        proxy_isp=str(pmeta.get("proxy_isp") or ""),
+        proxy_country=str(pmeta.get("proxy_country") or ""),
+        device_profile_name=str(target_acc.get("device_profile_name") or ""),
+        device_model=str(target_acc.get("device_model") or ""),
+        device_android_id=str(target_acc.get("device_android_id") or ""),
+        can_post_video=opt_bool(perms.get("can_post_video")),
+        can_attach_cart=opt_bool(perms.get("can_attach_cart")),
+        can_live=opt_bool(perms.get("can_live")),
+        affiliate_frozen_reason=str(perms.get("affiliate_frozen_reason") or ""),
+        payment_status=str(fin.get("payment_status") or "UNKNOWN"),
+        tax_status=str(fin.get("tax_status") or "UNKNOWN"),
+        tax_code_tin=str(fin.get("tax_code_tin") or ""),
+        bank_account_name=str(fin.get("bank_account_name") or ""),
+        mcn_status=str(fin.get("mcn_status") or "none"),
+        mcn_name=str(fin.get("mcn_name") or ""),
+        mcn_fee_rate=safe_float(fin.get("mcn_fee_rate"), 0.0),
+        mcn_end_at=str(fin.get("mcn_end_at") or ""),
+        mcn_pending=mcn_pending,
+        daily_quota=eff_daily_quota,
+        published_today=safe_int(target_acc.get("published_today"), 0),
+        perf_range=str(perf.get("perf_range") or target_acc.get("perf_range") or "30d"),
+        no_cart_policy=str(target_acc.get("no_cart_policy") or "inherit"),
+        orders_30d=safe_int(perf.get("orders_30d"), 0),
+        clicks_30d=safe_int(perf.get("clicks_30d"), 0),
+        gmv_30d=safe_float(perf.get("gmv_30d"), 0.0),
+        est_commission_30d=safe_float(perf.get("est_commission_30d"), 0.0),
+        net_commission_30d=safe_float(perf.get("net_commission_30d"), 0.0),
+        channel_video_count=safe_int(perf.get("channel_video_count"), len(videos)),
+        channel_total_views=safe_int(perf.get("channel_total_views"), 0),
+        channel_total_likes=safe_int(perf.get("channel_total_likes"), 0),
+        unread_notifications=safe_int(perf.get("unread_notifications"), sum(1 for n in notifs if n.is_unread)),
+        last_checked_at=target_acc.get("last_checked_at"),  # type: ignore[arg-type]
+        last_synced_at=target_acc.get("last_synced_at"),  # type: ignore[arg-type]
+        created_at=target_acc.get("created_at"),  # type: ignore[arg-type]
+        updated_at=target_acc.get("updated_at"),  # type: ignore[arg-type]
+        videos=videos,
+        notifications=notifs,
+    )
+    return AdminShopeeAccountFullDetailResponse(owner=owner_info, account=detail)
 
 
 async def list_shopee_uids(

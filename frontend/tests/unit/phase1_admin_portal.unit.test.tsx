@@ -513,12 +513,12 @@ describe('Phase 1 Refactor — Isolated Admin Portal, HTTP Client & AST Boundari
 
     await waitFor(() => {
       expect(screen.getByTestId('admin-system-health-pill')).toHaveTextContent(
-        'PG OK · Redis OK · Signer OK · 1 PC'
+        'DB OK · Cache OK · Ký số OK · 1 máy tính'
       )
     })
     expect(screen.getByTestId('admin-role-badge')).toHaveTextContent('Super Admin')
     await screen.findByText('buyer@svs.local')
-    expect(screen.getByText('Chưa xác nhận')).toBeInTheDocument()
+    expect(screen.getByText('Chưa xác thực email')).toBeInTheDocument()
     expect(screen.getByText(/Flag B/)).toBeInTheDocument()
     expect(screen.getByTestId('admin-users-next-page')).toBeInTheDocument()
 
@@ -546,7 +546,7 @@ describe('Phase 1 Refactor — Isolated Admin Portal, HTTP Client & AST Boundari
     // Plans
     fireEvent.click(screen.getByTestId('admin-nav-plans'))
     expect(await screen.findByTestId('admin-create-plan-btn')).toBeInTheDocument()
-    expect(screen.getByText(/Cooldown 120s/i)).toBeInTheDocument()
+    expect(screen.getByText(/Giãn cách 120s/i)).toBeInTheDocument()
 
     // UIDs + Pagination
     fireEvent.click(screen.getByTestId('admin-nav-uids'))
@@ -577,7 +577,7 @@ describe('Phase 1 Refactor — Isolated Admin Portal, HTTP Client & AST Boundari
         </AdminAuthProvider>
       </QueryClientProvider>
     )
-    expect(screen.getByTestId('admin-role-badge')).toHaveTextContent('Operator')
+    expect(screen.getByTestId('admin-role-badge')).toHaveTextContent('Vận hành')
     await waitFor(() => {
       expect(screen.getByText('VIP 1')).toBeInTheDocument()
     })

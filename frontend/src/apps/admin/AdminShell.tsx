@@ -23,13 +23,14 @@ import { PlansPage } from './pages/PlansPage'
 import { ShopeeUidsPage } from './pages/ShopeeUidsPage'
 import { UsageAnalyticsPage } from './pages/UsageAnalyticsPage'
 import { UsersPage } from './pages/UsersPage'
+import { AdminShopeeAccountDrawer } from './components/AdminShopeeAccountDrawer'
 
 const ADMIN_NAV: { id: AdminRoute; label: string; icon: typeof Users }[] = [
   { id: 'users', label: 'Khách hàng', icon: Users },
   { id: 'shopee-accounts', label: 'Tài khoản Shopee', icon: Store },
   { id: 'usage', label: 'Mức sử dụng', icon: BarChart3 },
   { id: 'plans', label: 'Gói dịch vụ', icon: Package },
-  { id: 'uids', label: 'UID Shopee', icon: Shield },
+  { id: 'uids', label: 'Khóa UID Shopee', icon: Shield },
   { id: 'audit-logs', label: 'Nhật ký quản trị', icon: ScrollText },
 ]
 
@@ -37,6 +38,8 @@ export function AdminShell() {
   const { admin, isSuperAdmin, route, navigate, logout, changePassword, toasts, toast, dismissToast } =
     useAdminAuth()
   const [workspaceUserId, setWorkspaceUserId] = useState<string | null>(null)
+  const [accountFilterUser, setAccountFilterUser] = useState<{ id: string; email: string } | null>(null)
+  const [inspectAccount, setInspectAccount] = useState<{ userId: string; accountId: string } | null>(null)
   const [pwModalOpen, setPwModalOpen] = useState(false)
   const [curPw, setCurPw] = useState('')
   const [newPw, setNewPw] = useState('')
@@ -82,8 +85,8 @@ export function AdminShell() {
             <ShieldCheck className="h-4.5 w-4.5" />
           </div>
           <div>
-            <div className="text-[14px] font-bold leading-tight text-ink">SVS V3 Admin Portal</div>
-            <div className="text-[11px] text-ink-muted">Bảng điều khiển quản trị độc lập</div>
+            <div className="text-[14px] font-bold leading-tight text-ink">Quản trị hệ thống</div>
+            <div className="text-[11px] text-ink-muted">Shopee Video Studio</div>
           </div>
         </div>
 
@@ -100,7 +103,7 @@ export function AdminShell() {
             <Activity className="h-3.5 w-3.5" />
             <span>
               {health
-                ? `PG ${health.postgres_ok ? 'OK' : 'ERR'} · Redis ${health.redis_queue_ok && health.redis_cache_ok ? 'OK' : 'ERR'} · Signer ${health.signer_pool_ok ? 'OK' : 'OFF'} · ${health.online_desktops} PC`
+                ? `DB ${health.postgres_ok ? 'OK' : 'Lỗi'} · Cache ${health.redis_queue_ok && health.redis_cache_ok ? 'OK' : 'Lỗi'} · Ký số ${health.signer_pool_ok ? 'OK' : 'Tắt'} · ${health.online_desktops} máy tính`
                 : 'Đang kiểm tra hệ thống...'}
             </span>
           </div>
@@ -109,7 +112,7 @@ export function AdminShell() {
             data-testid="admin-role-badge"
             className="rounded-md border border-brand-border bg-brand-soft px-2 py-0.5 text-[11.5px] font-semibold text-brand"
           >
-            {isSuperAdmin ? 'Super Admin' : 'Operator'}
+            {isSuperAdmin ? 'Super Admin' : 'Vận hành'}
           </span>
 
           <span className="hidden text-[12.5px] text-ink-secondary md:inline">{admin?.email}</span>
@@ -150,7 +153,12 @@ export function AdminShell() {
                   key={item.id}
                   type="button"
                   data-testid={`admin-nav-${item.id}`}
-                  onClick={() => navigate(item.id)}
+                  onClick={() => {
+                    if (item.id === 'shopee-accounts') {
+                      setAccountFilterUser(null)
+                    }
+                    navigate(item.id)
+                  }}
                   className={cn(
                     'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-[13px] font-medium transition-colors',
                     active
@@ -169,7 +177,11 @@ export function AdminShell() {
         <main className="min-w-0 flex-1 px-6 py-5">
           {route === 'users' && <UsersPage onInspectWorkspace={setWorkspaceUserId} />}
           {route === 'shopee-accounts' && (
-            <GlobalShopeeAccountsPage onInspectWorkspace={setWorkspaceUserId} />
+            <GlobalShopeeAccountsPage
+              filterUser={accountFilterUser}
+              onClearFilterUser={() => setAccountFilterUser(null)}
+              onInspectAccount={(userId, accountId) => setInspectAccount({ userId, accountId })}
+            />
           )}
           {route === 'usage' && <UsageAnalyticsPage health={health} />}
           {route === 'plans' && <PlansPage />}
@@ -181,6 +193,20 @@ export function AdminShell() {
       <CustomerWorkspaceDrawer
         userId={workspaceUserId}
         onClose={() => setWorkspaceUserId(null)}
+        onViewShopeeAccounts={(userId, email) => {
+          setWorkspaceUserId(null)
+          setAccountFilterUser({ id: userId, email })
+          navigate('shopee-accounts')
+        }}
+        onInspectShopeeAccount={(userId, accountId) => {
+          setInspectAccount({ userId, accountId })
+        }}
+      />
+
+      <AdminShopeeAccountDrawer
+        target={inspectAccount}
+        onClose={() => setInspectAccount(null)}
+        onInspectWorkspace={setWorkspaceUserId}
       />
 
       <Dialog
@@ -190,7 +216,7 @@ export function AdminShell() {
           if (!open) setPwError('')
         }}
         title="Đổi mật khẩu quản trị"
-        description="Sau khi đổi mật khẩu, toàn bộ phiên quản trị cũ sẽ bị thu hồi."
+        description="Sau khi đổi mật khẩu, các thiết bị khác sẽ tự động đăng xuất."
         size="sm"
       >
         <form onSubmit={handleChangePw} className="flex flex-col gap-3">

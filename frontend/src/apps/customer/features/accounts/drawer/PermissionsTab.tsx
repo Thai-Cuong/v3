@@ -56,14 +56,26 @@ export function PermissionsTab({
     } else if (isLoading) {
       textEl = <span className="font-sans text-[12.5px] font-normal text-ink-muted">Đang lấy IP...</span>
     } else if (liveIp.status === 'ok' && liveIp.ip) {
-      titleText = [liveIp.ip, liveIp.isp, liveIp.country].filter(Boolean).join(' · ')
-      textEl = <span data-testid="account-live-ip">{liveIp.ip}</span>
+      const meta = [liveIp.isp, liveIp.country].filter(Boolean).join(' · ')
+      titleText = [liveIp.ip, meta].filter(Boolean).join(' · ')
+      textEl = (
+        <span className="inline-flex min-w-0 items-baseline gap-1.5">
+          <span data-testid="account-live-ip">{liveIp.ip}</span>
+          {meta && <span className="truncate font-sans text-[11.5px] font-normal text-ink-muted">· {meta}</span>}
+        </span>
+      )
     } else if (liveIp.status === 'error') {
       titleText = liveIp.error
       textEl = <span className="font-sans text-[12.5px] font-normal text-red-600">Không lấy được IP</span>
     } else if (acc.proxy_ip && (acc.egress_mode === 'proxy' || desktopOnline)) {
-      titleText = [acc.proxy_ip, acc.proxy_isp, acc.proxy_country].filter(Boolean).join(' · ')
-      textEl = <span data-testid="account-live-ip">{acc.proxy_ip}</span>
+      const meta = [acc.proxy_isp, acc.proxy_country].filter(Boolean).join(' · ')
+      titleText = [acc.proxy_ip, meta].filter(Boolean).join(' · ')
+      textEl = (
+        <span className="inline-flex min-w-0 items-baseline gap-1.5">
+          <span data-testid="account-live-ip">{acc.proxy_ip}</span>
+          {meta && <span className="truncate font-sans text-[11.5px] font-normal text-ink-muted">· {meta}</span>}
+        </span>
+      )
     } else {
       textEl = <span className="text-ink-muted">—</span>
     }

@@ -289,7 +289,7 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     const feRoot = path.resolve(__dirname, '../..')
     const schemaText = fs.readFileSync(path.join(feRoot, 'src/api/schema.d.ts'), 'utf-8')
     const topLevelPathMatches = schemaText.match(/^\s{4}"\/[^"]+":\s*\{/gm) ?? []
-    expect(topLevelPathMatches.length).toBe(118)
+    expect(topLevelPathMatches.length).toBe(119)
 
     for (const p of [...WAVE4_PUBLISHING_PATHS, ...WAVE4_SYSTEM_PATHS]) {
       expect(schemaText).toContain(`"${p}": {`)

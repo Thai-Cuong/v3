@@ -638,6 +638,23 @@ export interface paths {
         patch: operations["update_user_plan_api_v3_admin_users__user_id__plan_patch"];
         trace?: never;
     };
+    "/api/v3/admin/users/{user_id}/shopee-accounts/{account_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Customer Shopee Account Detail */
+        get: operations["get_customer_shopee_account_detail_api_v3_admin_users__user_id__shopee_accounts__account_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v3/admin/users/{user_id}/workspace": {
         parameters: {
             query?: never;
@@ -2793,6 +2810,275 @@ export interface components {
             /** Spc U */
             spc_u: string;
         };
+        /** AdminShopeeAccountFullDetail */
+        AdminShopeeAccountFullDetail: {
+            /**
+             * Affiliate Frozen Reason
+             * @default
+             */
+            affiliate_frozen_reason: string;
+            /** Affiliate Id */
+            affiliate_id: string;
+            /**
+             * Avatar Url
+             * @default
+             */
+            avatar_url: string;
+            /**
+             * Bank Account Name
+             * @default
+             */
+            bank_account_name: string;
+            /** Can Attach Cart */
+            can_attach_cart?: boolean | null;
+            /** Can Live */
+            can_live?: boolean | null;
+            /** Can Post Video */
+            can_post_video?: boolean | null;
+            /**
+             * Channel Total Likes
+             * @default 0
+             */
+            channel_total_likes: number;
+            /**
+             * Channel Total Views
+             * @default 0
+             */
+            channel_total_views: number;
+            /**
+             * Channel Video Count
+             * @default 0
+             */
+            channel_video_count: number;
+            /**
+             * Clicks 30D
+             * @default 0
+             */
+            clicks_30d: number;
+            /**
+             * Cookie Error
+             * @default
+             */
+            cookie_error: string;
+            /** Cookie Keys */
+            cookie_keys?: string[];
+            /** Cookie Status */
+            cookie_status: string;
+            /** Created At */
+            created_at?: string | null;
+            /**
+             * Daily Quota
+             * @default 0
+             */
+            daily_quota: number;
+            /**
+             * Device Android Id
+             * @default
+             */
+            device_android_id: string;
+            /**
+             * Device Model
+             * @default
+             */
+            device_model: string;
+            /**
+             * Device Profile Name
+             * @default
+             */
+            device_profile_name: string;
+            /** Egress Mode */
+            egress_mode: string;
+            /**
+             * Email Masked
+             * @default
+             */
+            email_masked: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Est Commission 30D
+             * @default 0
+             */
+            est_commission_30d: number;
+            /**
+             * Gmv 30D
+             * @default 0
+             */
+            gmv_30d: number;
+            /**
+             * Has Spc St
+             * @default false
+             */
+            has_spc_st: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Last Checked At */
+            last_checked_at?: string | null;
+            /** Last Synced At */
+            last_synced_at?: string | null;
+            /**
+             * Mcn End At
+             * @default
+             */
+            mcn_end_at: string;
+            /**
+             * Mcn Fee Rate
+             * @default 0
+             */
+            mcn_fee_rate: number;
+            /**
+             * Mcn Name
+             * @default
+             */
+            mcn_name: string;
+            /** Mcn Pending */
+            mcn_pending?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Mcn Status
+             * @default none
+             */
+            mcn_status: string;
+            /** Name */
+            name: string;
+            /**
+             * Net Commission 30D
+             * @default 0
+             */
+            net_commission_30d: number;
+            /** Nickname */
+            nickname: string;
+            /**
+             * No Cart Policy
+             * @default inherit
+             */
+            no_cart_policy: string;
+            /**
+             * Notes
+             * @default
+             */
+            notes: string;
+            /** Notifications */
+            notifications?: components["schemas"]["AdminShopeeAccountNotificationItem"][];
+            /**
+             * Orders 30D
+             * @default 0
+             */
+            orders_30d: number;
+            /**
+             * Payment Status
+             * @default UNKNOWN
+             */
+            payment_status: string;
+            /**
+             * Perf Range
+             * @default 30d
+             */
+            perf_range: string;
+            /**
+             * Phone Masked
+             * @default
+             */
+            phone_masked: string;
+            /**
+             * Proxy Country
+             * @default
+             */
+            proxy_country: string;
+            /**
+             * Proxy Ip
+             * @default
+             */
+            proxy_ip: string;
+            /**
+             * Proxy Isp
+             * @default
+             */
+            proxy_isp: string;
+            /**
+             * Proxy Status
+             * @default DIRECT
+             */
+            proxy_status: string;
+            /**
+             * Published Today
+             * @default 0
+             */
+            published_today: number;
+            /** Shop Id */
+            shop_id: string;
+            /** Spc U */
+            spc_u: string;
+            /**
+             * Tax Code Tin
+             * @default
+             */
+            tax_code_tin: string;
+            /**
+             * Tax Status
+             * @default UNKNOWN
+             */
+            tax_status: string;
+            /**
+             * Unread Notifications
+             * @default 0
+             */
+            unread_notifications: number;
+            /** Updated At */
+            updated_at?: string | null;
+            /** Username */
+            username: string;
+            /** Videos */
+            videos?: components["schemas"]["AdminShopeeRecentVideoItem"][];
+        };
+        /** AdminShopeeAccountFullDetailResponse */
+        AdminShopeeAccountFullDetailResponse: {
+            account: components["schemas"]["AdminShopeeAccountFullDetail"];
+            owner: components["schemas"]["AdminWorkspaceUserInfo"];
+        };
+        /** AdminShopeeAccountNotificationItem */
+        AdminShopeeAccountNotificationItem: {
+            /**
+             * Action Cate
+             * @default 0
+             */
+            action_cate: number;
+            /** Action Id */
+            action_id: string;
+            /**
+             * Action Type
+             * @default 0
+             */
+            action_type: number;
+            /** Content */
+            content: string;
+            /**
+             * Createtime
+             * @default 0
+             */
+            createtime: number;
+            /** Images */
+            images?: string[];
+            /**
+             * Is Unread
+             * @default false
+             */
+            is_unread: boolean;
+            /** Title */
+            title: string;
+            /**
+             * Url
+             * @default
+             */
+            url: string;
+        };
         /** AdminShopeeRecentVideoItem */
         AdminShopeeRecentVideoItem: {
             /** Caption */
@@ -2801,6 +3087,11 @@ export interface components {
             comments: number;
             /** Cover Url */
             cover_url: string;
+            /**
+             * Create Time
+             * @default 0
+             */
+            create_time: number;
             /** Likes */
             likes: number;
             /** Post Id */
@@ -3204,6 +3495,7 @@ export interface components {
             summary: components["schemas"]["AdminWorkspaceSummary"];
             /** Tiktok Channels */
             tiktok_channels: components["schemas"]["AdminUserTiktokChannelItem"][];
+            usage?: components["schemas"]["AdminWorkspaceUsageOverview"] | null;
             user: components["schemas"]["AdminWorkspaceUserInfo"];
         };
         /** AdminUsersListResponse */
@@ -3240,6 +3532,69 @@ export interface components {
             tiktok_channels_count: number;
             /** Total Videos Count */
             total_videos_count: number;
+        };
+        /** AdminWorkspaceUsageOverview */
+        AdminWorkspaceUsageOverview: {
+            /**
+             * Daily Api Units Limit
+             * @default 0
+             */
+            daily_api_units_limit: number;
+            /**
+             * Daily Publish Per Account
+             * @default 0
+             */
+            daily_publish_per_account: number;
+            /**
+             * Max Desktop Devices
+             * @default 0
+             */
+            max_desktop_devices: number;
+            /**
+             * Max New Channels Per Day
+             * @default 0
+             */
+            max_new_channels_per_day: number;
+            /**
+             * Max Shopee Accounts
+             * @default 0
+             */
+            max_shopee_accounts: number;
+            /**
+             * Max Tiktok Channels
+             * @default 0
+             */
+            max_tiktok_channels: number;
+            /**
+             * Publish Total Used
+             * @default 0
+             */
+            publish_total_used: number;
+            /**
+             * Shopee Requests Used
+             * @default 0
+             */
+            shopee_requests_used: number;
+            /**
+             * Shopee Signs Used
+             * @default 0
+             */
+            shopee_signs_used: number;
+            /**
+             * Tiktok Crawls Per Hour
+             * @default 0
+             */
+            tiktok_crawls_per_hour: number;
+            /**
+             * Tiktok Requests Used
+             * @default 0
+             */
+            tiktok_requests_used: number;
+            /**
+             * Usage Date
+             * Format: date
+             */
+            usage_date: string;
         };
         /** AdminWorkspaceUserInfo */
         AdminWorkspaceUserInfo: {
@@ -8882,6 +9237,7 @@ export interface operations {
             query?: {
                 search?: string;
                 status?: string;
+                user_id?: string | null;
                 limit?: number;
                 offset?: number;
             };
@@ -9087,6 +9443,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminUpdateUserPlanResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_customer_shopee_account_detail_api_v3_admin_users__user_id__shopee_accounts__account_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminShopeeAccountFullDetailResponse"];
                 };
             };
             /** @description Validation Error */

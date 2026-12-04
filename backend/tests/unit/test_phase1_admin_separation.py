@@ -390,7 +390,7 @@ async def test_tc_r1_4_alembic_downgrade_001_upgrade_head_backfills_duration_day
     assert p_up.returncode == 0, p_up.stdout
 
     ver = (await migrator_session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-    assert ver == "005_admin_separation_schema"
+    assert ver == "006_admin_workspace_enrichment"
 
     free_row = (
         await migrator_session.execute(

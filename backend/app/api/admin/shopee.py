@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,9 +14,11 @@ from app.models.admin import AdminUser
 from app.schemas.admin import (
     AdminGlobalShopeeAccountsResponse,
     AdminReleaseUidResponse,
+    AdminShopeeAccountFullDetailResponse,
     AdminShopeeUidListResponse,
 )
 from app.services.admin.admin_shopee_analytics_service import (
+    get_admin_shopee_account_detail,
     list_global_shopee_accounts,
     list_shopee_uids,
     release_shopee_uid,
@@ -27,6 +31,7 @@ router = APIRouter(prefix="/api/v3/admin", tags=["admin-shopee"])
 async def get_global_shopee_accounts(
     search: str = Query(default="", max_length=120),
     status: str = Query(default="", max_length=32),
+    user_id: uuid.UUID | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     admin: AdminUser = Depends(get_current_admin),
@@ -37,8 +42,27 @@ async def get_global_shopee_accounts(
         admin=admin,
         search=search,
         status=status,
+        user_id=user_id,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get(
+    "/users/{user_id}/shopee-accounts/{account_id}",
+    response_model=AdminShopeeAccountFullDetailResponse,
+)
+async def get_customer_shopee_account_detail(
+    user_id: uuid.UUID,
+    account_id: uuid.UUID,
+    admin: AdminUser = Depends(get_current_admin),
+    session: AsyncSession = Depends(get_db_session),
+) -> AdminShopeeAccountFullDetailResponse:
+    return await get_admin_shopee_account_detail(
+        session,
+        admin=admin,
+        user_id=user_id,
+        account_id=account_id,
     )
 
 

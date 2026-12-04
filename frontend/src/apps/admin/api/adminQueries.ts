@@ -21,8 +21,14 @@ export type AdminShopeeUidListResponse = components['schemas']['AdminShopeeUidLi
 export type AdminShopeeUidRow = components['schemas']['AdminShopeeUidRow']
 export type AdminReleaseUidResponse = components['schemas']['AdminReleaseUidResponse']
 export type AdminUserWorkspaceResponse = components['schemas']['AdminUserWorkspaceResponse']
+export type AdminWorkspaceUsageOverview = components['schemas']['AdminWorkspaceUsageOverview']
 export type AdminUserShopeeAccountDetail = components['schemas']['AdminUserShopeeAccountDetail']
 export type AdminShopeeRecentVideoItem = components['schemas']['AdminShopeeRecentVideoItem']
+export type AdminShopeeAccountFullDetailResponse =
+  components['schemas']['AdminShopeeAccountFullDetailResponse']
+export type AdminShopeeAccountFullDetail = components['schemas']['AdminShopeeAccountFullDetail']
+export type AdminShopeeAccountNotificationItem =
+  components['schemas']['AdminShopeeAccountNotificationItem']
 export type AdminUserTiktokChannelItem = components['schemas']['AdminUserTiktokChannelItem']
 export type AdminUserDesktopDeviceItem = components['schemas']['AdminUserDesktopDeviceItem']
 export type AdminGlobalShopeeAccountsResponse = components['schemas']['AdminGlobalShopeeAccountsResponse']
@@ -38,8 +44,15 @@ export const ADMIN_QUERY_KEYS = {
   userWorkspaceRoot: ['admin', 'user-workspace'] as const,
   userWorkspace: (userId: string) => ['admin', 'user-workspace', userId] as const,
   shopeeAccountsRoot: ['admin', 'shopee-accounts'] as const,
-  shopeeAccounts: (params: { search?: string; status?: string; limit?: number; offset?: number }) =>
-    ['admin', 'shopee-accounts', params] as const,
+  shopeeAccounts: (params: {
+    search?: string
+    status?: string
+    user_id?: string
+    limit?: number
+    offset?: number
+  }) => ['admin', 'shopee-accounts', params] as const,
+  shopeeAccountDetail: (userId: string, accountId: string) =>
+    ['admin', 'shopee-account-detail', userId, accountId] as const,
   usageRoot: ['admin', 'usage'] as const,
   usage: (params: { date_from?: string; date_to?: string; user_id?: string }) =>
     ['admin', 'usage', params] as const,
@@ -111,7 +124,7 @@ export function useAdminUserWorkspaceQuery(userId: string | null, enabled = true
 }
 
 export function useAdminShopeeAccountsQuery(
-  params: { search?: string; status?: string; limit?: number; offset?: number },
+  params: { search?: string; status?: string; user_id?: string; limit?: number; offset?: number },
   enabled = true
 ) {
   return useQuery<AdminGlobalShopeeAccountsResponse>({
@@ -119,6 +132,21 @@ export function useAdminShopeeAccountsQuery(
     queryFn: () =>
       adminApiRequest<AdminGlobalShopeeAccountsResponse>(`/shopee-accounts${toQueryString(params)}`),
     enabled,
+  })
+}
+
+export function useAdminShopeeAccountDetailQuery(
+  userId: string | null,
+  accountId: string | null,
+  enabled = true
+) {
+  return useQuery<AdminShopeeAccountFullDetailResponse>({
+    queryKey: ADMIN_QUERY_KEYS.shopeeAccountDetail(userId || '', accountId || ''),
+    queryFn: () =>
+      adminApiRequest<AdminShopeeAccountFullDetailResponse>(
+        `/users/${encodeURIComponent(userId || '')}/shopee-accounts/${encodeURIComponent(accountId || '')}`
+      ),
+    enabled: Boolean(userId && accountId) && enabled,
   })
 }
 
@@ -130,6 +158,7 @@ export function useAdminUsageQuery(
     queryKey: ADMIN_QUERY_KEYS.usage(params),
     queryFn: () => adminApiRequest<AdminUsageSummaryResponse>(`/usage${toQueryString(params)}`),
     enabled,
+    refetchInterval: 30_000,
   })
 }
 

@@ -262,7 +262,7 @@ export function PlanFormModal({ mode, plan, saving, onClose, onCreate, onUpdate 
               />
             </label>
             <label className="flex flex-col gap-1 text-[12.5px]">
-              <span>Cooldown quét kênh (giây)</span>
+              <span>Giãn cách quét kênh (giây)</span>
               <input
                 type="number"
                 min={0}
@@ -296,10 +296,10 @@ export function PlanFormModal({ mode, plan, saving, onClose, onCreate, onUpdate 
               checked={isActive}
               onChange={(e) => setIsActive(e.target.checked)}
             />
-            <span>Kích hoạt gói dịch vụ (is_active)</span>
+            <span>Đang mở gói dịch vụ này</span>
           </label>
           <label className="flex flex-col gap-1">
-            <span>Ghi chú Audit (tùy chọn)</span>
+            <span>Lý do thay đổi (tùy chọn)</span>
             <input
               type="text"
               data-testid="admin-plan-reason"

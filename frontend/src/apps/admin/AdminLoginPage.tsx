@@ -40,10 +40,8 @@ export function AdminLoginPage() {
           <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-brand text-white shadow-xs">
             <ShieldCheck className="h-6 w-6" />
           </div>
-          <h1 className="text-[18px] font-bold text-ink">Cổng Quản Trị Hệ Thống</h1>
-          <p className="mt-1 text-[12.5px] text-ink-muted">
-            Shopee Video Studio V3 — Phiên quản trị tách biệt
-          </p>
+          <h1 className="text-[18px] font-bold text-ink">Đăng nhập quản trị</h1>
+          <p className="mt-1 text-[12.5px] text-ink-muted">Shopee Video Studio</p>
         </div>
 
         {loginNotice && (
@@ -107,7 +105,7 @@ export function AdminLoginPage() {
             className="mt-1 flex items-center justify-center gap-2 rounded-lg bg-brand px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-brand-hover disabled:opacity-60"
           >
             {submitting && <LoaderCircle className="h-4 w-4 animate-spin" />}
-            <span>Đăng nhập Quản trị</span>
+            <span>Đăng nhập</span>
           </button>
         </form>
       </div>

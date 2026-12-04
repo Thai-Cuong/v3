@@ -148,7 +148,84 @@ class AdminShopeeRecentVideoItem(BaseModel):
     likes: int
     comments: int
     shares: int
+    create_time: int = 0
     posted_at: datetime | None = None
+
+
+class AdminShopeeAccountNotificationItem(BaseModel):
+    action_id: str
+    action_cate: int = 0
+    action_type: int = 0
+    title: str
+    content: str
+    images: list[str] = Field(default_factory=list)
+    createtime: int = 0
+    is_unread: bool = False
+    url: str = ""
+
+
+class AdminShopeeAccountFullDetail(BaseModel):
+    id: uuid.UUID
+    name: str
+    username: str
+    nickname: str
+    avatar_url: str = ""
+    spc_u: str
+    shop_id: str
+    affiliate_id: str
+    email_masked: str = ""
+    phone_masked: str = ""
+    notes: str = ""
+    enabled: bool = True
+    cookie_status: str
+    cookie_error: str = ""
+    cookie_keys: list[str] = Field(default_factory=list)
+    has_spc_st: bool = False
+    egress_mode: str
+    proxy_status: str = "DIRECT"
+    proxy_ip: str = ""
+    proxy_isp: str = ""
+    proxy_country: str = ""
+    device_profile_name: str = ""
+    device_model: str = ""
+    device_android_id: str = ""
+    can_post_video: bool | None = None
+    can_attach_cart: bool | None = None
+    can_live: bool | None = None
+    affiliate_frozen_reason: str = ""
+    payment_status: str = "UNKNOWN"
+    tax_status: str = "UNKNOWN"
+    tax_code_tin: str = ""
+    bank_account_name: str = ""
+    mcn_status: str = "none"
+    mcn_name: str = ""
+    mcn_fee_rate: float = 0.0
+    mcn_end_at: str = ""
+    mcn_pending: list[dict[str, Any]] = Field(default_factory=list)
+    daily_quota: int = 0
+    published_today: int = 0
+    perf_range: str = "30d"
+    no_cart_policy: str = "inherit"
+    orders_30d: int = 0
+    clicks_30d: int = 0
+    gmv_30d: float = 0.0
+    est_commission_30d: float = 0.0
+    net_commission_30d: float = 0.0
+    channel_video_count: int = 0
+    channel_total_views: int = 0
+    channel_total_likes: int = 0
+    unread_notifications: int = 0
+    last_checked_at: datetime | None = None
+    last_synced_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    videos: list[AdminShopeeRecentVideoItem] = Field(default_factory=list)
+    notifications: list[AdminShopeeAccountNotificationItem] = Field(default_factory=list)
+
+
+class AdminShopeeAccountFullDetailResponse(BaseModel):
+    owner: AdminWorkspaceUserInfo
+    account: AdminShopeeAccountFullDetail
 
 
 class AdminUserShopeeAccountDetail(BaseModel):
@@ -230,9 +307,25 @@ class AdminWorkspaceSummary(BaseModel):
     total_videos_count: int
 
 
+class AdminWorkspaceUsageOverview(BaseModel):
+    usage_date: date
+    tiktok_requests_used: int = 0
+    shopee_requests_used: int = 0
+    shopee_signs_used: int = 0
+    publish_total_used: int = 0
+    daily_api_units_limit: int = 0
+    max_shopee_accounts: int = 0
+    max_tiktok_channels: int = 0
+    max_desktop_devices: int = 0
+    daily_publish_per_account: int = 0
+    max_new_channels_per_day: int = 0
+    tiktok_crawls_per_hour: int = 0
+
+
 class AdminUserWorkspaceResponse(BaseModel):
     user: AdminWorkspaceUserInfo
     summary: AdminWorkspaceSummary
+    usage: AdminWorkspaceUsageOverview | None = None
     shopee_accounts: list[AdminUserShopeeAccountDetail]
     tiktok_channels: list[AdminUserTiktokChannelItem]
     desktop_devices: list[AdminUserDesktopDeviceItem]
