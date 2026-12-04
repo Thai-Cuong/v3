@@ -8,18 +8,18 @@ import {
   resetApiClientState,
   setAccessToken,
   setOnSessionExpired,
-} from '@/api/client'
+} from '@/shared/api/httpClient'
 import type { ShopeeAccountRow } from '@/api/queries/accounts'
 import type { PublishJobResponse } from '@/api/queries/publishing'
-import { createQueryClient } from '@/api/queryClient'
-import AccountFormModal from '@/pages/accounts/AccountFormModal'
-import LibraryPage from '@/pages/LibraryPage'
-import { MatchingCompareModal } from '@/pages/matching/MatchingCompareModal'
-import PublishingPage from '@/pages/PublishingPage'
+import { createQueryClient } from '@/shared/api/queryClient'
+import AccountFormModal from '@/apps/customer/features/accounts/AccountFormModal'
+import LibraryPage from '@/apps/customer/features/library/LibraryPage'
+import { MatchingCompareModal } from '@/apps/customer/features/matching/CompareModal'
+import PublishingPage from '@/apps/customer/features/publishing/PublishingPage'
 import PublishJobDetailSheet, {
   resolvePublishedPostUrl,
-} from '@/pages/publishing/PublishJobDetailSheet'
-import { AuthProvider } from '@/shared/authContext'
+} from '@/apps/customer/features/publishing/JobDetailSheet'
+import { AuthProvider } from '@/apps/customer/shell/CustomerProviders'
 import { DEFAULT_CAPTION_TEMPLATE, DEFAULT_HASHTAGS } from '@/shared/caption'
 import { safeExternalHttpUrl } from '@/shared/url'
 import type { AuthUser, QuotaStatus } from '@/shared/types'

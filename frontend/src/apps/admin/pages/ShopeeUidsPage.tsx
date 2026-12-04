@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { RefreshCw, Search, Unlock } from 'lucide-react'
 import { fmtInt, fmtShortDateTime } from '@/shared/format'
-import { Button, Dialog, StatusText } from '@/components/ui'
+import { Button, Dialog, StatusText } from '@/shared/ui'
 import { useAdminAuth } from '../AdminAuthProvider'
 import { useAdminShopeeUidsQuery, useReleaseShopeeUidMutation } from '../api/adminQueries'
 import { AdminPagination } from '../components/AdminPagination'

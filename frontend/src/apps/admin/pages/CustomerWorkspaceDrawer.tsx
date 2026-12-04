@@ -1,7 +1,7 @@
 import React from 'react'
 import { AlertTriangle, Laptop, Share2, Store, Video } from 'lucide-react'
 import { fmtInt, fmtShortDateTime, fmtVnd } from '@/shared/format'
-import { SideSheet, StatusText } from '@/components/ui'
+import { SideSheet, StatusText } from '@/shared/ui'
 import { useAdminUserWorkspaceQuery } from '../api/adminQueries'
 
 interface Props {

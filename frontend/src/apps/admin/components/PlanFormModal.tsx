@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Button, Dialog } from '@/components/ui'
+import { Button, Dialog } from '@/shared/ui'
 import type {
   AdminCreatePlanRequest,
   AdminUpdatePlanRequest,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { resetApiClientState, setAccessToken } from '@/api/client'
+import { resetApiClientState, setAccessToken } from '@/shared/api/httpClient'
 import { exportSheetJobs } from '@/api/queries/publishing'
 
 describe('Wave 1 P0 — exportSheetJobs anti-replay headers & fresh 401 retry', () => {

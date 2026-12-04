@@ -5,8 +5,8 @@ import ts from 'typescript'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { resetApiClientState } from '@/api/client'
-import { createQueryClient } from '@/api/queryClient'
+import { resetApiClientState } from '@/shared/api/httpClient'
+import { createQueryClient } from '@/shared/api/queryClient'
 import App from '@/App'
 import { AdminAuthProvider } from '@/apps/admin/AdminAuthProvider'
 import { AdminShell } from '@/apps/admin/AdminShell'
@@ -714,6 +714,7 @@ describe('Phase 1 Refactor — Isolated Admin Portal, HTTP Client & AST Boundari
       spec.includes('apps/customer') ||
       spec === '@/api/client' ||
       spec === '@/api/queryClient' ||
+      spec.startsWith('@/shared/api/') ||
       spec.startsWith('@/api/queries/') ||
       spec === '@/shared/authContext' ||
       spec === '@/shared/context' ||
@@ -752,6 +753,17 @@ describe('Phase 1 Refactor — Isolated Admin Portal, HTTP Client & AST Boundari
       }
     }
     expect(customerViolations).toEqual([])
+
+    const sharedToAppViolations: string[] = []
+    for (const file of walkTsFiles(path.join(srcRoot, 'shared'))) {
+      for (const rawSpec of extractAllModuleSpecifiersViaAst(file)) {
+        const spec = normalizeSpec(file, rawSpec)
+        if (spec.includes('apps/customer') || spec.includes('apps/admin')) {
+          sharedToAppViolations.push(`${path.relative(srcRoot, file)} -> ${rawSpec}`)
+        }
+      }
+    }
+    expect(sharedToAppViolations).toEqual([])
 
     expect(fs.existsSync(path.join(srcRoot, 'pages', 'AdminPage.tsx'))).toBe(false)
     expect(fs.existsSync(path.join(srcRoot, 'api', 'queries', 'admin.ts'))).toBe(false)

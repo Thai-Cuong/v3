@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { fetchWSTicket, getAccessToken, refreshSession } from '@/api/client'
+import { fetchWSTicket, getAccessToken, refreshSession } from '@/shared/api/httpClient'
 
 export interface RealtimeEvent<TPayload = Record<string, unknown>> {
   type: string

@@ -1,6 +1,6 @@
 import React from 'react'
 import { fmtInt } from '@/shared/format'
-import { Button } from '@/components/ui'
+import { Button } from '@/shared/ui'
 
 interface Props {
   offset: number

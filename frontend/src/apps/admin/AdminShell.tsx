@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import { cn } from '@/shared/format'
-import { Button, Dialog } from '@/components/ui'
+import { Button, Dialog } from '@/shared/ui'
 import { useAdminAuth, type AdminRoute } from './AdminAuthProvider'
 import { useAdminSystemHealthQuery } from './api/adminQueries'
 import { AuditLogsPage } from './pages/AuditLogsPage'

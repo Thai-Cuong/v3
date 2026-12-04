@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { Activity, RefreshCw } from 'lucide-react'
 import { fmtInt } from '@/shared/format'
-import { Button, StatusText } from '@/components/ui'
+import { Button, StatusText } from '@/shared/ui'
 import { useAdminUsageQuery, type AdminSystemHealthResponse } from '../api/adminQueries'
 
 interface Props {

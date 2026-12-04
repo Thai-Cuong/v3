@@ -1,12 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import {
-  API_BASE,
-  apiRequest,
-  generateRequestId,
-  getAccessToken,
-  normalizeApiError,
-  refreshSession,
-} from '@/api/client'
+import { apiRequest, downloadBlob } from '@/shared/api/httpClient'
 import { AUTH_ME_QUERY_KEY } from '@/api/queries/auth'
 import { SYSTEM_QUERY_KEYS } from '@/api/queries/system'
 import type { components } from '@/api/schema'
@@ -112,73 +105,6 @@ export function createIdempotencyKey(): string {
     return crypto.randomUUID()
   }
   return `pub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
-}
-
-async function downloadAuthenticatedBlob(
-  path: string,
-  options: { method?: 'GET' | 'POST'; body?: unknown; filename: string }
-): Promise<Blob> {
-  const url = path.startsWith(API_BASE) ? path : `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`
-  const method = (options.method ?? 'GET').toUpperCase()
-  const isWriteMethod = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
-  const execute = async (tokenOverride?: string): Promise<Response> => {
-    const headers = new Headers()
-    const token = tokenOverride !== undefined ? tokenOverride : getAccessToken()
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`)
-    }
-    if (isWriteMethod) {
-      // Fresh anti-replay headers on EVERY attempt (including 401 retry) to avoid 409 REPLAY_DETECTED
-      headers.set('X-Request-Id', generateRequestId())
-      headers.set('X-Request-Timestamp', String(Math.floor(Date.now() / 1000)))
-    }
-    let finalBody: BodyInit | undefined
-    if (options.body !== undefined && options.body !== null) {
-      headers.set('Content-Type', 'application/json')
-      finalBody = JSON.stringify(options.body)
-    }
-    return fetch(url, {
-      method,
-      headers,
-      body: finalBody,
-      credentials: 'include',
-    })
-  }
-
-  let resp = await execute()
-  if (resp.status === 401) {
-    const nextToken = await refreshSession()
-    if (nextToken) {
-      resp = await execute(nextToken)
-    }
-  }
-  if (!resp.ok) {
-    let parsed: unknown = null
-    try {
-      const text = await resp.text()
-      parsed = text ? (JSON.parse(text) as unknown) : null
-    } catch {
-      parsed = null
-    }
-    throw normalizeApiError(resp.status, parsed)
-  }
-
-  const blob = await resp.blob()
-  if (typeof window !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-    const objectUrl = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = objectUrl
-    a.download = options.filename
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    window.setTimeout(() => {
-      if (typeof URL.revokeObjectURL === 'function') {
-        URL.revokeObjectURL(objectUrl)
-      }
-    }, 1000)
-  }
-  return blob
 }
 
 export function usePublishingOverview(targetDate?: string, enabled = true) {
@@ -437,7 +363,7 @@ export function useScheduleAllCampaigns() {
 }
 
 export function downloadSheetTemplate(): Promise<Blob> {
-  return downloadAuthenticatedBlob('/publishing/sheets/template', {
+  return downloadBlob('/publishing/sheets/template', {
     method: 'GET',
     filename: 'shopee_video_publish_template.xlsx',
   })
@@ -482,7 +408,7 @@ export function useImportSheet() {
 }
 
 export function exportSheetJobs(payload?: SheetExportRequest): Promise<Blob> {
-  return downloadAuthenticatedBlob('/publishing/sheets/export', {
+  return downloadBlob('/publishing/sheets/export', {
     method: 'POST',
     body: payload ?? {},
     filename: 'shopee_video_publish_export.xlsx',

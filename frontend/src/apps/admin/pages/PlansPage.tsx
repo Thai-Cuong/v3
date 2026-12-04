@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { fmtInt } from '@/shared/format'
-import { Button, Dialog, StatusText } from '@/components/ui'
+import { Button, Dialog, StatusText } from '@/shared/ui'
 import { useAdminAuth } from '../AdminAuthProvider'
 import {
   useAdminPlansQuery,

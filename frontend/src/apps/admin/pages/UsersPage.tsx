@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { AlertTriangle, Eye, Pencil, RefreshCw, Search } from 'lucide-react'
 import { fmtInt, fmtShortDateTime } from '@/shared/format'
-import { Button, StatusText } from '@/components/ui'
+import { Button, StatusText } from '@/shared/ui'
 import { useAdminAuth } from '../AdminAuthProvider'
 import {
   useAdminPlansQuery,

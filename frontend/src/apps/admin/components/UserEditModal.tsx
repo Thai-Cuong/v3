@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { ShieldAlert, ShieldCheck } from 'lucide-react'
-import { Button, Dialog } from '@/components/ui'
+import { Button, Dialog } from '@/shared/ui'
 import type {
   AdminCustomLimitsPayload,
   AdminUpdateUserPlanRequest,

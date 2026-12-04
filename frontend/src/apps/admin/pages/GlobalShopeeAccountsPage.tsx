@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { Eye, RefreshCw, Search } from 'lucide-react'
 import { fmtInt, fmtShortDateTime, fmtVnd } from '@/shared/format'
-import { Button, StatusText } from '@/components/ui'
+import { Button, StatusText } from '@/shared/ui'
 import { useAdminShopeeAccountsQuery } from '../api/adminQueries'
 import { AdminPagination } from '../components/AdminPagination'
 

@@ -1,5 +1,5 @@
 import React from 'react'
-import { Dialog } from '@/components/ui'
+import { Dialog } from '@/shared/ui'
 import type { AdminAuditLogRow } from '../api/adminQueries'
 
 interface Props {

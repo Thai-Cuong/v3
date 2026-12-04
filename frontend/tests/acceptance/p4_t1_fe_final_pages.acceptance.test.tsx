@@ -50,19 +50,19 @@ import React from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { resetApiClientState, setAccessToken } from '@/api/client'
+import { resetApiClientState, setAccessToken } from '@/shared/api/httpClient'
 import { AUTH_ME_QUERY_KEY, type MeResponse } from '@/api/queries/auth'
 import type { PublishJobResponse } from '@/api/queries/publishing'
 import type { SettingSchemaItem } from '@/api/queries/system'
-import { createQueryClient } from '@/api/queryClient'
+import { createQueryClient } from '@/shared/api/queryClient'
 import type { paths } from '@/api/schema'
-import { AppShell } from '@/components/AppShell'
-import { QuotaPlanModal } from '@/components/ShellModals'
-import DashboardPage from '@/pages/DashboardPage'
-import LogsPage from '@/pages/LogsPage'
-import PublishingPage from '@/pages/PublishingPage'
-import SettingsPage from '@/pages/SettingsPage'
-import { AuthProvider, useAuth } from '@/shared/authContext'
+import { AppShell } from '@/apps/customer/shell/CustomerShell'
+import { QuotaPlanModal } from '@/apps/customer/shell/modals'
+import DashboardPage from '@/apps/customer/features/dashboard/DashboardPage'
+import LogsPage from '@/apps/customer/features/logs/LogsPage'
+import PublishingPage from '@/apps/customer/features/publishing/PublishingPage'
+import SettingsPage from '@/apps/customer/features/settings/SettingsPage'
+import { AuthProvider, useAuth } from '@/apps/customer/shell/CustomerProviders'
 import { SHOPEE_CAPTION_MAX_LEN } from '@/shared/caption'
 import type { AuthUser, QuotaStatus } from '@/shared/types'
 
@@ -298,12 +298,19 @@ describe('P4_T1_fe_final_pages R1 Acceptance — Wave 4 Final Pages & Full 9-Pag
     const wave4Files = [
       'src/api/queries/publishing.ts',
       'src/api/queries/system.ts',
-      'src/pages/PublishingPage.tsx',
-      'src/pages/publishing/PublishJobDetailSheet.tsx',
-      'src/pages/publishing/SheetImportTab.tsx',
-      'src/pages/DashboardPage.tsx',
-      'src/pages/LogsPage.tsx',
-      'src/pages/SettingsPage.tsx',
+      'src/apps/customer/features/publishing/PublishingPage.tsx',
+      'src/apps/customer/features/publishing/JobDetailSheet.tsx',
+      'src/apps/customer/features/publishing/SheetImportTab.tsx',
+      'src/apps/customer/features/publishing/JobsTab.tsx',
+      'src/apps/customer/features/publishing/CampaignsTab.tsx',
+      'src/apps/customer/features/publishing/CalendarTab.tsx',
+      'src/apps/customer/features/publishing/CreateJobModal.tsx',
+      'src/apps/customer/features/publishing/CampaignModal.tsx',
+      'src/apps/customer/features/dashboard/DashboardPage.tsx',
+      'src/apps/customer/features/logs/LogsPage.tsx',
+      'src/apps/customer/features/settings/SettingsPage.tsx',
+      'src/apps/customer/features/settings/SettingsFormSections.tsx',
+      'src/apps/customer/features/settings/DiagnosticsPanel.tsx',
     ]
     for (const rel of wave4Files) {
       const src = fs.readFileSync(path.join(feRoot, rel), 'utf-8')

@@ -6,8 +6,8 @@ import {
   resetApiClientState,
   setAccessToken,
   setOnSessionExpired,
-} from '@/api/client'
-import { shouldRetryQuery } from '@/api/queryClient'
+} from '@/shared/api/httpClient'
+import { shouldRetryQuery } from '@/shared/api/queryClient'
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {

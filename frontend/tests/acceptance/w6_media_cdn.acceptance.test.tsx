@@ -30,13 +30,13 @@ import React from 'react'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { resetApiClientState, setAccessToken } from '@/api/client'
+import { resetApiClientState, setAccessToken } from '@/shared/api/httpClient'
 import type { MatchingTableRow } from '@/api/queries/matching'
-import { createQueryClient } from '@/api/queryClient'
-import LibraryPage from '@/pages/LibraryPage'
-import { MatchingSearchModal } from '@/pages/matching/MatchingSearchModal'
-import SettingsPage from '@/pages/SettingsPage'
-import { AuthProvider, useAuth } from '@/shared/authContext'
+import { createQueryClient } from '@/shared/api/queryClient'
+import LibraryPage from '@/apps/customer/features/library/LibraryPage'
+import { MatchingSearchModal } from '@/apps/customer/features/matching/SearchModal'
+import SettingsPage from '@/apps/customer/features/settings/SettingsPage'
+import { AuthProvider, useAuth } from '@/apps/customer/shell/CustomerProviders'
 import type { AuthUser, QuotaStatus } from '@/shared/types'
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -178,9 +178,12 @@ describe('R1 Independent Acceptance — Wave 6 Media Lifecycle & CDN Refresh Fro
       'src/api/queries/matching.ts',
       'src/api/queries/library.ts',
       'src/api/queries/system.ts',
-      'src/pages/matching/MatchingSearchModal.tsx',
-      'src/pages/LibraryPage.tsx',
-      'src/pages/SettingsPage.tsx',
+      'src/apps/customer/features/matching/SearchModal.tsx',
+      'src/apps/customer/features/matching/SearchCandidateCard.tsx',
+      'src/apps/customer/features/library/LibraryPage.tsx',
+      'src/apps/customer/features/library/VideoDetailSheet.tsx',
+      'src/apps/customer/features/settings/SettingsPage.tsx',
+      'src/apps/customer/features/settings/SettingsFormSections.tsx',
     ]
     for (const rel of w6Files) {
       const content = fs.readFileSync(path.join(feRoot, rel), 'utf-8')

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { apiRequest, setAccessToken } from '@/api/client'
+import { apiRequest, setAccessToken } from '@/shared/api/httpClient'
 import type { components } from '@/api/schema'
 
 export type LoginRequest = components['schemas']['LoginRequest']

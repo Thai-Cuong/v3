@@ -50,15 +50,15 @@ import {
   getAccessToken,
   resetApiClientState,
   setAccessToken,
-} from '@/api/client'
-import { createQueryClient } from '@/api/queryClient'
+} from '@/shared/api/httpClient'
+import { createQueryClient } from '@/shared/api/queryClient'
 import type { paths } from '@/api/schema'
-import { AppShell } from '@/components/AppShell'
-import ChannelsPage from '@/pages/ChannelsPage'
-import LibraryPage from '@/pages/LibraryPage'
-import MatchingPage from '@/pages/MatchingPage'
-import StudioPage from '@/pages/StudioPage'
-import { AuthProvider } from '@/shared/authContext'
+import { AppShell } from '@/apps/customer/shell/CustomerShell'
+import ChannelsPage from '@/apps/customer/features/channels/ChannelsPage'
+import LibraryPage from '@/apps/customer/features/library/LibraryPage'
+import MatchingPage from '@/apps/customer/features/matching/MatchingPage'
+import StudioPage from '@/apps/customer/features/studio/StudioPage'
+import { AuthProvider } from '@/apps/customer/shell/CustomerProviders'
 import type { AuthUser, QuotaStatus } from '@/shared/types'
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -245,12 +245,21 @@ describe('P3_T3_fe_p4_p5 R1 Acceptance — Wave 3 Frontend (Channels, Library, M
       'src/api/queries/library.ts',
       'src/api/queries/matching.ts',
       'src/api/queries/studio.ts',
-      'src/pages/ChannelsPage.tsx',
-      'src/pages/LibraryPage.tsx',
-      'src/pages/MatchingPage.tsx',
-      'src/pages/matching/MatchingSearchModal.tsx',
-      'src/pages/matching/MatchingCompareModal.tsx',
-      'src/pages/StudioPage.tsx',
+      'src/apps/customer/features/channels/ChannelsPage.tsx',
+      'src/apps/customer/features/channels/ChannelFormModal.tsx',
+      'src/apps/customer/features/channels/ChannelVideosDrawer.tsx',
+      'src/apps/customer/features/channels/channelColumns.tsx',
+      'src/apps/customer/features/library/LibraryPage.tsx',
+      'src/apps/customer/features/library/LibraryFilterBar.tsx',
+      'src/apps/customer/features/library/QuickRunModal.tsx',
+      'src/apps/customer/features/library/VideoDetailSheet.tsx',
+      'src/apps/customer/features/library/DownloadQueueDrawer.tsx',
+      'src/apps/customer/features/matching/MatchingPage.tsx',
+      'src/apps/customer/features/matching/SearchModal.tsx',
+      'src/apps/customer/features/matching/CompareModal.tsx',
+      'src/apps/customer/features/studio/StudioPage.tsx',
+      'src/apps/customer/features/studio/PresetEditorSheet.tsx',
+      'src/apps/customer/features/studio/ABPreviewModal.tsx',
     ]
     for (const rel of wave3Files) {
       const src = fs.readFileSync(path.join(feRoot, rel), 'utf-8')

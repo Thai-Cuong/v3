@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { apiRequest } from '@/api/client'
+import { apiRequest } from '@/shared/api/httpClient'
 import type { components } from '@/api/schema'
 
 export type HealthCheckResponse = components['schemas']['HealthCheckResponse']

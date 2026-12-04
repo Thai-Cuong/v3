@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { apiRequest } from '@/api/client'
+import { apiRequest } from '@/shared/api/httpClient'
 import { AUTH_ME_QUERY_KEY, type MeResponse } from '@/api/queries/auth'
 import type { components } from '@/api/schema'
 

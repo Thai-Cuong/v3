@@ -1,15 +1,15 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { resetApiClientState } from '@/api/client'
-import { createQueryClient } from '@/api/queryClient'
+import { resetApiClientState } from '@/shared/api/httpClient'
+import { createQueryClient } from '@/shared/api/queryClient'
 import type { QuotaSnapshot, UserProfile } from '@/api/queries/auth'
 import { AdminAuthProvider } from '@/apps/admin/AdminAuthProvider'
 import { AdminShell } from '@/apps/admin/AdminShell'
 import { setAdminAccessToken } from '@/apps/admin/api/adminHttpClient'
 import type { AdminProfile } from '@/apps/admin/api/adminQueries'
-import { AppShell } from '@/components/AppShell'
-import { AuthProvider } from '@/shared/authContext'
+import { AppShell } from '@/apps/customer/shell/CustomerShell'
+import { AuthProvider } from '@/apps/customer/shell/CustomerProviders'
 
 function jsonResp(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {

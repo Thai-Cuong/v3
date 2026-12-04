@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { apiRequest } from '@/api/client'
+import { apiRequest } from '@/shared/api/httpClient'
 import type { components } from '@/api/schema'
 
 export type StudioVideoItem = components['schemas']['StudioVideoItem']

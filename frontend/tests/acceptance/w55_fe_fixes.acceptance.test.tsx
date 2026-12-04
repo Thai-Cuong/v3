@@ -48,20 +48,20 @@ import {
   resetApiClientState,
   setAccessToken,
   setOnSessionExpired,
-} from '@/api/client'
+} from '@/shared/api/httpClient'
 import type { ShopeeAccountRow } from '@/api/queries/accounts'
 import type { PublishJobResponse } from '@/api/queries/publishing'
 import type { SettingSchemaItem } from '@/api/queries/system'
-import { createQueryClient } from '@/api/queryClient'
-import { AppShell } from '@/components/AppShell'
-import AccountsPage from '@/pages/AccountsPage'
-import LibraryPage from '@/pages/LibraryPage'
-import { MatchingCompareModal } from '@/pages/matching/MatchingCompareModal'
-import PublishingPage from '@/pages/PublishingPage'
+import { createQueryClient } from '@/shared/api/queryClient'
+import { AppShell } from '@/apps/customer/shell/CustomerShell'
+import AccountsPage from '@/apps/customer/features/accounts/AccountsPage'
+import LibraryPage from '@/apps/customer/features/library/LibraryPage'
+import { MatchingCompareModal } from '@/apps/customer/features/matching/CompareModal'
+import PublishingPage from '@/apps/customer/features/publishing/PublishingPage'
 import PublishJobDetailSheet, {
   resolvePublishedPostUrl,
-} from '@/pages/publishing/PublishJobDetailSheet'
-import { AuthProvider } from '@/shared/authContext'
+} from '@/apps/customer/features/publishing/JobDetailSheet'
+import { AuthProvider } from '@/apps/customer/shell/CustomerProviders'
 import { DEFAULT_HASHTAGS, SHOPEE_CAPTION_MAX_LEN } from '@/shared/caption'
 import { safeExternalHttpUrl } from '@/shared/format'
 import type { AuthUser, QuotaStatus } from '@/shared/types'
@@ -329,21 +329,21 @@ describe('R1 Independent Acceptance — Wave 5.5 FIX_T4_fe_ui (AUD-012, 018, 029
     }
     expect(rawHrefMatches).toEqual(
       expect.arrayContaining([
-        'components/ui/layout.tsx:safeTikTokOriginUrl',
-        'pages/LibraryPage.tsx:safeOriginUrl',
-        'pages/matching/MatchingCompareModal.tsx:safeOfferLink',
-        'pages/publishing/PublishJobDetailSheet.tsx:safePostUrl',
+        'apps/customer/shell/VideoPreviewModal.tsx:safeTikTokOriginUrl',
+        'apps/customer/features/library/VideoDetailSheet.tsx:safeOriginUrl',
+        'apps/customer/features/matching/CompareModal.tsx:safeOfferLink',
+        'apps/customer/features/publishing/JobDetailSheet.tsx:safePostUrl',
       ])
     )
-    // Every other href in frontend/src must only be internal ShellModals desktop pair/download links
+    // Every other href in frontend/src must only be internal DesktopManagerModal pair/download links
     for (const item of rawHrefMatches) {
       const allowed =
-        item.startsWith('components/ShellModals.tsx:') ||
-        item === 'components/ui/layout.tsx:safeTikTokOriginUrl' ||
-        item === 'pages/LibraryPage.tsx:safeOriginUrl' ||
-        item === 'pages/matching/MatchingCompareModal.tsx:safeOfferLink' ||
-        item === 'pages/matching/MatchingSearchModal.tsx:safeShopeeLink' ||
-        item === 'pages/publishing/PublishJobDetailSheet.tsx:safePostUrl'
+        item.startsWith('apps/customer/shell/modals/DesktopManagerModal.tsx:') ||
+        item === 'apps/customer/shell/VideoPreviewModal.tsx:safeTikTokOriginUrl' ||
+        item === 'apps/customer/features/library/VideoDetailSheet.tsx:safeOriginUrl' ||
+        item === 'apps/customer/features/matching/CompareModal.tsx:safeOfferLink' ||
+        item === 'apps/customer/features/matching/SearchCandidateCard.tsx:safeShopeeLink' ||
+        item === 'apps/customer/features/publishing/JobDetailSheet.tsx:safePostUrl'
       expect(allowed).toBe(true)
     }
 

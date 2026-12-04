@@ -1,9 +1,9 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createQueryClient } from '@/api/queryClient'
-import { AuthProvider } from '@/shared/authContext'
-import { AppShell } from '@/components/AppShell'
+import { createQueryClient } from '@/shared/api/queryClient'
+import { AuthProvider } from '@/apps/customer/shell/CustomerProviders'
+import { AppShell } from '@/apps/customer/shell/CustomerShell'
 import type { AuthUser, QuotaStatus } from '@/shared/types'
 
 const EXPECTED_9_LABELS = [

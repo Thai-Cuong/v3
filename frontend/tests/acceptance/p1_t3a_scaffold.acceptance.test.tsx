@@ -30,10 +30,10 @@ import {
   resetApiClientState,
   setAccessToken,
   setOnSessionExpired,
-} from '@/api/client'
-import { createQueryClient, shouldRetryQuery } from '@/api/queryClient'
-import { AppShell, NAV_ITEMS } from '@/components/AppShell'
-import { AuthProvider } from '@/shared/authContext'
+} from '@/shared/api/httpClient'
+import { createQueryClient, shouldRetryQuery } from '@/shared/api/queryClient'
+import { AppShell, NAV_ITEMS } from '@/apps/customer/shell/CustomerShell'
+import { AuthProvider } from '@/apps/customer/shell/CustomerProviders'
 import { formatShopeeCaption, SHOPEE_CAPTION_MAX_LEN } from '@/shared/caption'
 import {
   buildLocalFrameUrl,
