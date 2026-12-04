@@ -286,7 +286,7 @@ async def test_tc_1_6_admin_rbac_sec_definer_suspend_and_uid_release(
     assert usage_data["total_shopee_requests"] == 1
     assert usage_data["total_shopee_signs"] == 1
 
-    # 4. Admin updates plan under svs_app via admin_update_plan SECURITY DEFINER
+    # 4. Admin updates plan under svs_app via admin_manage_plan SECURITY DEFINER
     plans_before = await async_client.get("/api/v3/admin/plans", headers=admin_headers)
     assert plans_before.status_code == 200
     assert len(plans_before.json()["items"]) == 4

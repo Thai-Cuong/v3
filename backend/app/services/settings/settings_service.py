@@ -141,59 +141,76 @@ class SettingsService:
         session: AsyncSession,
         user_id: uuid.UUID,
         raw_cookie: str,
-    ) -> None:
-        """Store encrypted TikTok fallback cookie without colliding with visible settings revision."""
+    ) -> datetime:
+        """Store encrypted TikTok fallback cookie using canonical `ciphertext_b64` key."""
         clean = raw_cookie.strip()
         now = datetime.now(UTC)
+        value_json: dict[str, Any] = (
+            {"ciphertext_b64": base64.b64encode(encrypt_secret(clean)).decode("ascii")}
+            if clean
+            else {"ciphertext_b64": ""}
+        )
         async with with_tenant_tx(session, user_id):
-            if not clean:
-                await session.execute(
-                    text("DELETE FROM user_settings WHERE user_id = :uid AND key = :k"),
-                    {"uid": user_id, "k": FALLBACK_COOKIE_KEY},
+            stmt = (
+                pg_insert(UserSetting)
+                .values(
+                    user_id=user_id,
+                    key=FALLBACK_COOKIE_KEY,
+                    value_json=value_json,
+                    revision=1,
+                    updated_at=now,
                 )
-            else:
-                b64_blob = base64.b64encode(encrypt_secret(clean)).decode("ascii")
-                stmt = (
-                    pg_insert(UserSetting)
-                    .values(
-                        user_id=user_id,
-                        key=FALLBACK_COOKIE_KEY,
-                        value_json={"b64": b64_blob},
-                        revision=1,
-                        updated_at=now,
-                    )
-                    .on_conflict_do_update(
-                        index_elements=[UserSetting.user_id, UserSetting.key],
-                        set_={"value_json": {"b64": b64_blob}, "updated_at": now},
-                    )
+                .on_conflict_do_update(
+                    index_elements=[UserSetting.user_id, UserSetting.key],
+                    set_={
+                        "value_json": value_json,
+                        "revision": UserSetting.revision + 1,
+                        "updated_at": now,
+                    },
                 )
-                await session.execute(stmt)
+            )
+            await session.execute(stmt)
         if session.in_transaction():
             await session.commit()
+        return now
 
-    async def get_fallback_cookie(self, session: AsyncSession, user_id: uuid.UUID) -> str:
-        async with with_tenant_tx(session, user_id):
-            row = (
-                await session.execute(
-                    select(UserSetting.value_json).where(
-                        UserSetting.user_id == user_id,
-                        UserSetting.key == FALLBACK_COOKIE_KEY,
-                    )
-                )
-            ).scalar_one_or_none()
-        if not row:
-            return ""
+    @staticmethod
+    def decode_fallback_cookie_value(raw_val: Any) -> str:
+        """Decrypt canonical `ciphertext_b64` (with read-only legacy fallback for `b64`/`ciphertext`)."""
         b64_val = ""
-        if isinstance(row, dict):
-            b64_val = str(row.get("b64") or row.get("ciphertext") or "")
-        elif isinstance(row, str):
-            b64_val = row
+        if isinstance(raw_val, dict):
+            b64_val = str(raw_val.get("ciphertext_b64") or raw_val.get("b64") or raw_val.get("ciphertext") or "")
+        elif isinstance(raw_val, str):
+            b64_val = raw_val
         if not b64_val:
             return ""
         try:
             return decrypt_secret(base64.b64decode(b64_val))
         except Exception:
             return ""
+
+    async def get_fallback_cookie_with_meta(
+        self,
+        session: AsyncSession,
+        user_id: uuid.UUID,
+    ) -> tuple[str, datetime | None]:
+        async with with_tenant_tx(session, user_id):
+            row = (
+                await session.execute(
+                    select(UserSetting.value_json, UserSetting.updated_at).where(
+                        UserSetting.user_id == user_id,
+                        UserSetting.key == FALLBACK_COOKIE_KEY,
+                    )
+                )
+            ).one_or_none()
+        if row is None:
+            return "", None
+        raw_val, updated_at = row
+        return self.decode_fallback_cookie_value(raw_val), updated_at
+
+    async def get_fallback_cookie(self, session: AsyncSession, user_id: uuid.UUID) -> str:
+        plaintext, _ = await self.get_fallback_cookie_with_meta(session, user_id)
+        return plaintext
 
 
 settings_service = SettingsService()

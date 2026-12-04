@@ -221,7 +221,7 @@ async def create_verified_user() -> UserFactory:
         plan_code: str = "free",
         plan_expires_at: datetime | None = None,
         is_suspended: bool = False,
-        suspended_reason: str | None = None,
+        suspended_reason: str = "",
         email_verified: bool = True,
     ) -> tuple[User, str, str]:
         actual_email = normalize_email(email or f"user_{uuid.uuid4().hex[:8]}@test.local")

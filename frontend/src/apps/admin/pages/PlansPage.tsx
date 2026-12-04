@@ -1,15 +1,18 @@
 import React, { useState } from 'react'
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { fmtInt } from '@/shared/format'
-import { Button, ConfirmDialog, Dialog, StatusText } from '@/components/ui'
+import { Button, Dialog, StatusText } from '@/components/ui'
 import { useAdminAuth } from '../AdminAuthProvider'
 import {
   useAdminPlansQuery,
   useCreatePlanMutation,
   useDeletePlanMutation,
   useUpdatePlanMutation,
+  type AdminCreatePlanRequest,
+  type AdminUpdatePlanRequest,
   type PlanResponse,
 } from '../api/adminQueries'
+import { PlanFormModal } from '../components/PlanFormModal'
 
 export function PlansPage() {
   const { isSuperAdmin, toast } = useAdminAuth()
@@ -19,98 +22,42 @@ export function PlansPage() {
   const deleteMut = useDeletePlanMutation()
 
   const [modalMode, setModalMode] = useState<'create' | 'edit' | null>(null)
-  const [editingCode, setEditingCode] = useState('')
-  const [code, setCode] = useState('')
-  const [displayName, setDisplayName] = useState('')
-  const [maxShopee, setMaxShopee] = useState('5')
-  const [dailyPub, setDailyPub] = useState('30')
-  const [dailyApi, setDailyApi] = useState('2000')
-  const [maxChannels, setMaxChannels] = useState('30')
-  const [maxDevices, setMaxDevices] = useState('3')
-  const [durationDays, setDurationDays] = useState('30')
-  const [priceVnd, setPriceVnd] = useState('0')
+  const [editingPlan, setEditingPlan] = useState<PlanResponse | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [deleteReason, setDeleteReason] = useState('')
 
-  const openCreate = () => {
-    setModalMode('create')
-    setEditingCode('')
-    setCode('')
-    setDisplayName('')
-    setMaxShopee('5')
-    setDailyPub('30')
-    setDailyApi('2000')
-    setMaxChannels('30')
-    setMaxDevices('3')
-    setDurationDays('30')
-    setPriceVnd('0')
-  }
-
-  const openEdit = (p: PlanResponse) => {
-    setModalMode('edit')
-    setEditingCode(p.code)
-    setCode(p.code)
-    setDisplayName(p.display_name)
-    setMaxShopee(String(p.max_shopee_accounts))
-    setDailyPub(String(p.daily_publish_per_account))
-    setDailyApi(String(p.daily_api_units_limit))
-    setMaxChannels(String(p.max_tiktok_channels))
-    setMaxDevices(String(p.max_desktop_devices))
-    setDurationDays(p.duration_days ? String(p.duration_days) : '')
-    setPriceVnd(String(p.price_vnd_monthly))
-  }
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const handleCreate = async (payload: AdminCreatePlanRequest) => {
     try {
-      const parsedDuration = durationDays.trim() === '' ? null : Number(durationDays)
-      if (modalMode === 'create') {
-        await createMut.mutateAsync({
-          code: code.trim().toLowerCase(),
-          display_name: displayName.trim(),
-          max_shopee_accounts: Number(maxShopee),
-          daily_publish_per_account: Number(dailyPub),
-          daily_api_units_limit: Number(dailyApi),
-          max_tiktok_channels: Number(maxChannels),
-          max_desktop_devices: Number(maxDevices),
-          duration_days: parsedDuration,
-          price_vnd_monthly: Number(priceVnd) || 0,
-          is_active: true,
-          max_new_channels_per_day: 3,
-          tiktok_crawl_cooldown_sec: 180,
-          tiktok_crawls_per_hour: 10,
-          reason: '',
-        })
-        toast('success', `Đã tạo gói dịch vụ ${code.trim()}.`)
-      } else if (modalMode === 'edit') {
-        await updateMut.mutateAsync({
-          code: editingCode,
-          body: {
-            display_name: displayName.trim(),
-            max_shopee_accounts: Number(maxShopee),
-            daily_publish_per_account: Number(dailyPub),
-            daily_api_units_limit: Number(dailyApi),
-            max_tiktok_channels: Number(maxChannels),
-            max_desktop_devices: Number(maxDevices),
-            duration_days: parsedDuration ?? undefined,
-            clear_duration: parsedDuration === null,
-            price_vnd_monthly: Number(priceVnd) || 0,
-            reason: '',
-          },
-        })
-        toast('success', `Đã cập nhật gói dịch vụ ${editingCode}.`)
-      }
+      await createMut.mutateAsync(payload)
+      toast('success', `Đã tạo gói '${payload.code}'.`)
       setModalMode(null)
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : 'Lưu gói thất bại.')
+      toast('error', err instanceof Error ? err.message : 'Tạo gói thất bại.')
     }
   }
 
-  const handleDelete = async () => {
+  const handleUpdate = async (code: string, payload: AdminUpdatePlanRequest) => {
+    try {
+      await updateMut.mutateAsync({ code, body: payload })
+      toast('success', `Đã cập nhật gói '${code}'.`)
+      setModalMode(null)
+      setEditingPlan(null)
+    } catch (err) {
+      toast('error', err instanceof Error ? err.message : 'Cập nhật gói thất bại.')
+    }
+  }
+
+  const handleDelete = async (e: React.FormEvent) => {
+    e.preventDefault()
     if (!deleteTarget) return
     try {
-      await deleteMut.mutateAsync(deleteTarget)
-      toast('success', `Đã xóa gói ${deleteTarget}.`)
+      const res = await deleteMut.mutateAsync({ code: deleteTarget, reason: deleteReason.trim() })
+      toast(
+        'success',
+        `Đã xóa gói '${res.deleted_code}' (chuyển ${res.reassigned_users_count} khách về gói free).`
+      )
       setDeleteTarget(null)
+      setDeleteReason('')
     } catch (err) {
       toast('error', err instanceof Error ? err.message : 'Xóa gói thất bại.')
     }
@@ -139,7 +86,10 @@ export function PlansPage() {
               variant="primary"
               size="sm"
               data-testid="admin-create-plan-btn"
-              onClick={openCreate}
+              onClick={() => {
+                setEditingPlan(null)
+                setModalMode('create')
+              }}
             >
               <Plus className="h-3.5 w-3.5" />
               Tạo gói mới
@@ -155,7 +105,8 @@ export function PlansPage() {
               <th className="px-3.5 py-2.5">Mã / Tên gói</th>
               <th className="px-3.5 py-2.5">Shop / Kênh / PC</th>
               <th className="px-3.5 py-2.5">Bài/ngày · API/ngày</th>
-              <th className="px-3.5 py-2.5">Thời hạn</th>
+              <th className="px-3.5 py-2.5">Fair-Use TikTok</th>
+              <th className="px-3.5 py-2.5">Thời hạn & Trạng thái</th>
               <th className="px-3.5 py-2.5">Khách đang dùng</th>
               <th className="px-3.5 py-2.5 text-right">Thao tác</th>
             </tr>
@@ -176,8 +127,20 @@ export function PlansPage() {
                 <td className="px-3.5 py-2.5">
                   {fmtInt(p.daily_publish_per_account)} bài · {fmtInt(p.daily_api_units_limit)} API
                 </td>
+                <td className="px-3.5 py-2.5 text-[11.5px] text-ink-muted">
+                  <div>+{fmtInt(p.max_new_channels_per_day ?? 3)} kênh/ngày</div>
+                  <div>
+                    Cooldown {fmtInt(p.tiktok_crawl_cooldown_sec ?? 180)}s ·{' '}
+                    {fmtInt(p.tiktok_crawls_per_hour ?? 10)} quét/h
+                  </div>
+                </td>
                 <td className="px-3.5 py-2.5">
-                  {p.duration_days ? `${p.duration_days} ngày` : 'Vĩnh viễn'}
+                  <div className="flex flex-col gap-1">
+                    <span>{p.duration_days ? `${p.duration_days} ngày` : 'Vĩnh viễn'}</span>
+                    <StatusText tone={p.is_active ? 'success' : 'neutral'}>
+                      {p.is_active ? 'Đang mở' : 'Tạm ẩn'}
+                    </StatusText>
+                  </div>
                 </td>
                 <td className="px-3.5 py-2.5">
                   <StatusText tone="info">{fmtInt(p.users_count)} khách</StatusText>
@@ -189,7 +152,10 @@ export function PlansPage() {
                         variant="secondary"
                         size="sm"
                         data-testid={`admin-edit-plan-${p.code}`}
-                        onClick={() => openEdit(p)}
+                        onClick={() => {
+                          setEditingPlan(p)
+                          setModalMode('edit')
+                        }}
                       >
                         <Pencil className="h-3.5 w-3.5" />
                         Sửa
@@ -199,7 +165,10 @@ export function PlansPage() {
                           variant="danger"
                           size="sm"
                           data-testid={`admin-delete-plan-${p.code}`}
-                          onClick={() => setDeleteTarget(p.code)}
+                          onClick={() => {
+                            setDeleteTarget(p.code)
+                            setDeleteReason('')
+                          }}
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                           Xóa
@@ -216,85 +185,47 @@ export function PlansPage() {
         </table>
       </div>
 
-      <Dialog
-        open={modalMode !== null}
-        onOpenChange={(o) => !o && setModalMode(null)}
-        title={modalMode === 'create' ? 'Tạo gói dịch vụ mới' : `Chỉnh sửa gói: ${editingCode}`}
-        size="md"
-      >
-        <form onSubmit={handleSave} className="grid grid-cols-2 gap-3 text-[13px]">
-          <label className="flex flex-col gap-1">
-            <span>Mã gói</span>
-            <input
-              type="text"
-              required
-              disabled={modalMode === 'edit'}
-              value={code}
-              onChange={(e) => setCode(e.target.value)}
-              placeholder="pro_monthly"
-              className="rounded-lg border border-line px-3 py-1.5"
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>Tên hiển thị</span>
-            <input
-              type="text"
-              required
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="Pro 30 ngày"
-              className="rounded-lg border border-line px-3 py-1.5"
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>Tối đa Shop Shopee</span>
-            <input type="number" min={1} required value={maxShopee} onChange={(e) => setMaxShopee(e.target.value)} className="rounded-lg border border-line px-3 py-1.5" />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>Bài đăng/Shop/ngày</span>
-            <input type="number" min={1} required value={dailyPub} onChange={(e) => setDailyPub(e.target.value)} className="rounded-lg border border-line px-3 py-1.5" />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>API Shopee/ngày</span>
-            <input type="number" min={1} required value={dailyApi} onChange={(e) => setDailyApi(e.target.value)} className="rounded-lg border border-line px-3 py-1.5" />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>Tối đa Kênh TikTok</span>
-            <input type="number" min={1} required value={maxChannels} onChange={(e) => setMaxChannels(e.target.value)} className="rounded-lg border border-line px-3 py-1.5" />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>Tối đa Máy tính</span>
-            <input type="number" min={1} required value={maxDevices} onChange={(e) => setMaxDevices(e.target.value)} className="rounded-lg border border-line px-3 py-1.5" />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span>Thời hạn (ngày, trống = vĩnh viễn)</span>
-            <input type="number" min={0} value={durationDays} onChange={(e) => setDurationDays(e.target.value)} className="rounded-lg border border-line px-3 py-1.5" />
-          </label>
-          <label className="col-span-2 flex flex-col gap-1">
-            <span>Giá tháng (VND)</span>
-            <input type="number" min={0} value={priceVnd} onChange={(e) => setPriceVnd(e.target.value)} className="rounded-lg border border-line px-3 py-1.5" />
-          </label>
-          <div className="col-span-2 flex justify-end gap-2 pt-2">
-            <Button variant="secondary" type="button" onClick={() => setModalMode(null)}>
-              Hủy
-            </Button>
-            <Button variant="primary" type="submit" loading={createMut.isPending || updateMut.isPending}>
-              Lưu gói
-            </Button>
-          </div>
-        </form>
-      </Dialog>
+      <PlanFormModal
+        mode={modalMode}
+        plan={editingPlan}
+        saving={createMut.isPending || updateMut.isPending}
+        onClose={() => {
+          setModalMode(null)
+          setEditingPlan(null)
+        }}
+        onCreate={handleCreate}
+        onUpdate={handleUpdate}
+      />
 
-      <ConfirmDialog
+      <Dialog
         open={Boolean(deleteTarget)}
         onOpenChange={(o) => !o && setDeleteTarget(null)}
         title={`Xóa gói '${deleteTarget || ''}'?`}
         description="Toàn bộ khách đang dùng gói này sẽ được chuyển về gói Free mặc định."
-        confirmLabel="Xóa gói"
-        danger
-        loading={deleteMut.isPending}
-        onConfirm={handleDelete}
-      />
+        size="sm"
+      >
+        <form onSubmit={handleDelete} className="flex flex-col gap-3 text-[13px]">
+          <label className="flex flex-col gap-1">
+            <span>Lý do xóa (ghi vào Nhật ký quản trị)</span>
+            <input
+              type="text"
+              data-testid="admin-delete-plan-reason"
+              value={deleteReason}
+              onChange={(e) => setDeleteReason(e.target.value)}
+              placeholder="Ví dụ: Ngừng cung cấp gói cũ"
+              className="rounded-lg border border-line px-3 py-1.5"
+            />
+          </label>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" type="button" onClick={() => setDeleteTarget(null)}>
+              Hủy
+            </Button>
+            <Button variant="danger" type="submit" loading={deleteMut.isPending}>
+              Xóa gói
+            </Button>
+          </div>
+        </form>
+      </Dialog>
     </div>
   )
 }

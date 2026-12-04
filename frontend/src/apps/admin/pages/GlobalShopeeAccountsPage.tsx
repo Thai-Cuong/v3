@@ -1,8 +1,9 @@
 import React, { useState } from 'react'
 import { Eye, RefreshCw, Search } from 'lucide-react'
-import { fmtShortDateTime, fmtInt } from '@/shared/format'
+import { fmtInt, fmtShortDateTime, fmtVnd } from '@/shared/format'
 import { Button, StatusText } from '@/components/ui'
 import { useAdminShopeeAccountsQuery } from '../api/adminQueries'
+import { AdminPagination } from '../components/AdminPagination'
 
 interface Props {
   onInspectWorkspace: (userId: string) => void
@@ -32,6 +33,7 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
             <Search className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-ink-muted" />
             <input
               type="search"
+              data-testid="admin-shopee-accounts-search"
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value)
@@ -67,7 +69,7 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
             <tr className="border-b border-line bg-surface-subtle text-[11.5px] font-semibold text-ink-muted">
               <th className="px-3.5 py-2.5">Shop / SPC_U</th>
               <th className="px-3.5 py-2.5">Chủ sở hữu</th>
-              <th className="px-3.5 py-2.5">Cookie</th>
+              <th className="px-3.5 py-2.5">Cookie & Quyền</th>
               <th className="px-3.5 py-2.5">Hiệu suất 30 ngày</th>
               <th className="px-3.5 py-2.5">Cập nhật</th>
               <th className="px-3.5 py-2.5 text-right">Thao tác</th>
@@ -94,16 +96,31 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
                     <div className="text-[11.5px] text-ink-muted">Gói {r.owner_plan_code}</div>
                   </td>
                   <td className="px-3.5 py-2.5">
-                    <StatusText tone={r.cookie_status === 'LIVE' ? 'success' : 'warning'}>
-                      {r.cookie_status}
-                    </StatusText>
+                    <div className="flex flex-col gap-1">
+                      <StatusText
+                        tone={
+                          r.cookie_status === 'LIVE'
+                            ? 'success'
+                            : r.cookie_status === 'EXPIRED'
+                              ? 'danger'
+                              : 'warning'
+                        }
+                      >
+                        {r.cookie_status}
+                      </StatusText>
+                      <span className="text-[11px] text-ink-muted">
+                        {r.can_post_video === false ? 'Khóa đăng' : 'Đăng OK'} ·{' '}
+                        {r.can_attach_cart === false ? 'Không giỏ' : 'Giỏ OK'}
+                      </span>
+                    </div>
                   </td>
                   <td className="px-3.5 py-2.5">
                     <div>
                       {fmtInt(r.orders_30d)} đơn · {fmtInt(r.clicks_30d)} click
                     </div>
                     <div className="text-[11.5px] text-ink-muted">
-                      Video kênh: {fmtInt(r.channel_video_count)}
+                      GMV {fmtVnd(r.gmv_30d)} · HH {fmtVnd(r.est_commission_30d)} · Video{' '}
+                      {fmtInt(r.channel_video_count)}
                     </div>
                   </td>
                   <td className="px-3.5 py-2.5 text-ink-muted">{fmtShortDateTime(r.updated_at)}</td>
@@ -123,6 +140,14 @@ export function GlobalShopeeAccountsPage({ onInspectWorkspace }: Props) {
           </tbody>
         </table>
       </div>
+
+      <AdminPagination
+        offset={offset}
+        limit={limit}
+        total={total}
+        onChangeOffset={setOffset}
+        testIdPrefix="admin-shopee-accounts"
+      />
     </div>
   )
 }

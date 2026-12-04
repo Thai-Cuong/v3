@@ -40,6 +40,8 @@ export function AdminShell() {
   const [pwModalOpen, setPwModalOpen] = useState(false)
   const [curPw, setCurPw] = useState('')
   const [newPw, setNewPw] = useState('')
+  const [confirmPw, setConfirmPw] = useState('')
+  const [pwError, setPwError] = useState('')
   const [pwSaving, setPwSaving] = useState(false)
 
   const healthQ = useAdminSystemHealthQuery(Boolean(admin))
@@ -47,14 +49,26 @@ export function AdminShell() {
 
   const handleChangePw = async (e: React.FormEvent) => {
     e.preventDefault()
+    setPwError('')
+    if (newPw.length < 8) {
+      setPwError('Mật khẩu mới phải có tối thiểu 8 ký tự.')
+      return
+    }
+    if (newPw !== confirmPw) {
+      setPwError('Xác nhận mật khẩu mới không khớp.')
+      return
+    }
     setPwSaving(true)
     try {
       await changePassword(curPw, newPw)
       setPwModalOpen(false)
       setCurPw('')
       setNewPw('')
+      setConfirmPw('')
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : 'Đổi mật khẩu thất bại.')
+      const msg = err instanceof Error ? err.message : 'Đổi mật khẩu thất bại.'
+      setPwError(msg)
+      toast('error', msg)
     } finally {
       setPwSaving(false)
     }
@@ -102,6 +116,7 @@ export function AdminShell() {
 
           <button
             type="button"
+            data-testid="admin-open-change-password"
             onClick={() => setPwModalOpen(true)}
             className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1.5 text-[12px] font-medium text-ink-secondary hover:bg-surface-subtle"
           >
@@ -170,15 +185,28 @@ export function AdminShell() {
 
       <Dialog
         open={pwModalOpen}
-        onOpenChange={setPwModalOpen}
+        onOpenChange={(open) => {
+          setPwModalOpen(open)
+          if (!open) setPwError('')
+        }}
         title="Đổi mật khẩu quản trị"
         description="Sau khi đổi mật khẩu, toàn bộ phiên quản trị cũ sẽ bị thu hồi."
         size="sm"
       >
         <form onSubmit={handleChangePw} className="flex flex-col gap-3">
+          {pwError && (
+            <div
+              data-testid="admin-change-pw-error"
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12.5px] text-red-700"
+            >
+              {pwError}
+            </div>
+          )}
           <input
             type="password"
             required
+            data-testid="admin-change-pw-current"
             placeholder="Mật khẩu hiện tại"
             value={curPw}
             onChange={(e) => setCurPw(e.target.value)}
@@ -188,16 +216,42 @@ export function AdminShell() {
             type="password"
             required
             minLength={8}
+            data-testid="admin-change-pw-new"
             placeholder="Mật khẩu mới (tối thiểu 8 ký tự)"
             value={newPw}
             onChange={(e) => setNewPw(e.target.value)}
             className="rounded-lg border border-line px-3 py-2 text-[13px]"
           />
+          <input
+            type="password"
+            required
+            minLength={8}
+            data-testid="admin-change-pw-confirm"
+            placeholder="Xác nhận mật khẩu mới"
+            value={confirmPw}
+            onChange={(e) => setConfirmPw(e.target.value)}
+            className="rounded-lg border border-line px-3 py-2 text-[13px]"
+          />
           <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" type="button" onClick={() => setPwModalOpen(false)}>
+            <Button
+              variant="secondary"
+              type="button"
+              onClick={() => {
+                setPwModalOpen(false)
+                setPwError('')
+                setCurPw('')
+                setNewPw('')
+                setConfirmPw('')
+              }}
+            >
               Hủy
             </Button>
-            <Button variant="primary" type="submit" loading={pwSaving}>
+            <Button
+              variant="primary"
+              type="submit"
+              data-testid="admin-change-pw-submit"
+              loading={pwSaving}
+            >
               Cập nhật mật khẩu
             </Button>
           </div>

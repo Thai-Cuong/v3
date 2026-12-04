@@ -1,9 +1,11 @@
 import React, { useState } from 'react'
 import { LoaderCircle, Lock, Mail, ShieldCheck } from 'lucide-react'
+import { fmtShortDateTime } from '@/shared/format'
+import { AdminApiError } from './api/adminHttpClient'
 import { useAdminAuth } from './AdminAuthProvider'
 
 export function AdminLoginPage() {
-  const { login } = useAdminAuth()
+  const { login, loginNotice, clearLoginNotice } = useAdminAuth()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -12,11 +14,17 @@ export function AdminLoginPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setError('')
+    clearLoginNotice()
     setSubmitting(true)
     try {
       await login(email.trim(), password)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Đăng nhập quản trị thất bại.')
+      if (err instanceof AdminApiError && err.code === 'ACCOUNT_LOCKED') {
+        const until = typeof err.details?.locked_until === 'string' ? err.details.locked_until : ''
+        setError(until ? `${err.message} (Mở khóa lúc ${fmtShortDateTime(until)})` : err.message)
+      } else {
+        setError(err instanceof Error ? err.message : 'Đăng nhập quản trị thất bại.')
+      }
     } finally {
       setSubmitting(false)
     }
@@ -37,6 +45,15 @@ export function AdminLoginPage() {
             Shopee Video Studio V3 — Phiên quản trị tách biệt
           </p>
         </div>
+
+        {loginNotice && (
+          <div
+            data-testid="admin-login-notice"
+            className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[12.5px] text-emerald-800"
+          >
+            {loginNotice}
+          </div>
+        )}
 
         {error && (
           <div

@@ -55,7 +55,10 @@ async def get_current_customer(
             message="Token xác thực không hợp lệ.",
         ) from exc
 
+    was_in_tx = session.in_transaction()
     user = await session.get(User, user_id)
+    if not was_in_tx and session.in_transaction():
+        await session.commit()
     if user is None:
         raise AppError(
             status_code=401,
@@ -67,6 +70,12 @@ async def get_current_customer(
             status_code=403,
             code=ErrorCode.ACCOUNT_SUSPENDED,
             message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
+        )
+    if not user.email_verified:
+        raise AppError(
+            status_code=403,
+            code=ErrorCode.EMAIL_NOT_VERIFIED,
+            message="Tài khoản chưa xác nhận email. Vui lòng nhập mã xác nhận để kích hoạt.",
         )
     return user
 
@@ -85,7 +94,10 @@ async def get_current_admin(
             message="Token quản trị không hợp lệ.",
         ) from exc
 
+    was_in_tx = session.in_transaction()
     admin = await session.get(AdminUser, admin_id)
+    if not was_in_tx and session.in_transaction():
+        await session.commit()
     if admin is None or not admin.is_active:
         raise AppError(
             status_code=403,

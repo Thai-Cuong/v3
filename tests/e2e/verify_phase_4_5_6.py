@@ -1155,7 +1155,7 @@ async def run_e2e(args: argparse.Namespace) -> int:
 
             async with httpx.AsyncClient(base_url=api_url, timeout=30.0) as api_hc:
                 admin_jwt = (
-                    await api_hc.post("/api/v3/auth/login", json={"email": admin_email, "password": admin_pass})
+                    await api_hc.post("/api/v3/admin/auth/login", json={"email": admin_email, "password": admin_pass})
                 ).json()["access_token"]
                 user_b_jwt = (
                     await api_hc.post("/api/v3/auth/login", json={"email": user_b_email, "password": user_b_pass})

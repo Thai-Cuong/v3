@@ -422,7 +422,7 @@ async def test_r1_accounts_strict_401_jwt_gate_and_no_device_mutation_routes(
             "sub": str(user_obj.id),
             "email": user_obj.email,
             "aud": "customer",
-            "type": "access",
+            "typ": "access",
             "iat": int((datetime.now(UTC) - timedelta(hours=2)).timestamp()),
             "exp": int((datetime.now(UTC) - timedelta(hours=1)).timestamp()),
         },

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import uuid
 from datetime import UTC, datetime
@@ -10,13 +9,11 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import func, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session, with_tenant_tx
 from app.core.errors import AppError, ErrorCode
 from app.core.quota import quota_guard, vn_today
-from app.core.security import decrypt_secret, encrypt_secret
 from app.core.security_guard import (
     check_crawl_cooldown,
     clear_crawl_cooldown,
@@ -50,6 +47,7 @@ from app.schemas.channels import (
 from app.services.activity_log import log_activity
 from app.services.egress_client import TunnelHubProtocol
 from app.services.realtime_hub import RealtimeHub, get_realtime_hub
+from app.services.settings import FALLBACK_COOKIE_KEY, settings_service
 from app.services.task_tracker import track_task
 from app.services.tiktok_crawler import (
     TiktokCrawlerService,
@@ -62,7 +60,7 @@ from app.services.tunnel_hub import get_tunnel_hub
 
 router = APIRouter(prefix="/api/v3/channels", tags=["channels"])
 
-FALLBACK_COOKIE_SETTING_KEY = "tiktok.fallback_cookie_enc"
+FALLBACK_COOKIE_SETTING_KEY = FALLBACK_COOKIE_KEY
 
 
 def get_crawler_dep(request: Request) -> TiktokCrawlerService:
@@ -108,24 +106,16 @@ def _parse_uuid(raw: str, label: str = "channel_id") -> uuid.UUID:
 
 
 async def load_user_fallback_cookie(session: AsyncSession, user_id: uuid.UUID) -> str:
-    """Load and decrypt AES-256-GCM TikTok fallback cookie from user_settings."""
+    """Load and decrypt AES-256-GCM TikTok fallback cookie via SSOT SettingsService."""
     row = (
         await session.execute(
-            select(UserSetting).where(
+            select(UserSetting.value_json).where(
                 UserSetting.user_id == user_id,
                 UserSetting.key == FALLBACK_COOKIE_SETTING_KEY,
             )
         )
     ).scalar_one_or_none()
-    if row is None or not isinstance(row.value_json, dict):
-        return ""
-    ct_b64 = row.value_json.get("ciphertext_b64")
-    if not isinstance(ct_b64, str) or not ct_b64:
-        return ""
-    try:
-        return decrypt_secret(base64.b64decode(ct_b64))
-    except Exception:
-        return ""
+    return settings_service.decode_fallback_cookie_value(row)
 
 
 async def _load_user_tiktok_defaults(session: AsyncSession, user_id: uuid.UUID) -> tuple[bool, int, int, str]:
@@ -162,14 +152,7 @@ async def _load_user_tiktok_defaults(session: AsyncSession, user_id: uuid.UUID) 
     except (TypeError, ValueError):
         default_video_count = 30
 
-    fallback_cookie = ""
-    raw_enc = kv.get(FALLBACK_COOKIE_SETTING_KEY)
-    if isinstance(raw_enc, dict) and isinstance(raw_enc.get("ciphertext_b64"), str) and raw_enc["ciphertext_b64"]:
-        try:
-            blob = base64.b64decode(raw_enc["ciphertext_b64"])
-            fallback_cookie = decrypt_secret(blob)
-        except Exception:
-            fallback_cookie = ""
+    fallback_cookie = settings_service.decode_fallback_cookie_value(kv.get(FALLBACK_COOKIE_SETTING_KEY))
 
     return only_with_products, min_views, default_video_count, fallback_cookie
 
@@ -331,29 +314,13 @@ async def get_fallback_cookie(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> FallbackCookieResponse:
-    async with with_tenant_tx(session, user.id):
-        row = (
-            await session.execute(
-                select(UserSetting).where(
-                    UserSetting.user_id == user.id,
-                    UserSetting.key == FALLBACK_COOKIE_SETTING_KEY,
-                )
-            )
-        ).scalar_one_or_none()
-    await session.commit()
-
-    if row is None or not isinstance(row.value_json, dict) or not row.value_json.get("ciphertext_b64"):
-        return FallbackCookieResponse(has_cookie=False, preview="", updated_at=None)
-
-    try:
-        plaintext = decrypt_secret(base64.b64decode(str(row.value_json["ciphertext_b64"])))
-    except Exception:
-        return FallbackCookieResponse(has_cookie=False, preview="", updated_at=row.updated_at)
-
+    plaintext, updated_at = await settings_service.get_fallback_cookie_with_meta(session, user.id)
+    if not plaintext.strip():
+        return FallbackCookieResponse(has_cookie=False, preview="", updated_at=updated_at if plaintext else None)
     return FallbackCookieResponse(
-        has_cookie=bool(plaintext.strip()),
+        has_cookie=True,
         preview=mask_cookie_preview(plaintext),
-        updated_at=row.updated_at,
+        updated_at=updated_at,
     )
 
 
@@ -364,34 +331,7 @@ async def put_fallback_cookie(
     session: AsyncSession = Depends(get_db_session),
 ) -> FallbackCookieResponse:
     raw = body.cookie.strip()
-    now = datetime.now(UTC)
-    async with with_tenant_tx(session, user.id):
-        if not raw:
-            value_json: dict[str, Any] = {"ciphertext_b64": ""}
-        else:
-            enc = encrypt_secret(raw)
-            value_json = {"ciphertext_b64": base64.b64encode(enc).decode("ascii")}
-
-        stmt = (
-            pg_insert(UserSetting)
-            .values(
-                user_id=user.id,
-                key=FALLBACK_COOKIE_SETTING_KEY,
-                value_json=value_json,
-                revision=1,
-                updated_at=now,
-            )
-            .on_conflict_do_update(
-                index_elements=["user_id", "key"],
-                set_={
-                    "value_json": value_json,
-                    "revision": UserSetting.revision + 1,
-                    "updated_at": now,
-                },
-            )
-        )
-        await session.execute(stmt)
-    await session.commit()
+    now = await settings_service.set_fallback_cookie(session, user.id, raw)
     await log_activity(
         user.id,
         area="tiktok",

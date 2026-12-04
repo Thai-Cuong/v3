@@ -79,3 +79,14 @@ class StructuredJsonFormatter(logging.Formatter):
         if record.exc_info:
             payload["exc_info"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)
+
+
+def configure_structured_logging(level: int = logging.INFO) -> None:
+    """Attach StructuredJsonFormatter to the root logger idempotently."""
+    root = logging.getLogger()
+    if not any(isinstance(getattr(h, "formatter", None), StructuredJsonFormatter) for h in root.handlers):
+        handler = logging.StreamHandler()
+        handler.setFormatter(StructuredJsonFormatter())
+        root.addHandler(handler)
+    if root.level == logging.NOTSET or root.level > level:
+        root.setLevel(level)

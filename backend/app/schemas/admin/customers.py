@@ -84,7 +84,6 @@ class PlanResponse(BaseModel):
     is_active: bool
     duration_days: int | None = None
     users_count: int = 0
-    extra_limits_json: dict[str, Any] = Field(default_factory=dict)
     fair_use_json: dict[str, Any] = Field(default_factory=dict)
     max_new_channels_per_day: int = 3
     tiktok_crawl_cooldown_sec: int = 180

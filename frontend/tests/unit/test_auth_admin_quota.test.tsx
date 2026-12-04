@@ -411,7 +411,7 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
 
       if (url === '/api/v3/admin/system/health' && method === 'GET') {
         return jsonResp({
-          ok: true,
+          status: 'ok',
           postgres_ok: true,
           redis_queue_ok: true,
           redis_cache_ok: true,
@@ -713,6 +713,7 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
     fireEvent.click(screen.getByTestId(`admin-inspect-workspace-${OPENAPI_USER.id}`))
     const wsDrawer = await screen.findByTestId('admin-workspace-drawer')
     expect(await within(wsDrawer).findByText('Shop VIP Gia Dụng')).toBeInTheDocument()
+    expect(within(wsDrawer).getByText('Review nồi chiên không dầu')).toBeInTheDocument()
     expect(within(wsDrawer).getByText('@reviewgiadung')).toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'Escape' })
 
@@ -720,21 +721,28 @@ describe('P1_T3b Auth, Quota Modal & AdminPage', () => {
     fireEvent.click(screen.getByTestId('admin-nav-shopee-accounts'))
     expect(await screen.findByText('Shop VIP Gia Dụng')).toBeInTheDocument()
 
-    // 3. Usage
+    // 3. Usage (clean Vietnamese columns, zero raw technical strings)
     fireEvent.click(screen.getByTestId('admin-nav-usage'))
     await waitFor(() => {
       expect(screen.getByText(OPENAPI_USER.email)).toBeInTheDocument()
     })
+    expect(screen.getByText(/check live \(8\)/i)).toBeInTheDocument()
     expect(screen.queryByText(/shopee:check_live/i)).toBeNull()
 
-    // 4. Plans -> edit vip1 & save
+    // 4. Plans -> edit vip1 daily_api=250 & save
     fireEvent.click(screen.getByTestId('admin-nav-plans'))
     fireEvent.click(await screen.findByTestId('admin-edit-plan-vip1'))
-    const planDialog = await screen.findByRole('dialog')
-    fireEvent.click(within(planDialog).getByRole('button', { name: 'Lưu gói' }))
+    const planModal = await screen.findByTestId('admin-plan-modal')
+    fireEvent.change(within(planModal).getByTestId('admin-plan-daily-api'), { target: { value: '250' } })
+    fireEvent.click(within(planModal).getByTestId('admin-plan-save'))
     await waitFor(() => {
       expect(
-        calls.some((c) => c.method === 'PATCH' && c.url === '/api/v3/admin/plans/vip1')
+        calls.some(
+          (c) =>
+            c.method === 'PATCH' &&
+            c.url === '/api/v3/admin/plans/vip1' &&
+            (c.body as Record<string, unknown>)?.daily_api_units_limit === 250
+        )
       ).toBe(true)
     })
 

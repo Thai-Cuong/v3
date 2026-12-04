@@ -12,12 +12,12 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select, update
 
 from app.core.config import Settings, get_settings
-from app.core.constants import ADMIN_ROLE_OPERATOR, ADMIN_ROLE_SUPER, VALID_ADMIN_ROLES
+from app.core.constants import ADMIN_ROLE_OPERATOR, ADMIN_ROLE_SUPER, AUDIT_TARGET_ADMIN, VALID_ADMIN_ROLES
 from app.core.database import close_db, get_session_factory, init_db
 from app.core.redis_client import close_redis, init_redis
 from app.core.security import hash_password, normalize_email
 from app.core.security_guard import revoke_all_admin_tokens
-from app.models.admin import AdminSession, AdminUser
+from app.models.admin import AdminAuditLog, AdminSession, AdminUser
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,11 @@ async def bootstrap_admin_if_configured(settings: Settings | None = None) -> Adm
             await session.execute(select(AdminUser).where(AdminUser.email == email))
         ).scalar_one_or_none()
         if existing is not None:
+            if not existing.is_active:
+                logger.warning(
+                    "Bootstrap admin email '%s' exists but is INACTIVE while 0 active admins exist — run CLI to create or reactivate an admin.",
+                    email,
+                )
             return existing
 
         admin = AdminUser(
@@ -100,6 +105,18 @@ async def create_admin_account(
             is_active=True,
         )
         session.add(admin)
+        await session.flush()
+        session.add(
+            AdminAuditLog(
+                admin_id=None,
+                action="cli.admin.create",
+                target_type=AUDIT_TARGET_ADMIN,
+                target_id=str(admin.id),
+                after_json={"email": admin.email, "role": admin.role, "is_active": admin.is_active},
+                reason="Created via CLI",
+                ip_address="cli",
+            )
+        )
         await session.commit()
         await session.refresh(admin)
         return admin
@@ -112,7 +129,7 @@ async def reset_admin_password(*, email: str, password: str) -> AdminUser:
     factory = get_session_factory()
     async with factory() as session:
         admin = (
-            await session.execute(select(AdminUser).where(AdminUser.email == norm_email))
+            await session.execute(select(AdminUser).where(AdminUser.email == norm_email).with_for_update())
         ).scalar_one_or_none()
         if admin is None:
             raise ValueError(f"Không tìm thấy admin '{norm_email}'.")
@@ -124,6 +141,16 @@ async def reset_admin_password(*, email: str, password: str) -> AdminUser:
             update(AdminSession)
             .where(AdminSession.admin_id == admin.id, AdminSession.revoked_at.is_(None))
             .values(revoked_at=now, rotated_at=None)
+        )
+        session.add(
+            AdminAuditLog(
+                admin_id=None,
+                action="cli.admin.reset_password",
+                target_type=AUDIT_TARGET_ADMIN,
+                target_id=str(admin.id),
+                reason="Password reset via CLI",
+                ip_address="cli",
+            )
         )
         await session.commit()
         await session.refresh(admin)
@@ -140,16 +167,41 @@ async def disable_admin_account(*, email: str) -> AdminUser:
     factory = get_session_factory()
     async with factory() as session:
         admin = (
-            await session.execute(select(AdminUser).where(AdminUser.email == norm_email))
+            await session.execute(select(AdminUser).where(AdminUser.email == norm_email).with_for_update())
         ).scalar_one_or_none()
         if admin is None:
             raise ValueError(f"Không tìm thấy admin '{norm_email}'.")
+        if admin.role == ADMIN_ROLE_SUPER and admin.is_active:
+            active_supers = list(
+                (
+                    await session.execute(
+                        select(AdminUser.id)
+                        .where(AdminUser.role == ADMIN_ROLE_SUPER, AdminUser.is_active.is_(True))
+                        .order_by(AdminUser.id)
+                        .with_for_update()
+                    )
+                ).scalars().all()
+            )
+            if len(active_supers) <= 1:
+                raise ValueError("Không thể vô hiệu hóa Super Admin duy nhất còn lại.")
         admin.is_active = False
         admin.updated_at = now
         await session.execute(
             update(AdminSession)
             .where(AdminSession.admin_id == admin.id, AdminSession.revoked_at.is_(None))
             .values(revoked_at=now, rotated_at=None)
+        )
+        session.add(
+            AdminAuditLog(
+                admin_id=None,
+                action="cli.admin.disable",
+                target_type=AUDIT_TARGET_ADMIN,
+                target_id=str(admin.id),
+                before_json={"is_active": True},
+                after_json={"is_active": False},
+                reason="Disabled via CLI",
+                ip_address="cli",
+            )
         )
         await session.commit()
         await session.refresh(admin)

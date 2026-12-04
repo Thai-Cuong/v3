@@ -547,6 +547,20 @@ async def _login_api_token(api_port: int, email: str, password: str) -> str:
         return tok
 
 
+async def _login_admin_api_token(api_port: int, email: str, password: str) -> str:
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        r = await client.post(
+            f"http://127.0.0.1:{api_port}/api/v3/admin/auth/login",
+            json={"email": email, "password": password},
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"Admin API login failed for {email}: {r.status_code} {r.text}")
+        tok = str(r.json().get("access_token") or "")
+        if not tok:
+            raise RuntimeError(f"Empty admin access_token for {email}")
+        return tok
+
+
 async def _query_pg_usage_and_job_state(
     pg_dsn_mig: str,
     user_email: str,
@@ -672,7 +686,6 @@ async def _register_verify_login_ui(
     *,
     recorder: NetworkAndConsoleRecorder | None = None,
     capture_auth_shot: Path | None = None,
-    promote_admin_before_login: bool = False,
 ) -> None:
     async def _boot_login_view() -> None:
         await page.goto(base_url, wait_until="domcontentloaded")
@@ -702,8 +715,6 @@ async def _register_verify_login_ui(
     await page.get_by_test_id("verify-submit").click()
 
     await page.get_by_test_id("login-submit").wait_for(state="visible", timeout=15000)
-    if promote_admin_before_login:
-        await _ensure_admin_user(pg_dsn_mig, email, password, name=name)
     await page.get_by_test_id("login-email").fill(email)
     await page.get_by_test_id("login-password").fill(password)
     await page.get_by_test_id("login-submit").click()
@@ -1256,45 +1267,47 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     )
                     screenshots.append("00_auth_login.png")
 
-                    # Verify non-admin sees NO Quản trị button and `/admin` falls back safely with 0 admin API calls
+                    # Verify non-admin sees NO Quản trị button and `/admin` routes to isolated Admin login (0 customer leak)
                     nav_btns = page.locator('aside[aria-label="Điều hướng chính"] nav button')
                     nav_labels_user = [
                         (await nav_btns.nth(i).inner_text()).strip()
                         for i in range(await nav_btns.count())
                     ]
                     assert nav_labels_user == SIDEBAR_9_LABELS, f"User nav labels mismatch: {nav_labels_user}"
-                    await page.goto(f"{vite_url}/admin", wait_until="domcontentloaded")
+                    assert not any("/api/v3/admin" in ev["path"] for ev in recorder.network_events), (
+                        "Customer shell triggered /api/v3/admin request"
+                    )
+                    with recorder.allow_http_status(401, expected_url_substr="/api/v3/admin/auth/refresh"):
+                        await page.goto(f"{vite_url}/admin", wait_until="domcontentloaded")
+                        await page.get_by_test_id("admin-login-page").wait_for(state="visible", timeout=10000)
+                        await page.wait_for_timeout(300)
+                    await page.goto(vite_url, wait_until="domcontentloaded")
                     await page.get_by_role("heading", name="Tổng quan", exact=True).wait_for(
                         state="visible", timeout=10000
                     )
-                    assert not any("/api/v3/admin" in ev["path"] for ev in recorder.network_events), (
-                        "Non-admin triggered /api/v3/admin request"
-                    )
 
-                    # Register & promote Admin in ctx_adm BEFORE login so JWT carries role=admin
+                    # Seed isolated super_admin in admin_users & sign in at /admin/login in ctx_adm
                     await recorder.reset_burst_window()
-                    await _register_verify_login_ui(
-                        page_adm,
-                        vite_url,
-                        pg_mig_asyncpg,
-                        "Admin R2",
-                        admin_email,
-                        admin_pw,
-                        recorder=recorder,
-                        promote_admin_before_login=True,
-                    )
-                    await page_adm.goto(f"{vite_url}/admin", wait_until="domcontentloaded")
-                    await page_adm.get_by_test_id("admin-page").wait_for(state="visible", timeout=15000)
+                    await _ensure_admin_user(pg_mig_asyncpg, admin_email, admin_pw, name="Admin R2")
+                    with recorder.allow_http_status(401, expected_url_substr="/api/v3/admin/auth/refresh"):
+                        await page_adm.goto(f"{vite_url}/admin/login", wait_until="domcontentloaded")
+                        await page_adm.get_by_test_id("admin-login-submit").wait_for(state="visible", timeout=20000)
+                        await page_adm.wait_for_timeout(300)
+                    await page_adm.get_by_test_id("admin-login-email").fill(admin_email)
+                    await page_adm.get_by_test_id("admin-login-password").fill(admin_pw)
+                    await page_adm.get_by_test_id("admin-login-submit").click()
+                    await page_adm.get_by_test_id("admin-portal-shell").wait_for(state="visible", timeout=15000)
+                    await page_adm.get_by_test_id("admin-users-page").wait_for(state="visible", timeout=15000)
 
                     # Locate user row & upgrade plan to vip2
                     await page_adm.get_by_test_id("admin-users-search").fill(user_email)
                     await page_adm.wait_for_timeout(500)
-                    edit_btn = page_adm.locator('[data-testid^="admin-user-edit-"]').first
+                    edit_btn = page_adm.locator('[data-testid^="admin-edit-user-"]').first
                     await edit_btn.click()
                     await page_adm.get_by_test_id("admin-user-modal").wait_for(state="visible")
                     await page_adm.get_by_test_id("admin-user-plan-select").select_option("vip2")
-                    await page_adm.get_by_test_id("admin-user-clear-expiry").click()
-                    await page_adm.get_by_test_id("admin-user-save").click()
+                    await page_adm.get_by_test_id("admin-user-clear-expiry").check()
+                    await page_adm.get_by_test_id("admin-edit-user-save").click()
                     await page_adm.get_by_test_id("admin-user-modal").wait_for(state="hidden", timeout=10000)
 
                     # Reload user session Quota Modal -> verify VIP 2
@@ -1872,7 +1885,7 @@ async def run_e2e(args: argparse.Namespace) -> int:
                             )
                         ).json()
                         q_snap = me_snap.get("quota") or {}
-                        adm_tok = await _login_api_token(args.api_port, admin_email, admin_pw)
+                        adm_tok = await _login_admin_api_token(args.api_port, admin_email, admin_pw)
                         adm_usage = (
                             await api_client.get(
                                 f"http://127.0.0.1:{args.api_port}/api/v3/admin/usage",
@@ -2048,11 +2061,12 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     await _click_nav(page, "Tổng quan")
                     await page.wait_for_timeout(350)
 
-                    # Admin 4 tabs sweep in ctx_adm
+                    # Admin Portal tabs sweep in ctx_adm
                     await recorder.reset_burst_window()
-                    await page_adm.goto(f"{vite_url}/admin", wait_until="domcontentloaded")
-                    for adm_tab in ("users", "usage", "plans", "uids"):
-                        await page_adm.get_by_test_id(f"admin-tab-{adm_tab}").click()
+                    await page_adm.goto(f"{vite_url}/admin/users", wait_until="domcontentloaded")
+                    await page_adm.get_by_test_id("admin-portal-shell").wait_for(state="visible", timeout=15000)
+                    for adm_tab in ("users", "shopee-accounts", "usage", "plans", "uids", "audit-logs"):
+                        await page_adm.get_by_test_id(f"admin-nav-{adm_tab}").click()
                         await page_adm.wait_for_timeout(250)
                     await _save_shot(page_adm, shots_dir, "16_admin_panel.png", screenshots, brain_dir)
 

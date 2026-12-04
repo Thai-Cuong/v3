@@ -329,7 +329,7 @@ describe('Wave 8 Frontend — Security Anti-Replay, TikTok Embed Preview, Shopee
 
       if (url === '/api/v3/admin/system/health' && method === 'GET') {
         return jsonResp({
-          ok: true,
+          status: 'ok',
           postgres_ok: true,
           redis_queue_ok: true,
           redis_cache_ok: true,
@@ -390,7 +390,15 @@ describe('Wave 8 Frontend — Security Anti-Replay, TikTok Embed Preview, Shopee
         if (body?.clear_custom_limits) {
           userCustomLimits = {}
         } else if (body?.custom_limits) {
-          userCustomLimits = { ...userCustomLimits, ...body.custom_limits }
+          const next = { ...userCustomLimits }
+          for (const [k, v] of Object.entries(body.custom_limits as Record<string, number | null>)) {
+            if (v === null) {
+              delete next[k]
+            } else {
+              next[k] = v
+            }
+          }
+          userCustomLimits = next
         }
         return jsonResp({
           user: { ...ADMIN_USER, id: userId, email: 'khach-vip@svs.local', plan_code: body?.plan_code || 'vip1' },
@@ -411,17 +419,26 @@ describe('Wave 8 Frontend — Security Anti-Replay, TikTok Embed Preview, Shopee
       </QueryClientProvider>
     )
 
-    // 1. User table displays abuse flag text
+    // 1. User table shows BOTH "Giới hạn riêng" & "Bất thường" badges with full tooltip
     await screen.findByText('khach-vip@svs.local')
-    expect(screen.getByText(/65 lượt/)).toBeInTheDocument()
+    expect(screen.getByTestId(`admin-user-custom-badge-${userId}`)).toHaveTextContent('Giới hạn riêng')
+    const abuseBadge = screen.getByTestId(`admin-user-abuse-badge-${userId}`)
+    expect(abuseBadge).toHaveTextContent('Bất thường')
+    expect(abuseBadge.getAttribute('title')).toContain('65 lượt')
 
-    // 2. Switch to Plans -> create new plan -> verify POST /admin/plans
+    // 2. Switch to Plans -> create new plan -> verify 2 sections & ALL 3 Fair-Use fields submitted!
     fireEvent.click(screen.getByTestId('admin-nav-plans'))
     fireEvent.click(await screen.findByTestId('admin-create-plan-btn'))
-    const planDialog = await screen.findByRole('dialog')
-    fireEvent.change(within(planDialog).getByPlaceholderText('pro_monthly'), { target: { value: 'agency_pro' } })
-    fireEvent.change(within(planDialog).getByPlaceholderText('Pro 30 ngày'), { target: { value: 'Agency Pro' } })
-    fireEvent.click(within(planDialog).getByRole('button', { name: 'Lưu gói' }))
+    const planModal = await screen.findByTestId('admin-plan-modal')
+    expect(within(planModal).getByText('Thông số gói')).toBeInTheDocument()
+    expect(within(planModal).getByText('Giới hạn quét TikTok')).toBeInTheDocument()
+
+    fireEvent.change(within(planModal).getByTestId('admin-plan-code'), { target: { value: 'agency_pro' } })
+    fireEvent.change(within(planModal).getByTestId('admin-plan-display-name'), { target: { value: 'Agency Pro' } })
+    fireEvent.change(within(planModal).getByTestId('admin-plan-max-new-channels'), { target: { value: '80' } })
+    fireEvent.change(within(planModal).getByTestId('admin-plan-crawl-cooldown'), { target: { value: '30' } })
+    fireEvent.change(within(planModal).getByTestId('admin-plan-crawls-per-hour'), { target: { value: '120' } })
+    fireEvent.click(within(planModal).getByTestId('admin-plan-save'))
 
     await waitFor(() => {
       expect(calls.some((c) => c.method === 'POST' && c.url === '/api/v3/admin/plans')).toBe(true)
@@ -430,23 +447,30 @@ describe('Wave 8 Frontend — Security Anti-Replay, TikTok Embed Preview, Shopee
     expect(createCall.body).toMatchObject({
       code: 'agency_pro',
       display_name: 'Agency Pro',
+      max_new_channels_per_day: 80,
+      tiktok_crawl_cooldown_sec: 30,
+      tiktok_crawls_per_hour: 120,
     })
 
-    // 3. Switch back to Users -> open modal -> set cooldown override = 0 -> save
+    // 3. Switch back to Users -> dynamic dropdown includes "Agency Pro" -> update max_accounts + cooldown=0 + clear single daily_api
     fireEvent.click(screen.getByTestId('admin-nav-users'))
     fireEvent.click(await screen.findByTestId(`admin-edit-user-${userId}`))
-    const userDialog = await screen.findByRole('dialog')
-    expect(within(userDialog).getByRole('combobox')).toHaveTextContent('Agency Pro')
-    const cooldownInput = within(userDialog).getByLabelText(/Override Cooldown TikTok/i)
-    fireEvent.change(cooldownInput, { target: { value: '0' } })
-    fireEvent.click(within(userDialog).getByTestId('admin-edit-user-save'))
+    const userModal = await screen.findByTestId('admin-user-modal')
+    expect(within(userModal).getByTestId('admin-user-plan-select')).toHaveTextContent('Agency Pro')
+    expect(within(userModal).getByTestId('admin-user-custom-limits-panel')).toBeInTheDocument()
+
+    fireEvent.change(within(userModal).getByTestId('admin-user-custom-max-accounts'), { target: { value: '12' } })
+    fireEvent.change(within(userModal).getByTestId('admin-user-custom-cooldown'), { target: { value: '0' } })
+    fireEvent.change(within(userModal).getByTestId('admin-user-custom-daily-api'), { target: { value: '' } })
+    fireEvent.click(within(userModal).getByTestId('admin-edit-user-save'))
 
     await waitFor(() => {
       expect(calls.some((c) => c.method === 'PATCH' && c.url === `/api/v3/admin/users/${userId}/plan`)).toBe(true)
     })
     const patchCall = calls.find((c) => c.method === 'PATCH' && c.url === `/api/v3/admin/users/${userId}/plan`)!
-    expect((patchCall.body as Record<string, unknown>).custom_limits).toMatchObject({
-      daily_api_units_limit: 500,
+    expect((patchCall.body as Record<string, unknown>).custom_limits).toEqual({
+      max_shopee_accounts: 12,
+      daily_api_units_limit: null,
       tiktok_crawl_cooldown_sec: 0,
     })
     setAdminAccessToken('')

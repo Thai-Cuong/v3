@@ -23,6 +23,7 @@ from app.core.database import (
     init_db,
 )
 from app.core.errors import AppError, ErrorCode, RequestIdMiddleware, register_exception_handlers
+from app.core.logging import configure_structured_logging
 from app.core.redis_client import close_redis, init_redis
 from app.core.security_guard import SecurityGuardMiddleware
 from app.routers import (
@@ -121,6 +122,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def create_app() -> FastAPI:
+    configure_structured_logging()
     settings = get_settings()
     application = FastAPI(
         title="Shopee Video Studio V3 API",

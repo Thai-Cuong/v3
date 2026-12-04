@@ -175,11 +175,15 @@ export function useUpdatePlanMutation() {
 
 export function useDeletePlanMutation() {
   const qc = useQueryClient()
-  return useMutation<AdminDeletePlanResponse, Error, string>({
-    mutationFn: (code) =>
-      adminApiRequest<AdminDeletePlanResponse>(`/plans/${encodeURIComponent(code)}`, {
-        method: 'DELETE',
-      }),
+  return useMutation<AdminDeletePlanResponse, Error, { code: string; reason?: string } | string>({
+    mutationFn: (arg) => {
+      const code = typeof arg === 'string' ? arg : arg.code
+      const reason = typeof arg === 'string' ? '' : arg.reason || ''
+      return adminApiRequest<AdminDeletePlanResponse>(
+        `/plans/${encodeURIComponent(code)}${toQueryString({ reason })}`,
+        { method: 'DELETE' }
+      )
+    },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ADMIN_QUERY_KEYS.plans })
       void qc.invalidateQueries({ queryKey: ADMIN_QUERY_KEYS.usersRoot })

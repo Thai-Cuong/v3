@@ -178,7 +178,10 @@ export async function adminApiRequest<T = unknown>(
   const { body, skipAuthRefresh = false, headers: rawHeaders, ...rest } = options
   const url = buildAdminUrl(path)
   const method = String(rest.method || 'GET').toUpperCase()
-  const isAuthEndpoint = url.endsWith('/auth/refresh') || url.endsWith('/auth/login')
+  const isAuthEndpoint =
+    url.endsWith('/auth/refresh') ||
+    url.endsWith('/auth/login') ||
+    url.endsWith('/auth/change-password')
   const isWrite = WRITE_METHODS.has(method)
 
   const execute = async (tokenOverride?: string, isRetry = false): Promise<Response> => {

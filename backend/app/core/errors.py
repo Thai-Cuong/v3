@@ -58,12 +58,14 @@ class AppError(Exception):
         code: str,
         message: str,
         details: dict[str, Any] | None = None,
+        clear_cookies: list[tuple[str, str]] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details or {}
+        self.clear_cookies: list[tuple[str, str]] = list(clear_cookies or [])
 
 
 def get_request_id(request: Request) -> str:
@@ -106,7 +108,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
-        return JSONResponse(
+        resp = JSONResponse(
             status_code=exc.status_code,
             content=build_error_payload(
                 code=exc.code,
@@ -115,6 +117,19 @@ def register_exception_handlers(app: FastAPI) -> None:
                 request_id=get_request_id(request),
             ),
         )
+        if exc.clear_cookies:
+            from app.core.config import get_settings
+
+            cfg = get_settings()
+            for cookie_name, cookie_path in exc.clear_cookies:
+                resp.delete_cookie(
+                    key=cookie_name,
+                    path=cookie_path,
+                    httponly=True,
+                    secure=not cfg.is_local,
+                    samesite="lax",
+                )
+        return resp
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:

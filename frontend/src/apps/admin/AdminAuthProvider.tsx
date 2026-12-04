@@ -46,6 +46,8 @@ interface AdminAuthContextValue {
   booting: boolean
   isSuperAdmin: boolean
   route: AdminRoute
+  loginNotice: string
+  clearLoginNotice: () => void
   navigate: (next: AdminRoute) => void
   login: (email: string, password: string) => Promise<void>
   logout: () => Promise<void>
@@ -76,7 +78,10 @@ export function AdminAuthProvider({
   const [route, setRoute] = useState<AdminRoute>(
     () => initialRoute ?? adminRouteFromPath(window.location.pathname)
   )
+  const [loginNotice, setLoginNotice] = useState('')
   const [toasts, setToasts] = useState<AdminToast[]>([])
+
+  const clearLoginNotice = useCallback(() => setLoginNotice(''), [])
 
   const toast = useCallback((kind: AdminToast['kind'], message: string) => {
     const id = `adm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
@@ -128,14 +133,27 @@ export function AdminAuthProvider({
         if (!active) return
         if (!token) {
           setAdmin(null)
+          if (window.location.pathname !== '/admin/login') {
+            window.history.replaceState(null, '', '/admin/login')
+          }
           return
         }
         const me = await adminApiRequest<AdminMeResponse>('/auth/me')
         if (!active) return
         setAdmin(me.admin)
+        const cleanPath = window.location.pathname.replace(/\/+$/, '').toLowerCase()
+        if (cleanPath === '/admin' || cleanPath === '/admin/login') {
+          window.history.replaceState(null, '', '/admin/users')
+          setRoute('users')
+        } else {
+          setRoute(adminRouteFromPath(window.location.pathname))
+        }
       } catch {
         if (!active) return
         setAdmin(null)
+        if (window.location.pathname !== '/admin/login') {
+          window.history.replaceState(null, '', '/admin/login')
+        }
       } finally {
         if (active) setBooting(false)
       }
@@ -154,7 +172,9 @@ export function AdminAuthProvider({
       })
       setAdminAccessToken(res.access_token)
       setAdmin(res.admin)
-      if (window.location.pathname === '/admin/login' || window.location.pathname === '/admin') {
+      setLoginNotice('')
+      const cleanPath = window.location.pathname.replace(/\/+$/, '').toLowerCase()
+      if (cleanPath === '/admin' || cleanPath === '/admin/login') {
         window.history.replaceState(null, '', '/admin/users')
         setRoute('users')
       }
@@ -179,9 +199,11 @@ export function AdminAuthProvider({
       await adminApiRequest('/auth/change-password', {
         method: 'POST',
         body: { current_password: currentPassword, new_password: newPassword },
+        skipAuthRefresh: true,
       })
       setAdminAccessToken('')
       setAdmin(null)
+      setLoginNotice('Đổi mật khẩu quản trị thành công. Vui lòng đăng nhập lại bằng mật khẩu mới.')
       qc.clear()
       window.history.replaceState(null, '', '/admin/login')
     },
@@ -194,6 +216,8 @@ export function AdminAuthProvider({
       booting,
       isSuperAdmin: admin?.role === 'super_admin',
       route,
+      loginNotice,
+      clearLoginNotice,
       navigate,
       login,
       logout,
@@ -202,7 +226,20 @@ export function AdminAuthProvider({
       toast,
       dismissToast,
     }),
-    [admin, booting, route, navigate, login, logout, changePassword, toasts, toast, dismissToast]
+    [
+      admin,
+      booting,
+      route,
+      loginNotice,
+      clearLoginNotice,
+      navigate,
+      login,
+      logout,
+      changePassword,
+      toasts,
+      toast,
+      dismissToast,
+    ]
   )
 
   return <AdminAuthContext.Provider value={value}>{children}</AdminAuthContext.Provider>

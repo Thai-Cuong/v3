@@ -316,7 +316,9 @@ async def update_user_plan_and_status(
         should_suspend = bool(payload.is_suspended)
         if not payload.is_suspended:
             target_user.suspended_reason = ""
-    if payload.suspended_reason is not None:
+        elif payload.suspended_reason is not None:
+            target_user.suspended_reason = payload.suspended_reason.strip()
+    elif payload.suspended_reason is not None and target_user.is_suspended:
         target_user.suspended_reason = payload.suspended_reason.strip()
 
     target_user.updated_at = now

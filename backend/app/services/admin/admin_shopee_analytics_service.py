@@ -322,7 +322,7 @@ async def get_system_health(session: AsyncSession) -> AdminSystemHealthResponse:
     total_customers = int((await session.execute(select(func.count(User.id)))).scalar_one() or 0)
     tunnel_hub = get_tunnel_hub()
     online_desktops = len(getattr(tunnel_hub, "_connections", {}) or {})
-    overall = "ok" if (pg_ok and rq_ok and rc_ok) else "degraded"
+    overall = "ok" if (pg_ok and rq_ok and rc_ok and signer_ok) else "degraded"
     return AdminSystemHealthResponse(
         status=overall,
         postgres_ok=pg_ok,

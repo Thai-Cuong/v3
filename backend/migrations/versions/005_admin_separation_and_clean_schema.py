@@ -443,7 +443,7 @@ def upgrade() -> None:
                     us.user_id,
                     CASE
                         WHEN jsonb_typeof(us.value_json) = 'number'
-                            THEN GREATEST(LEAST((us.value_json#>>'{}')::INT, 365), 0)
+                            THEN GREATEST(LEAST((us.value_json#>>'{}')::NUMERIC::INT, 365), 0)
                         ELSE 14
                     END AS retention_days
                 FROM user_settings us
@@ -1091,9 +1091,13 @@ def upgrade() -> None:
                 RETURN;
             END IF;
 
+            IF p_display_name IS NOT NULL AND length(trim(p_display_name)) = 0 THEN
+                RAISE EXCEPTION 'invalid_plan_limits';
+            END IF;
+
             RETURN QUERY
             UPDATE plans
-            SET display_name = COALESCE(p_display_name, display_name),
+            SET display_name = COALESCE(NULLIF(trim(p_display_name), ''), display_name),
                 max_shopee_accounts = COALESCE(p_max_shopee_accounts, max_shopee_accounts),
                 daily_publish_per_account = COALESCE(p_daily_publish_per_account, daily_publish_per_account),
                 daily_api_units_limit = COALESCE(p_daily_api_units_limit, daily_api_units_limit),
@@ -1220,15 +1224,34 @@ def upgrade() -> None:
                     WHERE sa.id = ANY(v_acc_ids);
                     GET DIAGNOSTICS v_archived = ROW_COUNT;
 
-                    UPDATE publish_jobs pj
-                    SET status = 'CANCELLED',
-                        error_code = 'ADMIN_UID_RELEASED',
-                        error_message = 'Tài khoản Shopee đã được quản trị viên mở khóa UID.',
-                        updated_at = NOW()
-                    WHERE pj.user_id = v_old_owner
-                      AND pj.account_id = ANY(v_acc_ids)
-                      AND pj.status IN ('QUEUED', 'SCHEDULED', 'PREPARING_MIX', 'READY', 'RETRY_WAIT');
-                    GET DIAGNOSTICS v_cancelled = ROW_COUNT;
+                    WITH cancelled_jobs AS (
+                        UPDATE publish_jobs pj
+                        SET status = 'CANCELLED',
+                            lease_token = NULL,
+                            lease_expires_at = NULL,
+                            error_code = 'ADMIN_UID_RELEASED',
+                            error_message = 'Tài khoản Shopee đã được quản trị viên mở khóa UID.',
+                            updated_at = NOW()
+                        WHERE pj.user_id = v_old_owner
+                          AND pj.account_id = ANY(v_acc_ids)
+                          AND pj.status IN ('QUEUED', 'SCHEDULED', 'PREPARING_MIX', 'READY', 'RETRY_WAIT')
+                        RETURNING pj.id, pj.user_id, pj.checkpoint
+                    ),
+                    inserted_transitions AS (
+                        INSERT INTO publish_job_transitions (
+                            user_id, job_id, from_status, to_status, checkpoint, note
+                        )
+                        SELECT
+                            cj.user_id,
+                            cj.id,
+                            'PENDING',
+                            'CANCELLED',
+                            COALESCE(cj.checkpoint, ''),
+                            'Cancelled by admin_release_shopee_uid'
+                        FROM cancelled_jobs cj
+                        RETURNING id
+                    )
+                    SELECT COUNT(*)::INT INTO v_cancelled FROM cancelled_jobs;
                 END IF;
             END IF;
 
@@ -1608,14 +1631,45 @@ def downgrade() -> None:
                 RAISE EXCEPTION 'admin_required';
             END IF;
             RETURN QUERY
+            WITH ledger_agg AS (
+                SELECT
+                    l.usage_date,
+                    l.user_id,
+                    jsonb_agg(
+                        jsonb_build_object(
+                            'provider', l.provider,
+                            'action', l.action,
+                            'is_signed', l.is_signed,
+                            'units', l.total_units
+                        )
+                        ORDER BY l.total_units DESC
+                    ) AS top_actions
+                FROM (
+                    SELECT
+                        al.usage_date,
+                        al.user_id,
+                        al.provider,
+                        al.action,
+                        al.is_signed,
+                        SUM(al.units)::INT AS total_units
+                    FROM api_usage_ledger al
+                    WHERE al.usage_date BETWEEN p_date_from AND p_date_to
+                      AND (p_target_user_id IS NULL OR al.user_id = p_target_user_id)
+                    GROUP BY al.usage_date, al.user_id, al.provider, al.action, al.is_signed
+                ) l
+                GROUP BY l.usage_date, l.user_id
+            )
             SELECT ud.usage_date, ud.user_id, u.email, u.plan_code,
                    ud.tiktok_requests_used, ud.shopee_requests_used, ud.shopee_signs_used, ud.publish_total_used,
-                   '[]'::jsonb
+                   COALESCE(la.top_actions, '[]'::jsonb) AS top_actions
             FROM usage_daily ud
             JOIN users u ON u.id = ud.user_id
+            LEFT JOIN ledger_agg la
+              ON la.usage_date = ud.usage_date
+             AND la.user_id = ud.user_id
             WHERE ud.usage_date BETWEEN p_date_from AND p_date_to
               AND (p_target_user_id IS NULL OR ud.user_id = p_target_user_id)
-            ORDER BY ud.usage_date DESC;
+            ORDER BY ud.usage_date DESC, (ud.tiktok_requests_used + ud.shopee_requests_used) DESC;
         END;
         $$;
 
@@ -1632,11 +1686,77 @@ def downgrade() -> None:
         SECURITY DEFINER
         SET search_path = public
         AS $$
+        DECLARE
+            v_code TEXT := trim(COALESCE(p_code, ''));
+            v_free_days INT := NULL;
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM users u_chk WHERE u_chk.id = p_admin_user_id AND u_chk.role = 'admin' AND u_chk.is_suspended = FALSE) THEN
                 RAISE EXCEPTION 'admin_required';
             END IF;
-            RETURN QUERY UPDATE plans SET display_name = COALESCE(p_display_name, display_name) WHERE code = trim(COALESCE(p_code, '')) RETURNING *;
+            IF COALESCE(p_delete_plan, FALSE) THEN
+                IF v_code = '' THEN RAISE EXCEPTION 'invalid_plan_limits'; END IF;
+                IF v_code = 'free' THEN RAISE EXCEPTION 'cannot_delete_default_plan'; END IF;
+                SELECT NULLIF((extra_limits_json->>'duration_days')::INT, 0) INTO v_free_days FROM plans WHERE code = 'free';
+                UPDATE users
+                SET plan_code = 'free',
+                    plan_expires_at = CASE WHEN v_free_days IS NOT NULL AND v_free_days > 0 THEN NOW() + make_interval(days => v_free_days) ELSE NULL END,
+                    updated_at = NOW()
+                WHERE plan_code = v_code;
+                RETURN QUERY DELETE FROM plans WHERE code = v_code RETURNING *;
+                RETURN;
+            END IF;
+            IF (p_max_shopee_accounts IS NOT NULL AND p_max_shopee_accounts <= 0)
+               OR (p_daily_publish_per_account IS NOT NULL AND p_daily_publish_per_account <= 0)
+               OR (p_daily_api_units_limit IS NOT NULL AND p_daily_api_units_limit <= 0)
+               OR (p_max_tiktok_channels IS NOT NULL AND p_max_tiktok_channels <= 0)
+               OR (p_max_desktop_devices IS NOT NULL AND p_max_desktop_devices <= 0)
+               OR (p_price_vnd_monthly IS NOT NULL AND p_price_vnd_monthly < 0)
+            THEN
+                RAISE EXCEPTION 'invalid_plan_limits';
+            END IF;
+            IF COALESCE(p_create_if_missing, FALSE) THEN
+                IF v_code = '' OR p_display_name IS NULL OR length(trim(p_display_name)) = 0
+                   OR p_max_shopee_accounts IS NULL OR p_daily_publish_per_account IS NULL
+                   OR p_daily_api_units_limit IS NULL OR p_max_tiktok_channels IS NULL
+                   OR p_max_desktop_devices IS NULL
+                THEN
+                    RAISE EXCEPTION 'invalid_plan_limits';
+                END IF;
+                IF EXISTS (SELECT 1 FROM plans WHERE code = v_code) THEN
+                    RAISE EXCEPTION 'plan_already_exists';
+                END IF;
+                RETURN QUERY
+                INSERT INTO plans (
+                    code, display_name, max_shopee_accounts, daily_publish_per_account,
+                    daily_api_units_limit, max_tiktok_channels, max_desktop_devices,
+                    price_vnd_monthly, is_active, extra_limits_json
+                )
+                VALUES (
+                    v_code, trim(p_display_name), p_max_shopee_accounts, p_daily_publish_per_account,
+                    p_daily_api_units_limit, p_max_tiktok_channels, p_max_desktop_devices,
+                    COALESCE(p_price_vnd_monthly, 0), COALESCE(p_is_active, TRUE),
+                    jsonb_strip_nulls(COALESCE(p_extra_limits_json, '{}'::jsonb))
+                )
+                RETURNING *;
+                RETURN;
+            END IF;
+            RETURN QUERY
+            UPDATE plans
+            SET display_name = COALESCE(p_display_name, display_name),
+                max_shopee_accounts = COALESCE(p_max_shopee_accounts, max_shopee_accounts),
+                daily_publish_per_account = COALESCE(p_daily_publish_per_account, daily_publish_per_account),
+                daily_api_units_limit = COALESCE(p_daily_api_units_limit, daily_api_units_limit),
+                max_tiktok_channels = COALESCE(p_max_tiktok_channels, max_tiktok_channels),
+                max_desktop_devices = COALESCE(p_max_desktop_devices, max_desktop_devices),
+                price_vnd_monthly = COALESCE(p_price_vnd_monthly, price_vnd_monthly),
+                is_active = COALESCE(p_is_active, is_active),
+                extra_limits_json = CASE
+                    WHEN p_extra_limits_json IS NOT NULL
+                        THEN jsonb_strip_nulls(COALESCE(extra_limits_json, '{}'::jsonb) || p_extra_limits_json)
+                    ELSE extra_limits_json
+                END
+            WHERE code = v_code
+            RETURNING *;
         END;
         $$;
 

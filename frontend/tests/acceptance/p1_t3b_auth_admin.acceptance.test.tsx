@@ -789,7 +789,20 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
         })
       }
 
-      if (url === '/api/v3/admin/shopee-uids/8811223344/release' && method === 'POST') {
+      if (url === '/api/v3/admin/system/health' && method === 'GET') {
+        return jsonResp({
+          status: 'ok',
+          postgres_ok: true,
+          redis_queue_ok: true,
+          redis_cache_ok: true,
+          signer_pool_ok: true,
+          active_admins: 1,
+          total_customers: 1,
+          online_desktops: 0,
+        })
+      }
+
+      if (url.startsWith('/api/v3/admin/shopee-uids/8811223344/release') && method === 'POST') {
         uidOwnerEmail = null
         return jsonResp({
           spc_u: '8811223344',
@@ -845,46 +858,72 @@ describe('P1_T3b R1 Acceptance — Auth Flows, Zero-Duplicate /auth/me, Quota Mo
     fireEvent.click(within(userDialog).getByTestId('admin-edit-user-save'))
 
     await screen.findByText('Đã tạm khóa')
+    expect(screen.getByText('VIP3')).toBeInTheDocument()
     const patchUserCall = adminRequests.find(
       (r) => r.method === 'PATCH' && r.url === `/api/v3/admin/users/${R1_NORMAL_USER.id}/plan`
     )
-    expect(patchUserCall?.body).toMatchObject({
+    expect(patchUserCall?.body).toEqual({
       plan_code: 'vip3',
-      clear_plan_expiry: true,
       is_suspended: true,
+      suspended_reason: '',
+      clear_plan_expiry: true,
+      apply_plan_default_duration: false,
+      clear_custom_limits: false,
+      reason: '',
     })
 
-    // 2. Usage (no raw provider:action strings)
+    // 2. Usage (filter by date range & render clean Vietnamese top_actions without raw provider:action)
     fireEvent.click(screen.getByTestId('admin-nav-usage'))
-    await screen.findByTestId('admin-usage-page')
+    await screen.findByText(/publish create \(6\)/i)
     expect(screen.queryByText(/shopee:publish_create/i)).toBeNull()
-
-    // 3. Plans (PATCH /api/v3/admin/plans/vip1)
-    fireEvent.click(screen.getByTestId('admin-nav-plans'))
-    fireEvent.click(await screen.findByTestId('admin-edit-plan-vip1'))
-    const planDialog = await screen.findByRole('dialog')
-    fireEvent.click(within(planDialog).getByRole('button', { name: 'Lưu gói' }))
+    fireEvent.change(screen.getByTestId('admin-usage-date-from'), { target: { value: '2026-12-01' } })
+    fireEvent.change(screen.getByTestId('admin-usage-date-to'), { target: { value: '2026-12-02' } })
     await waitFor(() => {
       expect(
-        adminRequests.some((r) => r.method === 'PATCH' && r.url === '/api/v3/admin/plans/vip1')
+        adminRequests.some(
+          (r) =>
+            r.method === 'GET' &&
+            r.url.includes('/api/v3/admin/usage?') &&
+            r.url.includes('date_to=2026-12-02')
+        )
       ).toBe(true)
     })
 
-    // 4. Shopee UIDs (confirm release -> POST /release)
+    // 3. Plans (PATCH /api/v3/admin/plans/vip1 with updated daily_publish=8, daily_api=250, price=249000)
+    fireEvent.click(screen.getByTestId('admin-nav-plans'))
+    fireEvent.click(await screen.findByTestId('admin-edit-plan-vip1'))
+    const planModal = await screen.findByTestId('admin-plan-modal')
+    fireEvent.change(within(planModal).getByTestId('admin-plan-daily-publish'), { target: { value: '8' } })
+    fireEvent.change(within(planModal).getByTestId('admin-plan-daily-api'), { target: { value: '250' } })
+    fireEvent.change(within(planModal).getByTestId('admin-plan-price'), { target: { value: '249000' } })
+    fireEvent.click(within(planModal).getByTestId('admin-plan-save'))
+    await waitFor(() => {
+      expect(
+        adminRequests.some(
+          (r) =>
+            r.method === 'PATCH' &&
+            r.url === '/api/v3/admin/plans/vip1' &&
+            (r.body as Record<string, unknown>)?.daily_publish_per_account === 8 &&
+            (r.body as Record<string, unknown>)?.daily_api_units_limit === 250 &&
+            (r.body as Record<string, unknown>)?.price_vnd_monthly === 249000
+        )
+      ).toBe(true)
+    })
+
+    // 4. Shopee UIDs (confirm release -> POST /release + invalidated refetch showing 'Đã gỡ liên kết')
     fireEvent.click(screen.getByTestId('admin-nav-uids'))
     await screen.findByText('s22u_vn_8811223344')
     fireEvent.click(screen.getByTestId('admin-release-uid-8811223344'))
     const releaseDialog = await screen.findByRole('dialog')
     fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Mở khóa UID' }))
 
-    await waitFor(() => {
-      expect(
-        adminRequests.filter(
-          (r) =>
-            r.method === 'POST' && r.url.startsWith('/api/v3/admin/shopee-uids/8811223344/release')
-        )
-      ).toHaveLength(1)
-    })
+    await screen.findByText(/Đã gỡ liên kết/i)
+    expect(
+      adminRequests.filter(
+        (r) =>
+          r.method === 'POST' && r.url.startsWith('/api/v3/admin/shopee-uids/8811223344/release')
+      )
+    ).toHaveLength(1)
     setAdminAccessToken('')
   })
 })

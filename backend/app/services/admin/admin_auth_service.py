@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -416,7 +416,9 @@ async def update_admin_account_via_api(
     payload: AdminUpdateRequest,
     ip: str,
 ) -> AdminProfile:
-    target = await session.get(AdminUser, target_admin_id)
+    target = (
+        await session.execute(select(AdminUser).where(AdminUser.id == target_admin_id).with_for_update())
+    ).scalar_one_or_none()
     if target is None:
         raise AppError(status_code=404, code=ErrorCode.NOT_FOUND, message="Không tìm thấy tài khoản quản trị.")
 
@@ -428,53 +430,36 @@ async def update_admin_account_via_api(
         )
 
     before = {"full_name": target.full_name, "role": target.role, "is_active": target.is_active}
-    now = datetime.now(UTC)
+    orig_role = target.role
+    orig_active = target.is_active
+    next_role = payload.role if payload.role is not None else orig_role
+    next_active = payload.is_active if payload.is_active is not None else orig_active
 
+    # Lock active super_admin rows BEFORE mutating target to eliminate concurrent demote/disable race
+    if orig_role == ADMIN_ROLE_SUPER and orig_active and (next_role != ADMIN_ROLE_SUPER or not next_active):
+        locked_supers = list(
+            (
+                await session.execute(
+                    select(AdminUser.id)
+                    .where(AdminUser.role == ADMIN_ROLE_SUPER, AdminUser.is_active.is_(True))
+                    .order_by(AdminUser.id)
+                    .with_for_update()
+                )
+            ).scalars().all()
+        )
+        if len(locked_supers) <= 1:
+            raise AppError(
+                status_code=400,
+                code=ErrorCode.BAD_REQUEST,
+                message="Phải duy trì ít nhất 1 Super Admin đang hoạt động.",
+            )
+
+    now = datetime.now(UTC)
     if payload.full_name is not None:
         target.full_name = payload.full_name.strip()
-    if payload.role is not None:
-        if target.role == ADMIN_ROLE_SUPER and payload.role != ADMIN_ROLE_SUPER:
-            active_supers = int(
-                (
-                    await session.execute(
-                        select(func.count(AdminUser.id)).where(
-                            AdminUser.role == ADMIN_ROLE_SUPER,
-                            AdminUser.is_active.is_(True),
-                        )
-                    )
-                ).scalar_one()
-                or 0
-            )
-            if active_supers <= 1:
-                raise AppError(
-                    status_code=400,
-                    code=ErrorCode.BAD_REQUEST,
-                    message="Phải duy trì ít nhất 1 Super Admin đang hoạt động.",
-                )
-        target.role = payload.role
-
-    deactivated = False
-    if payload.is_active is not None:
-        if not payload.is_active and target.role == ADMIN_ROLE_SUPER and target.is_active:
-            active_supers = int(
-                (
-                    await session.execute(
-                        select(func.count(AdminUser.id)).where(
-                            AdminUser.role == ADMIN_ROLE_SUPER,
-                            AdminUser.is_active.is_(True),
-                        )
-                    )
-                ).scalar_one()
-                or 0
-            )
-            if active_supers <= 1:
-                raise AppError(
-                    status_code=400,
-                    code=ErrorCode.BAD_REQUEST,
-                    message="Không thể vô hiệu hóa Super Admin duy nhất còn lại.",
-                )
-        target.is_active = payload.is_active
-        deactivated = not payload.is_active
+    target.role = next_role
+    deactivated = orig_active and not next_active
+    target.is_active = next_active
 
     target.updated_at = now
     if deactivated:

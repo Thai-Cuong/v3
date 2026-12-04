@@ -46,7 +46,6 @@ def serialize_plan_response(
             is_active=bool(plan_obj["is_active"]),
             duration_days=duration_days,
             users_count=int(users_count),
-            extra_limits_json=extra,
             fair_use_json=extra,
             max_new_channels_per_day=extra["max_new_channels_per_day"],
             tiktok_crawl_cooldown_sec=extra["tiktok_crawl_cooldown_sec"],
@@ -69,7 +68,6 @@ def serialize_plan_response(
         is_active=bool(plan_obj.is_active),
         duration_days=duration_days,
         users_count=int(users_count),
-        extra_limits_json=extra,
         fair_use_json=extra,
         max_new_channels_per_day=extra["max_new_channels_per_day"],
         tiktok_crawl_cooldown_sec=extra["tiktok_crawl_cooldown_sec"],
@@ -188,7 +186,7 @@ async def update_plan(
     payload: AdminUpdatePlanRequest,
     ip: str,
 ) -> PlanResponse:
-    clean_code = code.strip()
+    clean_code = code.strip().lower()
     existing = await session.get(Plan, clean_code)
     before_snap = (
         {

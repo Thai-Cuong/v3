@@ -8,6 +8,31 @@ interface Props {
   health?: AdminSystemHealthResponse
 }
 
+const ACTION_LABELS: Record<string, string> = {
+  'tiktok:tiktok.embed.channel_info': 'Quét thông tin kênh',
+  'tiktok:tiktok.video.page_detail': 'Đọc chi tiết video',
+  'tiktok:tiktok.creator.item_list': 'Quét danh sách video',
+  'tiktok:tiktok.video.resolve_play_url': 'Lấy link tải MP4',
+  'tiktok:crawl_channel': 'Quét kênh TikTok',
+  'shopee:account_sync': 'Đồng bộ tài khoản',
+  'shopee:performance_report': 'Đồng bộ hoa hồng',
+  'shopee:product_search': 'Tìm sản phẩm Shopee',
+  'shopee:image_search': 'Tìm kiếm bằng ảnh',
+  'shopee:publish_video': 'Đăng video Shopee',
+}
+
+function formatUsageAction(provider: string, action: string, units: number): string {
+  const key = `${provider}:${action}`
+  const cleanLabel =
+    ACTION_LABELS[key] ||
+    action
+      .replace(/^[a-z0-9_-]+:/i, '')
+      .replace(/^(tiktok|shopee)\./, '')
+      .replace(/[._-]+/g, ' ')
+      .trim()
+  return `${cleanLabel} (${fmtInt(units)})`
+}
+
 export function UsageAnalyticsPage({ health }: Props) {
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
@@ -30,12 +55,14 @@ export function UsageAnalyticsPage({ health }: Props) {
         <div className="flex items-center gap-2">
           <input
             type="date"
+            data-testid="admin-usage-date-from"
             value={dateFrom}
             onChange={(e) => setDateFrom(e.target.value)}
             className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12.5px]"
           />
           <input
             type="date"
+            data-testid="admin-usage-date-to"
             value={dateTo}
             onChange={(e) => setDateTo(e.target.value)}
             className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12.5px]"
@@ -97,12 +124,13 @@ export function UsageAnalyticsPage({ health }: Props) {
               <th className="px-3.5 py-2.5">Shopee API</th>
               <th className="px-3.5 py-2.5">Ký 76B</th>
               <th className="px-3.5 py-2.5">Bài đăng</th>
+              <th className="px-3.5 py-2.5">Tác vụ nổi bật</th>
             </tr>
           </thead>
           <tbody>
             {(data?.items ?? []).length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-8 text-center text-ink-muted">
+                <td colSpan={8} className="px-4 py-8 text-center text-ink-muted">
                   Chưa có dữ liệu sử dụng trong khoảng ngày này.
                 </td>
               </tr>
@@ -116,6 +144,20 @@ export function UsageAnalyticsPage({ health }: Props) {
                   <td className="px-3.5 py-2.5">{fmtInt(row.shopee_requests_used)}</td>
                   <td className="px-3.5 py-2.5">{fmtInt(row.shopee_signs_used)}</td>
                   <td className="px-3.5 py-2.5">{fmtInt(row.publish_total_used)}</td>
+                  <td className="px-3.5 py-2.5 text-[11.5px] text-ink-muted">
+                    {row.top_actions && row.top_actions.length > 0
+                      ? row.top_actions
+                          .slice(0, 3)
+                          .map((a) =>
+                            formatUsageAction(
+                              String(a.provider ?? ''),
+                              String(a.action ?? ''),
+                              Number(a.units ?? 0)
+                            )
+                          )
+                          .join(' · ')
+                      : '—'}
+                  </td>
                 </tr>
               ))
             )}

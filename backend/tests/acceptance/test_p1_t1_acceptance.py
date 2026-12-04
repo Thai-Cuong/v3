@@ -792,7 +792,7 @@ async def test_tc_1_6_admin_rbac_sql_guards_cross_tenant_suspend_ws_and_uid_rele
     assert r_usage.json()["total_shopee_requests"] == 1
     assert r_usage.json()["total_shopee_signs"] == 1
 
-    # 3. Admin updates plan limits via SECURITY DEFINER `admin_update_plan` under `svs_app`
+    # 3. Admin updates plan limits via SECURITY DEFINER `admin_manage_plan` under `svs_app`
     r_plan = await async_client.patch(
         "/api/v3/admin/plans/vip1",
         json={"daily_api_units_limit": 250},

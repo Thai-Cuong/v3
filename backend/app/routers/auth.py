@@ -8,6 +8,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Cookie, Depends, Header, Request, Response
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +19,7 @@ from app.core.database import (
     get_db_session,
     with_tenant_tx,
 )
+from app.core.deps import get_current_customer
 from app.core.errors import AppError, ErrorCode
 from app.core.mailer import send_email_otp
 from app.core.quota import extract_plan_duration_days, quota_guard
@@ -36,7 +38,6 @@ from app.core.security import (
     verify_password_async,
 )
 from app.core.security_guard import (
-    is_token_revoked,
     resolve_client_ip,
     revoke_all_user_tokens,
     revoke_jti,
@@ -154,62 +155,13 @@ async def get_current_user(
     authorization: str | None = Header(default=None),
     session: AsyncSession = Depends(get_db_session),
 ) -> User:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise AppError(
-            status_code=401,
-            code=ErrorCode.UNAUTHORIZED,
-            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
-        )
-    raw_token = authorization[7:].strip()
-    if not raw_token:
-        raise AppError(
-            status_code=401,
-            code=ErrorCode.UNAUTHORIZED,
-            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
-        )
-
-    payload = decode_access_token(raw_token, expected_audience=AUDIENCE_CUSTOMER)
-    if await is_token_revoked(payload):
-        raise AppError(
-            status_code=401,
-            code=ErrorCode.TOKEN_REVOKED,
-            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
-        )
-    try:
-        user_id = uuid.UUID(str(payload["sub"]))
-    except (KeyError, ValueError) as exc:
-        raise AppError(
-            status_code=401,
-            code=ErrorCode.UNAUTHORIZED,
-            message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
-        ) from exc
-
-    was_in_tx = session.in_transaction()
-    user = await session.get(User, user_id)
-    if not was_in_tx and session.in_transaction():
-        # Close the read-only auth transaction cleanly so downstream handlers do not
-        # inherit an implicit open transaction (`expire_on_commit=False` keeps `user` loaded).
-        await session.commit()
-
-    if user is None:
-        raise AppError(
-            status_code=401,
-            code=ErrorCode.UNAUTHORIZED,
-            message="Tài khoản không tồn tại.",
-        )
-    if user.is_suspended:
-        raise AppError(
-            status_code=403,
-            code=ErrorCode.ACCOUNT_SUSPENDED,
-            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
-        )
-    if not user.email_verified:
-        raise AppError(
-            status_code=403,
-            code=ErrorCode.EMAIL_NOT_VERIFIED,
-            message="Tài khoản chưa xác nhận email. Vui lòng nhập mã xác nhận để kích hoạt.",
-        )
-    return user
+    """Thin backward-compatible alias delegating strictly to SSOT `core.deps.get_current_customer`."""
+    creds: HTTPAuthorizationCredentials | None = None
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+        if token:
+            creds = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+    return await get_current_customer(credentials=creds, session=session)
 
 
 @router.post("/register", response_model=RegisterResponse, status_code=201)
@@ -390,21 +342,6 @@ async def resend_verification(
         settings=settings,
     )
 
-    user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    if user is None:
-        return MessageResponse(
-            ok=True,
-            message="Nếu email tồn tại và chưa xác nhận, mã xác nhận mới đã được gửi đến hộp thư của bạn.",
-        )
-    if user.is_suspended:
-        raise AppError(
-            status_code=403,
-            code=ErrorCode.ACCOUNT_SUSPENDED,
-            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
-        )
-    if user.email_verified:
-        return MessageResponse(ok=True, message="Email đã được xác nhận trước đó. Bạn có thể đăng nhập ngay.")
-
     await enforce_rate_limit(
         key=f"resend_verify:email:{email}",
         limit=1,
@@ -413,14 +350,16 @@ async def resend_verification(
         settings=settings,
     )
 
+    generic_msg = "Mã xác nhận đã được gửi nếu email hợp lệ và chưa xác nhận trong hệ thống."
+    user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if user is None or user.is_suspended or user.email_verified:
+        return MessageResponse(ok=True, message=generic_msg)
+
     await _issue_email_otp(session, user=user, purpose="verify_email", settings=settings)
     await session.commit()
     await _clear_otp_verify_rate_limit("verify_email", email, ip, settings)
 
-    return MessageResponse(
-        ok=True,
-        message="Đã gửi mã xác nhận mới đến email của bạn.",
-    )
+    return MessageResponse(ok=True, message=generic_msg)
 
 
 @router.post("/login", response_model=AuthTokenResponse)
@@ -613,34 +552,39 @@ async def refresh_session(
             message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
         )
 
+    _clear_cust = [(REFRESH_COOKIE_NAME, "/api/v3/auth")]
     token_hash = sha256_hex(svs_refresh)
     lookup = await call_lookup_user_session_by_hash(session, token_hash)
     if lookup is None:
-        clear_refresh_cookie(response, settings)
         raise AppError(
             status_code=401,
             code=ErrorCode.UNAUTHORIZED,
             message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+            clear_cookies=_clear_cust,
         )
 
     session_id, user_id = lookup
     user = await session.get(User, user_id)
     if user is None:
-        clear_refresh_cookie(response, settings)
-        raise AppError(status_code=401, code=ErrorCode.UNAUTHORIZED, message="Tài khoản không tồn tại.")
+        raise AppError(
+            status_code=401,
+            code=ErrorCode.UNAUTHORIZED,
+            message="Tài khoản không tồn tại.",
+            clear_cookies=_clear_cust,
+        )
     if user.is_suspended:
-        clear_refresh_cookie(response, settings)
         raise AppError(
             status_code=403,
             code=ErrorCode.ACCOUNT_SUSPENDED,
             message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
+            clear_cookies=_clear_cust,
         )
     if not user.email_verified:
-        clear_refresh_cookie(response, settings)
         raise AppError(
             status_code=403,
             code=ErrorCode.EMAIL_NOT_VERIFIED,
             message="Tài khoản chưa xác nhận email. Vui lòng nhập mã xác nhận để kích hoạt.",
+            clear_cookies=_clear_cust,
         )
 
     now = datetime.now(UTC)
@@ -657,20 +601,20 @@ async def refresh_session(
         ).scalar_one_or_none()
 
         if sess is None or sess.expires_at <= now:
-            clear_refresh_cookie(response, settings)
             raise AppError(
                 status_code=401,
                 code=ErrorCode.UNAUTHORIZED,
                 message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+                clear_cookies=_clear_cust,
             )
 
         # Logged-out / revoked session is permanently blocked
         if sess.revoked_at is not None and sess.rotated_at is None:
-            clear_refresh_cookie(response, settings)
             raise AppError(
                 status_code=401,
                 code=ErrorCode.UNAUTHORIZED,
                 message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
+                clear_cookies=_clear_cust,
             )
 
         if sess.rotated_at is not None:
@@ -729,12 +673,12 @@ async def refresh_session(
         )
         await revoke_all_user_tokens(user.id, settings=settings)
         await _disconnect_user_ws(request, user.id)
-        clear_refresh_cookie(response, settings)
         raise AppError(
             status_code=401,
             code=ErrorCode.UNAUTHORIZED,
             message="Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.",
             details={"reason": "refresh_token_reuse"},
+            clear_cookies=_clear_cust,
         )
 
     if new_raw_refresh is not None:
@@ -901,19 +845,6 @@ async def forgot_password(
         settings=settings,
     )
 
-    user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    if user is None:
-        return MessageResponse(
-            ok=True,
-            message="Nếu email tồn tại trong hệ thống, mã đặt lại mật khẩu đã được gửi đến hộp thư của bạn.",
-        )
-    if user.is_suspended:
-        raise AppError(
-            status_code=403,
-            code=ErrorCode.ACCOUNT_SUSPENDED,
-            message="Tài khoản đang bị tạm khóa. Vui lòng liên hệ quản trị viên.",
-        )
-
     await enforce_rate_limit(
         key=f"forgot_pass:email:{email}",
         limit=1,
@@ -922,14 +853,16 @@ async def forgot_password(
         settings=settings,
     )
 
+    generic_msg = "Mã xác nhận đã được gửi nếu email hợp lệ và tồn tại trong hệ thống."
+    user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if user is None or user.is_suspended:
+        return MessageResponse(ok=True, message=generic_msg)
+
     await _issue_email_otp(session, user=user, purpose="reset_password", settings=settings)
     await session.commit()
     await _clear_otp_verify_rate_limit("reset_password", email, ip, settings)
 
-    return MessageResponse(
-        ok=True,
-        message="Mã xác nhận đã được gửi đến email của bạn.",
-    )
+    return MessageResponse(ok=True, message=generic_msg)
 
 
 @router.post("/reset-password", response_model=MessageResponse)

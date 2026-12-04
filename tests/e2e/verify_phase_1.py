@@ -911,7 +911,7 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     await page.get_by_label("Điều hướng chính").wait_for(state="visible")
                     assert recorder.count_in_phase("happy_user_login_and_browse", "GET", "/api/v3/auth/me") == 0
 
-                    # Verify 9 Vietnamese Sidebar labels + NO Quản trị for role='user'
+                    # Verify 9 Vietnamese Sidebar labels + NO Quản trị in Customer Shell
                     sidebar = page.get_by_label("Điều hướng chính")
                     expected_9 = [
                         "Tổng quan",
@@ -933,10 +933,14 @@ async def run_e2e(args: argparse.Namespace) -> int:
                         await sidebar.get_by_role("button", name=label).click()
                         await page.get_by_role("heading", name=label, exact=True).wait_for(state="visible")
 
-                    # Direct /admin route as normal user falls back safely and makes 0 /admin calls
-                    await page.goto(f"{vite_url}/admin", wait_until="networkidle")
-                    await page.get_by_role("heading", name="Tổng quan", exact=True).wait_for(state="visible")
+                    # Direct /admin route as normal user opens isolated Admin login (0 customer leak)
                     assert recorder.count_in_phase("happy_user_login_and_browse", "GET", "/api/v3/admin") == 0
+                    recorder.set_phase("customer_visits_admin_login_redirect", allowed_statuses={401})
+                    await page.goto(f"{vite_url}/admin", wait_until="networkidle")
+                    await page.get_by_test_id("admin-login-page").wait_for(state="visible")
+                    recorder.set_phase("happy_user_login_and_browse")
+                    await page.goto(vite_url, wait_until="networkidle")
+                    await page.get_by_role("heading", name="Tổng quan", exact=True).wait_for(state="visible")
 
                     # Open Quota Modal on free plan (1 acc · 2 bài/ngày · 30 lượt)
                     await page.get_by_test_id("topbar-quota-button").click()
@@ -1050,19 +1054,15 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     recorder.attach(admin_page, "ctx_admin")
 
                     recorder.set_phase("admin_cold_boot", allowed_statuses={401})
-                    await admin_page.goto(vite_url, wait_until="networkidle")
-                    await admin_page.get_by_test_id("login-form").wait_for(state="visible")
+                    await admin_page.goto(f"{vite_url}/admin/login", wait_until="networkidle")
+                    await admin_page.get_by_test_id("admin-login-page").wait_for(state="visible")
 
                     recorder.set_phase("happy_admin_4tabs")
-                    await admin_page.get_by_test_id("login-email").fill("admin@test.local")
-                    await admin_page.get_by_test_id("login-password").fill("AdminPass123!")
-                    await admin_page.get_by_test_id("login-submit").click()
-                    await admin_page.get_by_label("Điều hướng chính").wait_for(state="visible")
-
-                    admin_nav = admin_page.get_by_label("Điều hướng chính").get_by_role("button", name="Quản trị")
-                    assert await admin_nav.is_visible()
-                    await admin_nav.click()
-                    await admin_page.get_by_test_id("admin-page").wait_for(state="visible")
+                    await admin_page.get_by_test_id("admin-login-email").fill("admin@test.local")
+                    await admin_page.get_by_test_id("admin-login-password").fill("AdminPass123!")
+                    await admin_page.get_by_test_id("admin-login-submit").click()
+                    await admin_page.get_by_test_id("admin-portal-shell").wait_for(state="visible")
+                    await admin_page.get_by_test_id("admin-users-page").wait_for(state="visible")
 
                     # Tab 1: Cross-tenant Users (both usera & userb visible with usage & accounts)
                     await admin_page.get_by_text(user_a_email).wait_for(state="visible")
@@ -1075,12 +1075,12 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     # Suspend userA (open background ctx_a session immediately sees 403 revocation on refresh/me)
                     recorder.set_phase("happy_admin_suspend_revoke", allowed_statuses={403})
                     user_a_id = rls_quota_info["user_a_id"]
-                    await admin_page.get_by_test_id(f"admin-user-edit-{user_a_id}").click()
+                    await admin_page.get_by_test_id(f"admin-edit-user-{user_a_id}").click()
                     u_modal = admin_page.get_by_test_id("admin-user-modal")
                     await u_modal.wait_for(state="visible")
-                    await u_modal.get_by_role("switch", name="Tạm khóa tài khoản").click()
-                    await u_modal.get_by_test_id("admin-user-save").click()
-                    await admin_page.get_by_text("Đang khóa").wait_for(state="visible")
+                    await u_modal.get_by_test_id("admin-edit-user-suspend-toggle").check()
+                    await u_modal.get_by_test_id("admin-edit-user-save").click()
+                    await admin_page.get_by_text("Đã tạm khóa").wait_for(state="visible")
 
                     # Verify userA's active JWT & refresh cookie are blocked immediately (403 ACCOUNT_SUSPENDED)
                     async with httpx.AsyncClient(base_url=api_url, timeout=10.0) as hc:
@@ -1088,13 +1088,13 @@ async def run_e2e(args: argparse.Namespace) -> int:
                         assert susp_me.status_code == 403 and susp_me.json()["error"]["code"] == "ACCOUNT_SUSPENDED"
 
                     # Tab 2: Usage Summary
-                    await admin_page.get_by_test_id("admin-tab-usage").click()
-                    await admin_page.get_by_test_id("admin-usage-panel").wait_for(state="visible")
-                    await admin_page.get_by_text("shopee:check_live (1)").wait_for(state="visible")
+                    await admin_page.get_by_test_id("admin-nav-usage").click()
+                    await admin_page.get_by_test_id("admin-usage-page").wait_for(state="visible")
+                    await admin_page.get_by_text("check live (1)").wait_for(state="visible")
 
                     # Tab 3: Plans (PATCH vip1 -> 250 units under svs_app)
-                    await admin_page.get_by_test_id("admin-tab-plans").click()
-                    await admin_page.get_by_test_id("admin-plan-edit-vip1").click()
+                    await admin_page.get_by_test_id("admin-nav-plans").click()
+                    await admin_page.get_by_test_id("admin-edit-plan-vip1").click()
                     p_modal = admin_page.get_by_test_id("admin-plan-modal")
                     await p_modal.wait_for(state="visible")
                     await p_modal.get_by_test_id("admin-plan-daily-api").fill("250")
@@ -1102,22 +1102,22 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     await admin_page.get_by_text("250").first.wait_for(state="visible")
 
                     # Tab 4: UID Shopee (lookup + release)
-                    await admin_page.get_by_test_id("admin-tab-uids").click()
+                    await admin_page.get_by_test_id("admin-nav-uids").click()
                     await admin_page.get_by_text("r2_live_s23u_01").wait_for(state="visible")
-                    await admin_page.get_by_test_id("admin-uid-release-8009911001").click()
+                    await admin_page.get_by_test_id("admin-release-uid-8009911001").click()
                     rel_dlg = admin_page.get_by_role("dialog")
-                    await rel_dlg.get_by_role("button", name="Xác nhận mở khóa").click()
+                    await rel_dlg.get_by_role("button", name="Mở khóa UID").click()
                     await admin_page.get_by_text("Đã gỡ liên kết").wait_for(state="visible")
 
                     # Unsuspend userA & upgrade to VIP2 (clear expiry)
-                    await admin_page.get_by_test_id("admin-tab-users").click()
-                    await admin_page.get_by_test_id(f"admin-user-edit-{user_a_id}").click()
+                    await admin_page.get_by_test_id("admin-nav-users").click()
+                    await admin_page.get_by_test_id(f"admin-edit-user-{user_a_id}").click()
                     u_modal2 = admin_page.get_by_test_id("admin-user-modal")
                     await u_modal2.wait_for(state="visible")
                     await u_modal2.get_by_test_id("admin-user-plan-select").select_option("vip2")
                     await u_modal2.get_by_test_id("admin-user-clear-expiry").check()
-                    await u_modal2.get_by_role("switch", name="Tạm khóa tài khoản").click()
-                    await u_modal2.get_by_test_id("admin-user-save").click()
+                    await u_modal2.get_by_test_id("admin-edit-user-suspend-toggle").uncheck()
+                    await u_modal2.get_by_test_id("admin-edit-user-save").click()
                     user_a_row = admin_page.locator("tr", has_text=user_a_email)
                     await user_a_row.get_by_text("Hoạt động").wait_for(state="visible")
                     await user_a_row.get_by_text("VIP 2").wait_for(state="visible")

@@ -4,15 +4,16 @@ import { LoaderCircle } from 'lucide-react'
 const CustomerApp = lazy(() => import('@/apps/customer/CustomerApp'))
 const AdminApp = lazy(() => import('@/apps/admin/AdminApp'))
 
-function resolveIsAdminLocation(): boolean {
-  const hash = window.location.hash || ''
-  if (/^#\/?admin(?:\/|\?|$)/i.test(hash)) {
-    const subPath = hash.replace(/^#\/?/, '/')
-    window.history.replaceState(null, '', subPath)
-    return true
-  }
-  const path = window.location.pathname || '/'
-  return path === '/admin' || path.startsWith('/admin/')
+function isAdminHash(hash: string): boolean {
+  return /^#\/?admin(?:\/|\?|$)/i.test(hash)
+}
+
+function isAdminPath(pathname: string): boolean {
+  return /^\/admin(?:\/|$)/i.test(pathname)
+}
+
+function checkIsAdminLocation(): boolean {
+  return isAdminHash(window.location.hash || '') || isAdminPath(window.location.pathname || '/')
 }
 
 class RootErrorBoundary extends React.Component<
@@ -48,15 +49,35 @@ class RootErrorBoundary extends React.Component<
 }
 
 export default function App() {
-  const [isAdmin, setIsAdmin] = useState<boolean>(() => resolveIsAdminLocation())
+  const [isAdmin, setIsAdmin] = useState<boolean>(() => checkIsAdminLocation())
 
   useEffect(() => {
-    const sync = () => setIsAdmin(resolveIsAdminLocation())
-    window.addEventListener('popstate', sync)
-    window.addEventListener('hashchange', sync)
+    const normalizeAndSync = () => {
+      const hash = window.location.hash || ''
+      if (isAdminHash(hash)) {
+        const normalized = hash.replace(/^#\/?admin/i, '/admin')
+        window.history.replaceState(null, '', normalized)
+        setIsAdmin(true)
+        return
+      }
+      const path = window.location.pathname || '/'
+      if (isAdminPath(path)) {
+        const lowerAdmin = path.replace(/^\/admin/i, '/admin')
+        if (lowerAdmin !== path) {
+          window.history.replaceState(null, '', lowerAdmin + window.location.search)
+        }
+        setIsAdmin(true)
+        return
+      }
+      setIsAdmin(false)
+    }
+
+    normalizeAndSync()
+    window.addEventListener('popstate', normalizeAndSync)
+    window.addEventListener('hashchange', normalizeAndSync)
     return () => {
-      window.removeEventListener('popstate', sync)
-      window.removeEventListener('hashchange', sync)
+      window.removeEventListener('popstate', normalizeAndSync)
+      window.removeEventListener('hashchange', normalizeAndSync)
     }
   }, [])
 

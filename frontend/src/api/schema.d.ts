@@ -5810,10 +5810,6 @@ export interface components {
             display_name: string;
             /** Duration Days */
             duration_days?: number | null;
-            /** Extra Limits Json */
-            extra_limits_json?: {
-                [key: string]: unknown;
-            };
             /** Fair Use Json */
             fair_use_json?: {
                 [key: string]: unknown;

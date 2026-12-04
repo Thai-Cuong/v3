@@ -1134,7 +1134,7 @@ async def run_e2e(args: argparse.Namespace) -> int:
             await _seed_tc63_searchable_data(repo_root, pg_app_async, user_a_id)
 
             async with httpx.AsyncClient(base_url=api_url, timeout=20.0) as api_hc:
-                r_adm_login = await api_hc.post("/api/v3/auth/login", json={"email": admin_email, "password": admin_pass})
+                r_adm_login = await api_hc.post("/api/v3/admin/auth/login", json={"email": admin_email, "password": admin_pass})
                 assert r_adm_login.status_code == 200
                 admin_jwt = r_adm_login.json()["access_token"]
 
@@ -1684,22 +1684,21 @@ async def run_e2e(args: argparse.Namespace) -> int:
                     adm_page: Page = await ctx_adm.new_page()
                     recorder.attach(adm_page)
                     recorder.set_phase("tc_3_3_admin_uid_release", allowed_statuses={401})
-                    await adm_page.goto(vite_url, wait_until="networkidle")
-                    await adm_page.get_by_test_id("login-email").fill(admin_email)
-                    await adm_page.get_by_test_id("login-password").fill(admin_pass)
-                    await adm_page.get_by_test_id("login-submit").click()
-                    await adm_page.get_by_label("Điều hướng chính").get_by_role("button", name="Quản trị").click()
-                    await adm_page.get_by_test_id("admin-page").wait_for(state="visible")
-                    await adm_page.get_by_test_id("admin-tab-uids").click()
-                    await adm_page.get_by_test_id(f"admin-uid-release-{uid_2}").wait_for(state="visible")
+                    await adm_page.goto(f"{vite_url}/admin/login", wait_until="networkidle")
+                    await adm_page.get_by_test_id("admin-login-email").fill(admin_email)
+                    await adm_page.get_by_test_id("admin-login-password").fill(admin_pass)
+                    await adm_page.get_by_test_id("admin-login-submit").click()
+                    await adm_page.get_by_test_id("admin-portal-shell").wait_for(state="visible")
+                    await adm_page.get_by_test_id("admin-nav-uids").click()
+                    await adm_page.get_by_test_id(f"admin-release-uid-{uid_2}").wait_for(state="visible")
 
                     admin_uid_shot = shots_dir / "02_admin_uid_shopee_release.png"
                     await adm_page.screenshot(path=str(admin_uid_shot), full_page=False)
                     if brain_dir:
                         shutil.copy2(admin_uid_shot, brain_dir / "e2e_desktop_admin_uid_1920x1080.png")
 
-                    await adm_page.get_by_test_id(f"admin-uid-release-{uid_2}").click()
-                    await adm_page.get_by_role("dialog").get_by_role("button", name="Xác nhận mở khóa").click()
+                    await adm_page.get_by_test_id(f"admin-release-uid-{uid_2}").click()
+                    await adm_page.get_by_role("dialog").get_by_role("button", name="Mở khóa UID").click()
                     await adm_page.locator("tr", has_text=uid_2).get_by_text("Đã gỡ liên kết").wait_for(
                         state="visible", timeout=15000
                     )

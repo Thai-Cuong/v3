@@ -1,7 +1,7 @@
 import type { NavRoute } from './types'
 
 /**
- * Pure History API + Hash fallback routing helpers for the 9 canonical V2 Next routes + Admin.
+ * Pure History API + Hash fallback routing helpers for the 9 canonical Customer routes.
  */
 export const ROUTE_PATHS: Record<NavRoute, string> = {
   dashboard: '/',

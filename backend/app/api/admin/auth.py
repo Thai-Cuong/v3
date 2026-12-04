@@ -65,8 +65,9 @@ async def refresh(
             ip=resolve_client_ip(request, settings),
             user_agent=request.headers.get("User-Agent", ""),
         )
-    except AppError:
-        clear_admin_refresh_cookie(response, settings)
+    except AppError as exc:
+        if exc.status_code in (401, 403):
+            exc.clear_cookies.append((ADMIN_REFRESH_COOKIE_NAME, "/api/v3/admin/auth"))
         raise
     if new_raw_refresh is not None:
         set_admin_refresh_cookie(response, new_raw_refresh, settings)
